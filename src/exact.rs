@@ -138,17 +138,22 @@ fn verified(path: &Path, dir: &Path) -> Result<Decoder> {
 
 /// Only the interactive software path can use a prepared copy.
 pub fn open(path: &Path) -> Result<Decoder> {
+    Ok(open_source(path)?.0)
+}
+
+/// The second value indicates that the optional lossless sidecar is in use.
+pub fn open_source(path: &Path) -> Result<(Decoder, bool)> {
     let dir = directory(path);
     if Backend::from_env()? == Backend::Software && dir.is_dir() {
         match verified(path, &dir) {
             Ok(dec) => {
                 eprintln!("Verified lossless edit media");
-                return Ok(dec);
+                return Ok((dec, true));
             }
             Err(e) => eprintln!("Using original after edit media check failed: {e}"),
         }
     }
-    Decoder::open(path)
+    Ok((Decoder::open(path)?, false))
 }
 
 #[cfg(test)]

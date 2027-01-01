@@ -4,7 +4,7 @@ use crate::{
     gpu::{self, Gpu},
 };
 use anyhow::{Context, Result, bail};
-use rust_video_engine::cache::{CachedDecoder, PROXY_BYTES, SOURCE_BYTES};
+use rust_video_engine::cache::{CachedDecoder, EDIT_DISK_BYTES, PROXY_BYTES, SOURCE_BYTES};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
@@ -23,6 +23,7 @@ use winit::{
 struct Request {
     index: u32,
     proxy: bool,
+    edit: bool,
 }
 use rust_video_engine::surface::{NativeRenderer, PixelBuffer};
 type Ready = Result<(Request, Option<PixelBuffer>)>;
@@ -99,10 +100,16 @@ impl Player {
                 let mut decoder = if direct {
                     None
                 } else {
-                    Some(CachedDecoder::new(
-                        rust_video_engine::exact::open(&path)?,
-                        SOURCE_BYTES,
-                    ))
+                    let (source, prepared) = rust_video_engine::exact::open_source(&path)?;
+                    let cache = CachedDecoder::new(source, SOURCE_BYTES);
+                    let adaptive = !prepared
+                        && crate::decode::Backend::from_env()? == crate::decode::Backend::Software
+                        && std::env::var("RVE_ADAPTIVE").as_deref() != Ok("0");
+                    Some(if adaptive {
+                        cache.with_edit_cache(EDIT_DISK_BYTES)
+                    } else {
+                        cache
+                    })
                 };
                 let mut preview = proxy
                     .and_then(|(p, _)| {
@@ -153,12 +160,13 @@ impl Player {
                     let buffer = if let Some(hw) = hardware.as_mut() {
                         Some(hw.read_surface(request.index)?)
                     } else {
-                        upload.write(
-                            &decoder
-                                .as_mut()
-                                .context("No source decoder")?
-                                .read(request.index)?,
-                        );
+                        let reader = decoder.as_mut().context("No source decoder")?;
+                        let frame = if request.edit {
+                            reader.read_edit(request.index)?
+                        } else {
+                            reader.read(request.index)?
+                        };
+                        upload.write(&frame);
                         None
                     };
                     if events.send_event(Ok((request, buffer))).is_err() {
@@ -199,6 +207,7 @@ impl Player {
         let i = Request {
             index: index.min(self.info.frames - 1),
             proxy: self.dragging && self.proxy_gpu.is_some(),
+            edit: !self.playing && !self.dragging,
         };
         if self.busy {
             self.pending = Some(i);
