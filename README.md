@@ -2,7 +2,7 @@
 
 A macOS video playback prototype by [Dung Pham](https://github.com/daymanondev). It uses FFmpeg directly for decoding and wgpu on Metal for drawing. The library and the player share the same renderer.
 
-[Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
+[Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P3.2 adaptive cache](docs/p32.md) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
 
 ## Try a local clip
 
@@ -14,7 +14,13 @@ cargo run --release --locked -- play /path/to/input.mp4
 
 Click the video or press Space to play/pause. Drag the bottom bar to seek. Left/Right step one frame, Home/End jump to the beginning/end, R rotates clockwise and Escape exits. During a drag, a compatible proxy supplies previews. Releasing the pointer requests the exact source frame. Playback and frame stepping use the original unless you explicitly prepare lossless edit media. The raw stream always reads the original.
 
-## Faster full-resolution seeks on macOS
+## Adaptive caching for repeated edits
+
+The default software player keeps recently edited regions available for the current session. No preparation command is needed. When marked frames leave RAM, the player can use up to 128 MiB of temporary file space per source. The file closes with the decoder. Set `RVE_ADAPTIVE=0` for RAM-only playback.
+
+In the [P3.2 six-region benchmark](docs/p32.md), return p95 fell from 172.77 ms to 4.83 ms. First visits still took 166.81 ms at p95. See the [per-run results](docs/p32/measurements.md) and [request trace](docs/p32/requests.csv) for the full comparison.
+
+## Optional preparation for faster first visits
 
 [Measured on an Apple M4 Pro](docs/p31.md), full-resolution release p95 was **16.52 ms** with prepared all-intra media, 186.55 ms on the original alone and 171.47 ms on the P3 baseline. Preparation took 15.89 seconds and opening the prepared input took 3.30 seconds. See [per-run results](docs/p31/measurements.md) for playback memory and GPU timings.
 
