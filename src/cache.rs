@@ -96,6 +96,14 @@ impl CachedDecoder {
         true
     }
 
+    /// Catch up behind already rendered pictures. A superseding seek may
+    /// interrupt the operation without installing a partial decoder position.
+    pub(crate) fn catch_up(&mut self, index: u32, busy: impl FnMut() -> bool) {
+        if let Ok(Some(_)) = self.decoder.advance(index, false, busy) {
+            self.last = Some(index);
+        }
+    }
+
     pub(crate) fn prime(&mut self, index: u32) {
         self.decoder.prime(index);
     }

@@ -38,6 +38,8 @@ enum Request {
         playing: bool,
     },
     Remember(u32),
+    CatchUp(u32),
+    Forget,
 }
 
 // Both contexts stay on the lane's FFmpeg thread. A replay request
@@ -51,6 +53,31 @@ struct Replay {
 }
 
 impl Replay {
+    fn catch_up(
+        decoder: &mut CachedDecoder,
+        end: u32,
+        frames: &mpsc::Receiver<Request>,
+    ) -> Option<Request> {
+        let mut pending = None;
+        decoder.catch_up(end, || {
+            // A request for the exact handoff needs the work in progress.
+            // Any other request gets priority at the next packet boundary.
+            if pending.is_some() {
+                return false;
+            }
+            match frames.try_recv() {
+                Ok(r) => {
+                    let handoff = matches!(r, Request::Picture { frame, .. } if frame == end + 1);
+                    pending = Some(r);
+                    !handoff
+                }
+                Err(mpsc::TryRecvError::Empty) => false,
+                Err(mpsc::TryRecvError::Disconnected) => true,
+            }
+        });
+        pending
+    }
+
     fn arm(&mut self, path: &Path, lanes: usize, at: u32) {
         if self.target == Some(at) {
             return;
@@ -147,8 +174,17 @@ impl Layer {
                 };
                 let mut replay = Replay::default();
                 let mut ahead_time = Duration::ZERO;
-                while let Some(request) = replay.next(&frames) {
+                let mut pending = None;
+                while let Some(request) = pending.take().or_else(|| replay.next(&frames)) {
                     let (frame, measure, playing) = match request {
+                        Request::Forget => {
+                            replay = Replay::default();
+                            continue;
+                        }
+                        Request::CatchUp(end) => {
+                            pending = Replay::catch_up(&mut decoder, end, &frames);
+                            continue;
+                        }
                         Request::Remember(at) => {
                             replay.arm(&source, lanes, at);
                             continue;
@@ -247,6 +283,11 @@ pub struct Compositor {
     cancel: Option<Arc<AtomicBool>>,
 }
 
+fn replay_eligible(w: u32, h: u32, lanes: usize) -> bool {
+    let pixels = w as usize * h as usize;
+    pixels <= 1920 * 1080 && pixels * 3 / 2 <= (32 << 20) / lanes
+}
+
 impl Compositor {
     pub fn new(gpu: Gpu) -> Self {
         Self {
@@ -268,6 +309,39 @@ impl Compositor {
         }
     }
 
+    /// Only replace the spare decoder policy for a fully eligible stack.
+    pub fn use_rendered_replay(&self) -> bool {
+        if self.cancel.is_some()
+            || self.lanes < 4
+            || self.visible.len() != self.lanes
+            || !matches!(Backend::from_env(), Ok(Backend::Software))
+            || !self.layers.iter().flatten().all(|layer| {
+                let [w, h] = layer.gpu.source_size();
+                replay_eligible(w, h, self.lanes)
+            })
+        {
+            return false;
+        }
+        for layer in self.layers.iter().flatten() {
+            let _ = layer.request.send(Request::Forget);
+        }
+        true
+    }
+
+    /// Reposition the existing decoders while an uninterrupted run of
+    /// previously composited pictures is on screen. No textures are changed.
+    pub fn catch_up(&self, p: &Project, end: u32) -> Result<()> {
+        for &(lane, _, _) in &self.visible {
+            let clip = p.active(lane, end).context("Missing replay clip")?;
+            let layer = self.layers[lane].as_ref().unwrap();
+            ensure!(clip.path == layer.path, "Replay source changed");
+            layer
+                .request
+                .send(Request::CatchUp(clip.source_frame(end)))?;
+        }
+        Ok(())
+    }
+
     /// Prepare one replay position per eligible lane during worker idle time.
     /// No speculative work for scrub, export, ordinary startup or large stacks.
     pub fn remember_start(&self, p: &Project, frame: u32) {
@@ -283,9 +357,7 @@ impl Compositor {
             };
             let layer = self.layers[lane].as_ref().unwrap();
             let [w, h] = layer.gpu.source_size();
-            let pixels = w as usize * h as usize;
-            if pixels <= 1920 * 1080
-                && pixels * 3 / 2 <= (32 << 20) / self.lanes
+            if replay_eligible(w, h, self.lanes)
                 && frame + 1 < clip.end()
                 && clip.path == layer.path
             {
@@ -444,6 +516,42 @@ impl Compositor {
 mod tests {
     use super::*;
     use crate::gpu;
+    #[test]
+    #[ignore = "Requires VIDEO_SAMPLE"]
+    fn catch_up_handles_exact_and_interrupted_requests() -> Result<()> {
+        let source = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let path = Path::new(&source);
+        let mut live = CachedDecoder::timeline(Decoder::open_layer(path, 8)?, 8);
+        let mut reference = Decoder::open(path)?;
+        let (tx, rx) = mpsc::channel();
+        for (end, next) in [(184, 185), (240, 41), (89, 90), (185, 170)] {
+            tx.send(Request::Picture {
+                frame: next,
+                measure: false,
+                playing: true,
+            })?;
+            let Some(Request::Picture { frame, .. }) = Replay::catch_up(&mut live, end, &rx) else {
+                panic!("Lost a playback request");
+            };
+            assert_eq!(frame, next);
+            for index in next..=next + 1 {
+                let a = live.timeline_frame(index)?;
+                let b = reference.read(index)?;
+                assert_eq!(a.pts, b.pts);
+                for (x, y) in a.planes.iter().zip(&b.planes) {
+                    for (l, r) in x
+                        .bytes
+                        .chunks(x.stride as usize)
+                        .zip(y.bytes.chunks(y.stride as usize))
+                    {
+                        assert!(l[..x.width as usize] == r[..y.width as usize]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Requires VIDEO_SAMPLE"]
     fn replay_yields_and_preserves_exact_frames() -> Result<()> {
