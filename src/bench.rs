@@ -1,0 +1,235 @@
+use crate::{
+    decode::{Decoder, Frame},
+    gpu::{self, Gpu},
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
+    time::Instant,
+};
+
+fn fingerprint(frame: &Frame<'_>) -> Vec<u8> {
+    frame
+        .planes
+        .iter()
+        .flat_map(|p| {
+            p.bytes
+                .chunks(p.stride as usize)
+                .step_by(13)
+                .flat_map(|r| r[..p.width as usize].iter().step_by(17).copied())
+        })
+        .collect()
+}
+
+fn seek_idx(i: u32, n: u32) -> u32 {
+    ((i as u64 * 1217 + 173) % u64::from(n.min(3300))) as u32
+}
+
+pub fn bench(path: &Path, dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut decoder = Decoder::open(path)?;
+    let info = decoder.info();
+    ensure!(info.frames > 30, "Expected >30 frames");
+    let g = Gpu::new(&gpu::instance(), info, None)?;
+    let mut out = BufWriter::new(File::create(dir.join("samples.csv"))?);
+    writeln!(
+        out,
+        "mode,frame,pts,decode_ms,upload_render_wait_ms,total_ms"
+    )?;
+    let mut refs = BTreeMap::new();
+    let targets: Vec<_> = (0..105).map(|i| seek_idx(i, info.frames)).collect();
+    let mut summary = File::create(dir.join("summary.txt"))?;
+    writeln!(
+        summary,
+        "{} | Metal | {}x{} | {} frames | {:.4} fps",
+        g.adapter.get_info().name,
+        info.width,
+        info.height,
+        info.frames,
+        info.fps()
+    )?;
+    for (name, turn, seek) in [
+        ("linear", 0, false),
+        ("rotate90", 1, false),
+        ("seek", 0, true),
+    ] {
+        let tex = g.target(turn);
+        let view = tex.create_view(&Default::default());
+        let mut rows = Vec::new();
+        let warm = if seek { 5 } else { 30 };
+        let n = if seek { 105 } else { info.frames };
+        // Start each sequential pass with its own decoder, outside measured time.
+        if !seek {
+            decoder = Decoder::open(path)?;
+        }
+        for i in 0..n {
+            let idx = if seek { targets[i as usize] } else { i };
+            let start = Instant::now();
+            let frame = decoder
+                .read(idx)
+                .with_context(|| format!("reading {idx}"))?;
+            let decoded = start.elapsed().as_secs_f64() * 1000.;
+            g.upload.write(&frame);
+            g.draw(&view, info.size(turn), turn, true)?;
+            let total = start.elapsed().as_secs_f64() * 1000.;
+            if seek {
+                ensure!(
+                    refs.get(&idx) == Some(&fingerprint(&frame)),
+                    "Seek pixel mismatch at {idx}"
+                );
+            } else if name == "linear" && targets.contains(&idx) {
+                refs.insert(idx, fingerprint(&frame));
+            }
+            if i >= warm {
+                rows.push((idx, frame.pts, decoded, total - decoded, total));
+            }
+        }
+        let mut times: Vec<_> = rows.iter().map(|r| r.4).collect();
+        times.sort_by(f64::total_cmp);
+        let len = times.len();
+        let budget = 1000. / info.fps();
+        let line = format!(
+            "{name} n={len} avg={:.4} p50={:.4} p95={:.4} max={:.4} ms over_budget={}",
+            times.iter().sum::<f64>() / len as f64,
+            times[(len * 50).div_ceil(100) - 1],
+            times[(len * 95).div_ceil(100) - 1],
+            times[len - 1],
+            times.iter().filter(|&&x| x > budget).count()
+        );
+        println!("{line}");
+        writeln!(summary, "{line}")?;
+        for (idx, pts, d, g, t) in rows {
+            writeln!(out, "{name},{idx},{pts},{d:.6},{g:.6},{t:.6}")?;
+        }
+        out.flush()?;
+    }
+    writeln!(
+        summary,
+        "105/105 seeks matched sampled YUV across all three planes"
+    )?;
+    Ok(())
+}
+
+fn png(path: &Path, [w, h]: [u32; 2], bytes: &[u8]) -> Result<()> {
+    let mut encoder = png::Encoder::new(BufWriter::new(File::create(path)?), w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(bytes)?;
+    writer.finish()?;
+    Ok(())
+}
+
+fn verify_color(frame: &Frame<'_>, rgba: &[u8]) -> u8 {
+    let mut worst = 0;
+    let w = frame.planes[0].width;
+    for y in (0..frame.planes[0].height).step_by(29) {
+        for x in (0..w).step_by(31) {
+            let read = |p: usize, px: u32, py: u32| {
+                frame.planes[p].bytes[(py * frame.planes[p].stride + px) as usize] as f64
+            };
+            let chroma = |p: usize| {
+                let sx = x as f64 * 0.5;
+                let sy = (y as f64 * 0.5 - 0.25).max(0.);
+                let mix = |a: f64, b: f64, t: f64| a * (1. - t) + b * t;
+                let row = |j: u32| {
+                    let i = sx as u32;
+                    mix(
+                        read(p, i, j),
+                        read(p, (i + 1).min(w / 2 - 1), j),
+                        sx.fract(),
+                    )
+                };
+                mix(
+                    row(sy as u32),
+                    row((sy as u32 + 1).min(frame.planes[p].height - 1)),
+                    sy.fract(),
+                ) - 128.
+            };
+            let l = (read(0, x, y) - 16.) * 255. / 219.;
+            let u = chroma(1) * 255. / 224.;
+            let v = chroma(2) * 255. / 224.;
+            let expected = [
+                l + 1.5748 * v,
+                l - 0.187324 * u - 0.468124 * v,
+                l + 1.8556 * u,
+                255.,
+            ];
+            for (i, c) in expected.iter().enumerate() {
+                worst = worst.max(rgba[((y * w + x) * 4) as usize + i].abs_diff(c.round() as u8));
+            }
+        }
+    }
+    worst
+}
+
+pub fn verify(path: &Path, dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut decoder = Decoder::open(path)?;
+    let info = decoder.info();
+    let g = Gpu::new(&gpu::instance(), info, None)?;
+    let mut worst = 0;
+    let mut color = 0;
+    for idx in [0, 41, 70, 1985, 2014, info.frames - 1] {
+        let frame = decoder.read(idx)?;
+        g.upload.write(&frame);
+        let mut base = vec![];
+        for turn in 0..4 {
+            let target = g.target(turn);
+            let size = info.size(turn);
+            g.draw(&target.create_view(&Default::default()), size, turn, true)?;
+            let rgba = g.readback(&target)?;
+            if idx == 41 && turn <= 1 {
+                png(
+                    &dir.join(format!("frame-{idx}-{}.png", turn * 90)),
+                    size,
+                    &rgba,
+                )?;
+            }
+            if turn == 0 {
+                color = color.max(verify_color(&frame, &rgba));
+                base = rgba;
+                continue;
+            }
+            let (w, h) = (info.width as usize, info.height as usize);
+            for (i, pixel) in base.chunks_exact(4).enumerate() {
+                let (x, y) = (i % w, i / w);
+                let j = match turn {
+                    1 => x * h + (h - y - 1),
+                    2 => w * h - i - 1,
+                    _ => (w - x - 1) * h + y,
+                };
+                for c in 0..4 {
+                    worst = worst.max(pixel[c].abs_diff(rgba[j * 4 + c]));
+                }
+            }
+        }
+    }
+    println!(
+        "6 frames, 4 orientations, max rotation error {worst}/255, sampled BT.709 max error {color}/255"
+    );
+    ensure!(worst <= 2 && color <= 3, "Pixel verification failed");
+    Ok(())
+}
+
+pub fn stream(path: &Path, first: u32, count: u32, turn: u32) -> Result<()> {
+    let mut d = Decoder::open(path)?;
+    let info = d.info();
+    ensure!(
+        turn < 4 && first < info.frames && count <= info.frames - first,
+        "Invalid range or rotation"
+    );
+    let g = Gpu::new(&gpu::instance(), info, None)?;
+    let target = g.target(turn);
+    let view = target.create_view(&Default::default());
+    let mut out = std::io::stdout().lock();
+    for i in first..first + count {
+        g.upload.write(&d.read(i)?);
+        g.draw(&view, info.size(turn), turn, false)?;
+        out.write_all(&g.readback(&target)?)?;
+    }
+    Ok(())
+}

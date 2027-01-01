@@ -1,3 +1,4 @@
+mod bench;
 mod controls;
 use rust_video_engine::{decode, gpu};
 mod player;
@@ -22,6 +23,13 @@ fn main() -> Result<()> {
         [cmd, file] if cmd == "play" || cmd == "smoke" => {
             player::run(Path::new(file), cmd == "smoke")
         }
-        _ => bail!("Usage: rust-video-engine play|smoke INPUT"),
+        [cmd, file, out] if cmd == "bench" => bench::bench(Path::new(file), Path::new(out)),
+        [cmd, file, out] if cmd == "verify" => bench::verify(Path::new(file), Path::new(out)),
+        [cmd, file, first, n, turn] if cmd == "stream" => {
+            bench::stream(Path::new(file), first.parse()?, n.parse()?, turn.parse()?)
+        }
+        _ => bail!(
+            "Usage: rust-video-engine play|smoke INPUT  or  bench|verify INPUT OUT_DIR  or  stream INPUT FIRST COUNT QUARTER_TURNS"
+        ),
     }
 }
