@@ -197,20 +197,7 @@ pub fn stages(path: &std::path::Path) -> Result<()> {
     ensure!(p.info().frames >= 100, "Need at least 100 frames");
     let g = Gpu::new(&gpu::instance(), p.info(), None)?;
     let panel = panel::Panel::new(&g, 2.);
-    let texture = g.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Stage timing"),
-        size: wgpu::Extent3d {
-            width: 2000,
-            height: 1640,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: g.format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
+    let texture = g.target_size([2000, 1640]);
     let view = texture.create_view(&Default::default());
     let size = [2000, 1640 - (panel::height(p.tracks.len()) * 2.) as u32];
     let mut video = Compositor::new(g);

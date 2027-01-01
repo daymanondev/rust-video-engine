@@ -1,7 +1,11 @@
 //! Concurrent per-lane FFmpeg decoders. A frame barrier keeps uploads
 //! aligned to one timeline position before the shared Metal pass.
 use super::Project;
-use crate::{cache::CachedDecoder, decode::Decoder, gpu::Gpu};
+use crate::{
+    cache::CachedDecoder,
+    decode::Decoder,
+    gpu::{Gpu, Staging},
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     path::{Path, PathBuf},
@@ -21,20 +25,28 @@ pub struct Stats {
     pub scratch: usize,
 }
 
+struct Reply {
+    stats: Stats,
+    staged: Option<Staging>,
+}
+
 struct Layer {
+    recycle: mpsc::Sender<Staging>,
     path: PathBuf,
     gpu: Gpu,
     request: mpsc::Sender<(u32, bool)>,
-    ready: mpsc::Receiver<Result<Stats>>,
+    ready: mpsc::Receiver<Result<Reply>>,
 }
 
 impl Layer {
     fn open(gpu: &Gpu, path: &Path, lanes: usize, cancel: Option<Arc<AtomicBool>>) -> Result<Self> {
+        let (recycle, free) = mpsc::channel::<Staging>();
         let (start, work) = mpsc::channel::<crate::gpu::Upload>();
         let (init, metadata) = mpsc::channel();
         let (request, frames) = mpsc::channel();
         let (done, ready) = mpsc::channel();
         let source = path.to_owned();
+        let reuse_uploads = cancel.is_none();
         thread::Builder::new()
             .name("timeline-video".into())
             .spawn(move || {
@@ -59,23 +71,32 @@ impl Layer {
                 };
                 for (frame, measure) in frames {
                     let start = if measure { Some(Instant::now()) } else { None };
-                    let result = decoder
-                        .timeline_frame(frame)
-                        .map(|f| {
-                            let decoded = start.map(|_| Instant::now());
+                    let result = (|| -> Result<Reply> {
+                        let f = decoder.timeline_frame(frame)?;
+                        let decoded = start.map(|_| Instant::now());
+                        // A busy or oversized buffer uses the original path.
+                        // Never wait for a mapping or omit a picture.
+                        let staged = free.try_recv().ok();
+                        if let Some(buffer) = &staged {
+                            buffer.write(&f);
+                        } else {
                             upload.write(&f);
-                            match (start, decoded) {
-                                (Some(a), Some(b)) => (b - a, b.elapsed()),
-                                _ => Default::default(),
-                            }
+                        }
+                        let (decode, upload) = match (start, decoded) {
+                            (Some(a), Some(b)) => (b - a, b.elapsed()),
+                            _ => Default::default(),
+                        };
+                        Ok(Reply {
+                            staged,
+                            stats: Stats {
+                                decode,
+                                upload,
+                                hits: decoder.hits + decoder.disk_hits,
+                                resident: decoder.resident_bytes(),
+                                scratch: decoder.disk_bytes(),
+                            },
                         })
-                        .map(|(decode, upload)| Stats {
-                            decode,
-                            upload,
-                            hits: decoder.hits + decoder.disk_hits,
-                            resident: decoder.resident_bytes(),
-                            scratch: decoder.disk_bytes(),
-                        });
+                    })();
                     if done.send(result).is_err() {
                         break;
                     }
@@ -87,12 +108,16 @@ impl Layer {
             "Source exceeds texture limit"
         );
         let gpu = gpu.layer(info);
+        if reuse_uploads && let Some(buffer) = Staging::new(&gpu.device, &gpu.upload, lanes) {
+            let _ = recycle.send(buffer);
+        }
         start
             .send(gpu.upload.clone())
             .map_err(|_| anyhow::anyhow!("Video worker exited"))?;
         Ok(Self {
             path: path.to_owned(),
             gpu,
+            recycle,
             request,
             ready,
         })
@@ -145,6 +170,9 @@ impl Compositor {
 
     fn dispatch(&mut self, p: &Project, frame: u32) -> Result<()> {
         self.visible.clear();
+        if self.cancel.is_none() && !self.layers.is_empty() {
+            self.gpu.device.poll(PollType::Poll)?;
+        }
         let n = p.tracks.len();
         if self.lanes != n {
             self.layers.clear();
@@ -173,6 +201,8 @@ impl Compositor {
     }
     fn finish(&mut self) -> Result<usize> {
         let mut result = Ok(());
+        let mut copies = None;
+        let mut buffers = Vec::new();
         self.stats = Stats::default();
         for &(lane, _, _) in &self.visible {
             let done = self.layers[lane]
@@ -182,7 +212,15 @@ impl Compositor {
                 .recv()
                 .context("Decoder exited")?;
             match done {
-                Ok(s) => {
+                Ok(Reply { stats: s, staged }) => {
+                    if let Some(buffer) = staged {
+                        let layer = self.layers[lane].as_ref().unwrap();
+                        let encoder = copies.get_or_insert_with(|| {
+                            self.gpu.device.create_command_encoder(&Default::default())
+                        });
+                        buffer.encode(encoder, &layer.gpu.upload);
+                        buffers.push((buffer, layer.recycle.clone()));
+                    }
                     self.stats.decode = self.stats.decode.max(s.decode);
                     self.stats.upload = self.stats.upload.max(s.upload);
                     self.stats.hits += s.hits;
@@ -190,6 +228,12 @@ impl Compositor {
                     self.stats.scratch += s.scratch;
                 }
                 Err(e) => result = Err(e),
+            }
+        }
+        if let Some(encoder) = copies {
+            self.gpu.upload.queue.submit([encoder.finish()]);
+            for (buffer, sender) in buffers {
+                buffer.recycle(sender);
             }
         }
         result?;

@@ -1,5 +1,7 @@
+mod staging;
 use crate::decode::{Frame, Info};
 use anyhow::{Context, Result, ensure};
+pub(crate) use staging::Staging;
 use wgpu::*;
 
 #[derive(Clone)]
