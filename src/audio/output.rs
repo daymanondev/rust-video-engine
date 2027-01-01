@@ -285,6 +285,82 @@ impl Output {
     }
 }
 
+/// Real-time device clock and stereo output for a compiled multitrack mix.
+pub struct TimelineOutput {
+    _stream: Stream,
+    state: Arc<State>,
+    info: Info,
+    rate: u32,
+}
+impl TimelineOutput {
+    pub fn open(project: &crate::timeline::Project, silent: bool) -> Result<Option<Self>> {
+        let device = cpal::default_host()
+            .default_output_device()
+            .context("No default audio output")?;
+        let config = device.default_output_config()?;
+        ensure!(
+            config.sample_format() == SampleFormat::F32 && config.channels() == 2,
+            "Expected a stereo float output device"
+        );
+        let rate = config.sample_rate().0;
+        let mix = super::timeline::TimelineMix::open(project, rate)?;
+        if mix.is_silent() {
+            return Ok(None);
+        }
+        let state = Arc::new(State::default());
+        let callback = state.clone();
+        let error = state.clone();
+        let mut cursor = Cursor::default();
+        let stream = device.build_output_stream(
+            &config.config(),
+            move |pcm: &mut [f32], info| {
+                let stamp = info.timestamp();
+                let delay = stamp
+                    .playback
+                    .duration_since(&stamp.callback)
+                    .unwrap_or_default();
+                cursor.fill(
+                    &callback,
+                    |sample, _, buffer| {
+                        mix.render(sample, buffer);
+                        true
+                    },
+                    pcm,
+                    Instant::now() + delay,
+                    delay,
+                );
+                if silent {
+                    std::hint::black_box(&*pcm);
+                    pcm.fill(0.);
+                }
+            },
+            move |_| error.failed.store(true, Release),
+            None,
+        )?;
+        stream.play()?;
+        Ok(Some(Self {
+            _stream: stream,
+            state,
+            info: project.info(),
+            rate,
+        }))
+    }
+    pub fn play(&self, frame: u32) {
+        self.state
+            .seek(Some(sample_at(frame, self.info, self.rate)));
+    }
+    pub fn pause(&self) {
+        self.state.seek(None);
+    }
+    pub fn origin(&self) -> Option<Instant> {
+        let a = self.state.clock()?;
+        a.at.checked_sub(Duration::from_secs_f64(a.sample as f64 / self.rate as f64))
+    }
+    pub fn failed(&self) -> bool {
+        self.state.failed.load(Acquire)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
