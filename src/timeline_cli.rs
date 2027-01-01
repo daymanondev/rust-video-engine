@@ -33,6 +33,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let mut p = Project::open(path)?;
     match (cmd.as_str(), rest) {
+        ("scrub", []) => return crate::editor::scrub::measure(&p),
         ("show", []) => {
             println!("{}", std::fs::read_to_string(path)?);
             return Ok(());

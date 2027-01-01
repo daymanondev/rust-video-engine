@@ -5,13 +5,14 @@ use wgpu::{util::DeviceExt, *};
 pub const ROW: f32 = 28.;
 pub const LEFT: f32 = 60.;
 pub const RIGHT: f32 = 20.;
-pub const TOOLS: f32 = 42.;
+pub const RULER: f32 = 35.;
+pub const TOOLS: f32 = 52.;
 pub const BUTTONS: [&str; 8] = [
     "PLAY", "SPLIT", "JOIN", "IN", "OUT", "MUTE", "DELETE", "SAVE",
 ];
 pub const BUTTON: f32 = 77.;
 pub fn height(n: usize) -> f32 {
-    TOOLS + ROW * n as f32 + 32.
+    TOOLS + ROW * n as f32 + 22.
 }
 
 struct Canvas {
@@ -129,24 +130,32 @@ impl Panel {
             let left = 12. + BUTTON * i as f32;
             c.rect(
                 left,
-                top + 7.,
+                top + 5.,
                 BUTTON - 6.,
                 27.,
                 if i == 0 { gold } else { 0x293241 },
             );
             c.text(
                 left + (BUTTON - 6. - label.len() as f32 * 10.) / 2.,
-                top + 16.,
+                top + 14.,
                 label,
                 if i == 0 { ink } else { white },
             );
         }
         c.text(
             width - 157.,
-            top + 16.,
+            top + 14.,
             &format!("{:05} / {:05}", frame, frames - 1),
             white,
         );
+        let ruler = top + RULER;
+        c.text(9., ruler + 3., "SEEK", gold);
+        c.rect(LEFT, ruler + 6., range, 2., 0x596479);
+        c.rect(LEFT, ruler + 6., x(frame) - LEFT, 2., gold);
+        for tick in 0..=20 {
+            c.rect(LEFT + range * tick as f32 / 20., ruler + 4., 1., 6., dim);
+        }
+        c.rect(x(frame) - 4., ruler + 2., 8., 10., gold);
         for (index, track) in p.tracks.iter().enumerate() {
             let y = top + TOOLS + index as f32 * ROW;
             c.text(
@@ -191,7 +200,7 @@ impl Panel {
             gold,
         );
         c.rect(pos - 4., top + TOOLS - 5., 8., 5., gold);
-        c.text(15., h - 20., note, dim);
+        c.text(15., h - 17., note, dim);
         let buffer = gpu.device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("Timeline rectangles"),
             contents: bytemuck::cast_slice(&c.rects),

@@ -6,6 +6,10 @@ use std::{
     ffi::{CStr, CString},
     path::Path,
     ptr::{null, null_mut},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -88,6 +92,7 @@ fn interactive_threads(cpus: usize, width: i32, height: i32, h264: bool) -> i32 
 pub struct Decoder {
     forward_window: u32,
     skip_preroll: bool,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
     backend: Backend,
     mapped: *mut AVFrame,
     chroma: [Vec<u8>; 2],
@@ -175,6 +180,7 @@ impl Decoder {
         let mut d = Self {
             forward_window: 0,
             skip_preroll: false,
+            cancel: None,
             backend,
             mapped: null_mut(),
             chroma: Default::default(),
@@ -414,6 +420,14 @@ impl Decoder {
             }
             self.next = None;
             loop {
+                // A cancelled scrub leaves next unset so a later request reseeks.
+                if self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::Relaxed))
+                {
+                    bail!("Superseded timeline preview");
+                }
                 let r = avcodec_receive_frame(self.codec, self.frame);
                 if r == AVERROR(EAGAIN) {
                     ensure!(!self.draining, "Unexpected request for data after EOF");

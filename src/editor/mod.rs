@@ -1,4 +1,5 @@
 mod panel;
+pub(crate) mod scrub;
 use crate::gpu::{self, Gpu};
 use anyhow::{Context, Result, bail, ensure};
 use rust_video_engine::{
@@ -36,6 +37,8 @@ struct Editor {
     lane: usize,
     note: String,
     mouse: [f32; 2],
+    scrub: Option<scrub::Scrub>,
+    sample_after: Instant,
     drag: Option<(usize, u32, u32)>,
     dirty: bool,
     smoke: bool,
@@ -87,6 +90,8 @@ impl Editor {
             lane: 0,
             note: HELP.into(),
             mouse: [0.; 2],
+            scrub: None,
+            sample_after: Instant::now(),
             drag: None,
             dirty: false,
             smoke,
@@ -111,7 +116,15 @@ impl Editor {
         Ok(())
     }
     fn present(&mut self) -> Result<Instant> {
-        self.prepare(self.frame)?;
+        if self.scrub.is_none() {
+            self.prepare(self.frame)?;
+        }
+        let preview = self.scrub.as_ref().and_then(scrub::Scrub::image);
+        let (video, shown, note) = match preview {
+            Some((v, frame, true)) => (v, frame, "PROXY PREVIEW    RELEASE FOR ORIGINAL"),
+            Some((v, frame, false)) => (v, frame, "SOURCE PREVIEW    RELEASE TO SET PLAYHEAD"),
+            None => (&self.video, self.frame, self.note.as_str()),
+        };
         let output = match self.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
@@ -123,7 +136,7 @@ impl Editor {
         let view = output.texture.create_view(&Default::default());
         let bar =
             (panel::height(self.project.tracks.len()) * self.window.scale_factor() as f32) as u32;
-        self.video.draw(
+        video.draw(
             &view,
             [
                 self.config.width,
@@ -138,9 +151,9 @@ impl Editor {
             &self.project,
             panel::Status {
                 lane: self.lane,
-                frame: self.frame,
+                frame: shown,
                 playing: self.start.is_some(),
-                note: &self.note,
+                note,
             },
         );
         self.window.pre_present_notify();
@@ -184,6 +197,41 @@ impl Editor {
     }
     fn tick(&mut self, el: &ActiveEventLoop) -> Result<()> {
         el.set_control_flow(ControlFlow::Wait);
+        let cursor = if self.scrub.is_some() {
+            self.cursor_frame()
+        } else {
+            0
+        };
+        if let Some(scrub) = &mut self.scrub {
+            // Coalesce high-frequency pointer input so one render can complete
+            // between updates even on a 120 Hz display.
+            if cursor != scrub.target && Instant::now() >= self.sample_after {
+                scrub.seek(cursor)?;
+                self.sample_after = Instant::now() + Duration::from_millis(33);
+            }
+            match scrub.poll() {
+                Ok(true) => {
+                    self.window.request_redraw();
+                    if cursor != scrub.target {
+                        el.set_control_flow(ControlFlow::WaitUntil(self.sample_after));
+                    }
+                }
+                Ok(false) if scrub.image().is_none() => el.set_control_flow(
+                    ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(2)),
+                ),
+                Ok(false) if cursor != scrub.target => {
+                    el.set_control_flow(ControlFlow::WaitUntil(self.sample_after))
+                }
+                Ok(false) => (),
+                Err(err) => {
+                    self.note = format!("Preview unavailable: {err}");
+                    self.frame = scrub.target;
+                    self.scrub = None;
+                    self.window.request_redraw();
+                }
+            }
+            return Ok(());
+        }
         let Some((first, epoch)) = self.start else {
             return Ok(());
         };
@@ -300,13 +348,32 @@ impl Editor {
         };
         self.edit(edit)
     }
+    fn cursor_frame(&self) -> u32 {
+        let range = (self.size()[0] - panel::LEFT - panel::RIGHT).max(1.);
+        let frames = self.project.info().frames;
+        ((((self.mouse[0] - panel::LEFT) / range).clamp(0., 1.) * frames as f32) as u32)
+            .min(frames - 1)
+    }
     fn pointer(&mut self, pressed: bool) -> Result<()> {
         let [w, h] = self.size();
         let top = h - panel::height(self.project.tracks.len());
         let [x, y] = self.mouse;
-        let frame = (((x - panel::LEFT) / (w - panel::LEFT - panel::RIGHT)).clamp(0., 1.)
-            * self.project.info().frames as f32) as u32;
-        let frame = frame.min(self.project.info().frames - 1);
+        let frame = self.cursor_frame();
+        if !pressed && self.scrub.take().is_some() {
+            self.frame = frame;
+            return Ok(());
+        }
+        if pressed
+            && (top + panel::RULER..top + panel::TOOLS).contains(&y)
+            && x >= panel::LEFT
+            && x <= w - panel::RIGHT
+        {
+            self.pause();
+            self.drag = None;
+            self.sample_after = Instant::now() + Duration::from_millis(66);
+            self.scrub = Some(scrub::Scrub::start(&self.video.gpu, &self.project, frame)?);
+            return Ok(());
+        }
         let lane = ((y - top - panel::TOOLS) / panel::ROW) as usize;
         if pressed {
             self.drag = None;
@@ -520,6 +587,9 @@ impl ApplicationHandler for App {
                 return;
             }
             WindowEvent::RedrawRequested if e.start.is_none() && !e.smoke => {
+                if e.scrub.as_ref().is_some_and(|s| s.image().is_none()) {
+                    return;
+                }
                 if let Err(err) = e.present() {
                     self.fail(el, err);
                 }
@@ -529,6 +599,10 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 e.mouse = position.to_logical::<f32>(e.window.scale_factor()).into();
                 return;
+            }
+            WindowEvent::Focused(false) if e.scrub.is_some() => {
+                e.scrub = None;
+                Ok(())
             }
             WindowEvent::MouseInput {
                 state,
@@ -550,9 +624,13 @@ impl ApplicationHandler for App {
                 {
                     return;
                 }
+                e.scrub = None;
                 e.key(key)
             }
-            WindowEvent::DroppedFile(path) => e.drop_media(&path),
+            WindowEvent::DroppedFile(path) => {
+                e.scrub = None;
+                e.drop_media(&path)
+            }
             _ => return,
         };
         self.confirming = false;

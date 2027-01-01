@@ -9,6 +9,7 @@ mkdir -p .local
 mkdir "$out"
 bin=target/release/rust-video-engine
 cp "$src" "$out/sample.mp4"
+scripts/proxy.sh "$out/sample.mp4"
 for n in 2 4 8; do
     "$bin" timeline demo "$out/grid-$n.rvt" "$out/sample.mp4" "$n" grid
 done

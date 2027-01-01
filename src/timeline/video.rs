@@ -5,7 +5,7 @@ use crate::{cache::CachedDecoder, decode::Decoder, gpu::Gpu};
 use anyhow::{Context, Result, ensure};
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, atomic::AtomicBool, mpsc},
     thread,
 };
 use wgpu::*;
@@ -25,7 +25,7 @@ struct Layer {
 }
 
 impl Layer {
-    fn open(gpu: &Gpu, path: &Path, lanes: usize) -> Result<Self> {
+    fn open(gpu: &Gpu, path: &Path, lanes: usize, cancel: Option<Arc<AtomicBool>>) -> Result<Self> {
         let (start, work) = mpsc::channel::<crate::gpu::Upload>();
         let (init, metadata) = mpsc::channel();
         let (request, frames) = mpsc::channel();
@@ -34,7 +34,7 @@ impl Layer {
         thread::Builder::new()
             .name("timeline-video".into())
             .spawn(move || {
-                let decoder = match Decoder::open_layer(&source, lanes) {
+                let mut decoder = match Decoder::open_layer(&source, lanes) {
                     Ok(d) => d,
                     Err(e) => {
                         let _ = init.send(Err(e));
@@ -47,7 +47,12 @@ impl Layer {
                 let Ok(upload) = work.recv() else {
                     return;
                 };
-                let mut decoder = CachedDecoder::timeline(decoder, lanes);
+                let mut decoder = if let Some(signal) = cancel {
+                    decoder.cancel = Some(signal);
+                    CachedDecoder::new(decoder, 0)
+                } else {
+                    CachedDecoder::timeline(decoder, lanes)
+                };
                 for frame in frames {
                     let result =
                         decoder
@@ -87,6 +92,7 @@ pub struct Compositor {
     visible: Vec<(usize, [f32; 4], f32)>,
     lanes: usize,
     pub stats: Stats,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Compositor {
@@ -97,6 +103,15 @@ impl Compositor {
             visible: vec![],
             lanes: 0,
             stats: Stats::default(),
+            cancel: None,
+        }
+    }
+
+    /// Use a separate set of cancellable workers for transient scrub frames.
+    pub fn preview(gpu: Gpu, signal: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel: Some(signal),
+            ..Self::new(gpu)
         }
     }
 
@@ -119,7 +134,7 @@ impl Compositor {
             };
             let slot = &mut self.layers[lane];
             if slot.as_ref().is_none_or(|l| l.path != clip.path) {
-                *slot = Some(Layer::open(&self.gpu, &clip.path, n)?);
+                *slot = Some(Layer::open(&self.gpu, &clip.path, n, self.cancel.clone())?);
             }
             self.visible.push((lane, clip.rect, clip.opacity));
         }
