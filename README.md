@@ -1,8 +1,8 @@
 # Rust Video Engine · macOS prototype
 
-A macOS video playback prototype by [Dung Pham](https://github.com/daymanondev). It uses FFmpeg directly for decoding and wgpu on Metal for drawing. The library and the player share the same renderer.
+A macOS video playback prototype by [Dung Pham](https://github.com/daymanondev). It uses FFmpeg directly for decoding and resampling, wgpu on Metal for drawing and CPAL on Core Audio for sound. The library and the player share the same renderer.
 
-[Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P3.3 seeking and playback](docs/p33.md) · [P3.2 adaptive cache](docs/p32.md) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
+[Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P4 audio and A/V sync](docs/p4.md) · [P3.3 seeking and playback](docs/p33.md) · [P3.2 adaptive cache](docs/p32.md) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
 
 ## Try a local clip
 
@@ -12,13 +12,31 @@ Use an Apple Silicon Mac with Xcode command line tools, Rust, pkg-config and FFm
 cargo run --release --locked -- play /path/to/input.mp4
 ```
 
-Click the video or press Space to play/pause. Drag the bottom bar to seek. Left/Right step one frame, Home/End jump to the beginning/end, R rotates clockwise and Escape exits. During a drag, a compatible proxy supplies previews. Releasing the pointer requests the exact source frame. Playback and frame stepping use the original unless you explicitly prepare lossless edit media. The raw stream always reads the original.
+Click the video or press Space to play/pause. Drag the waveform to seek. Left/Right step one frame, Home/End jump to the beginning/end, R rotates clockwise and Escape exits. During a drag, a compatible proxy supplies previews. Releasing the pointer requests the exact source frame. Playback and frame stepping use the original unless you explicitly prepare lossless edit media. The raw stream always reads the original.
+
+## Audio preview and WAV export
+
+Playback starts with sound on a supported stereo output. Press **M** or click the speaker to mute. **Up/Down** adjust the original audio in five percentage point steps. Drop a local audio file onto the window to add or replace one background track. This pauses playback while the player loads the mix. Press **Space** to resume, **[** or **]** to adjust the background level and **Backspace** to remove the background track.
+
+The gold waveform shows the original. Teal shows the background. Drag either matching slider for finer control. The waveforms show peak levels before gain. Loading a new mix resets gains to 80% original and 20% background. The original plays at 100% by itself. Session controls do not modify the input file or carry over to the command line.
+
+```sh
+cargo build --release --locked
+engine=target/release/rust-video-engine
+"$engine" play input.mp4 background.wav
+"$engine" extract input.mp4 original.wav
+"$engine" mix input.mp4 background.wav mix.wav 0.8 0.2
+```
+
+Both export commands write a new stereo 48 kHz PCM16 WAV matching the video length. Short tracks end in silence and long ones are trimmed. The two optional linear gains range from 0 to 1 and default to 0.8 and 0.2. The mixer clamps peaks, so reduce levels if the sum clips. Exports refuse to overwrite existing files.
+
+Audio is decoded into RAM when a clip opens. The current limit is 33,554,432 stereo frames per track, about 11 minutes 39 seconds at 48 kHz. Set `RVE_AUDIO=0` to play video only. The player can fall back to video alone when the default output is unavailable or the original track cannot load. Explicit background loading reports errors. See [P4 measurements and limitations](docs/p4.md) for the memory cost and estimated sync during playback and seeks.
 
 ## Seeking and playback on the original
 
 The [P3.3 comparison](docs/p33.md) measured first-visit p95 of **75.37 ms** on an Apple M4 Pro, down from 165.06 ms in a fresh P3.2 run. The seek benchmark used 57.45 MiB more peak resident memory. See the [individual runs and timing data](docs/p33/measurements.md) for the playback results and outliers.
 
-The software player scales H.264 decoder threads from 4 to 12 for sources up to 2,073,600 pixels. Nearby forward H.264 requests can reuse decoder state. Set `RVE_FAST_SEEK=0` for the old four-thread seek policy. Playback prepares one frame ahead and waits for its deadline. Set `RVE_EARLY_FRAME=0` to request the next frame at the deadline. Run `target/release/rust-video-engine pace /path/to/input.mp4` to record 900 presentation intervals as CSV on a clip with at least 901 frames.
+The software player scales H.264 decoder threads from 4 to 12 for sources up to 2,073,600 pixels. Nearby forward H.264 requests can reuse decoder state. Set `RVE_FAST_SEEK=0` for the old four-thread seek policy. Playback prepares one frame ahead and waits for its deadline. Set `RVE_EARLY_FRAME=0` to request the next frame at the deadline. Run `target/release/rust-video-engine pace /path/to/input.mp4` to record 900 video-only presentation intervals as CSV on a clip with at least 901 frames.
 
 ## Adaptive caching for repeated edits
 
@@ -51,7 +69,7 @@ target/release/rust-video-engine play "$clip"
 2. Each plane is uploaded with its source stride to one reusable R8 texture. The WGSL shader converts limited-range BT.709 YUV420P to RGB, accounts for left chroma siting and rotates by quarter turns in one pass. wgpu uses Metal. The player also draws a transport strip.
 3. The library can draw to an offscreen target or to a window. Use readback only for validation and offline output. The window avoids CPU readback. The optional native path shares VideoToolbox surfaces with Metal directly.
 
-Tested on Apple M4 Pro, macOS 27.2, Rust 1.91.1, FFmpeg 8.1.1 and wgpu 26.0.1. Scope is one zero-based, constant-rate 8-bit SDR clip with even dimensions, known frame count and fixed format, plus its proxy. No audio, VFR, HDR, automatic orientation metadata, multi-track timeline, Windows or built-in encoder. The FFmpeg CLI creates proxies, lossless edit media and local demos.
+Tested on Apple M4 Pro, macOS 27.2, Rust 1.91.1, FFmpeg 8.1.1 and wgpu 26.0.1. Scope is one zero-based, constant-rate 8-bit SDR clip with even dimensions, known frame count and fixed format, plus its proxy. The prototype does not support variable frame rates, HDR, automatic orientation metadata, a multi-clip timeline, Windows or built-in video encoding. The FFmpeg CLI creates proxies, lossless edit media and local demos.
 
 ## Initial measurements
 
