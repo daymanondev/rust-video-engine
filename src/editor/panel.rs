@@ -1,4 +1,8 @@
-use font8x8::{BASIC_FONTS, UnicodeFonts};
+use super::typeface::{
+    CELL, PADDING,
+    Style::{self, Body, Button, Hint},
+    Typeface,
+};
 use rust_video_engine::timeline::Project;
 use wgpu::{util::DeviceExt, *};
 
@@ -8,23 +12,27 @@ pub const RIGHT: f32 = 20.;
 pub const RULER: f32 = 35.;
 pub const TOOLS: f32 = 52.;
 pub const BUTTONS: [&str; 8] = [
-    "PLAY", "SPLIT", "JOIN", "IN", "OUT", "MUTE", "DELETE", "SAVE",
+    "Play", "Split", "Join", "Trim In", "Trim Out", "Mute", "Delete", "Save",
 ];
 pub const BUTTON: f32 = 77.;
 pub fn height(n: usize) -> f32 {
     TOOLS + ROW * n as f32 + 22.
 }
 
-struct Canvas {
-    rects: Vec<[f32; 8]>,
+struct Canvas<'a> {
+    font: &'a Typeface,
+    rects: Vec<[f32; 12]>,
     width: f32,
     height: f32,
 }
-impl Canvas {
+impl Canvas<'_> {
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: u32) {
         if w <= 0. || h <= 0. {
             return;
         }
+        self.quad([x, y, w, h], color, [-1., 0., 0., 0.]);
+    }
+    fn quad(&mut self, [x, y, w, h]: [f32; 4], color: u32, glyph: [f32; 4]) {
         self.rects.push([
             x / self.width,
             y / self.height,
@@ -34,31 +42,54 @@ impl Canvas {
             ((color >> 8) & 255) as f32 / 255.,
             (color & 255) as f32 / 255.,
             1.,
+            glyph[0],
+            glyph[1],
+            glyph[2],
+            glyph[3],
         ]);
     }
-    fn text(&mut self, mut x: f32, y: f32, s: &str, color: u32) {
-        for c in s.chars() {
-            if let Some(glyph) = BASIC_FONTS.get(c) {
-                for (r, bits) in glyph.iter().enumerate() {
-                    for col in 0..8 {
-                        if bits & (1 << col) != 0 {
-                            self.rect(
-                                x + col as f32 * 1.25,
-                                y + r as f32 * 1.25,
-                                1.25,
-                                1.25,
-                                color,
-                            );
-                        }
-                    }
-                }
-            }
-            x += 10.;
+    fn text(&mut self, style: Style, mut x: f32, center: f32, text: &str, color: u32, end: f32) {
+        if x >= end {
+            return;
         }
+        let cell = CELL as f32;
+        let snap = |v: f32| (v * self.font.scale).round() / self.font.scale;
+        let clipped = x + self.font.width(style, text) > end;
+        for ch in text.chars() {
+            let advance = self.font.advance(style, ch);
+            let last = clipped && x + advance + self.font.advance(style, '…') > end;
+            let ch = if last { '…' } else { ch };
+            if x + self.font.advance(style, ch) > end {
+                break;
+            }
+            if ch != ' ' {
+                self.quad(
+                    [
+                        snap(x) - PADDING as f32,
+                        snap(center - cell / 2.),
+                        cell,
+                        cell,
+                    ],
+                    color,
+                    self.font.glyph(style, ch),
+                );
+            }
+            if last {
+                break;
+            }
+            x += advance;
+        }
+    }
+    fn centered(&mut self, style: Style, center: [f32; 2], text: &str, color: u32) {
+        let x = center[0] - self.font.width(style, text) / 2.;
+        self.text(style, x, center[1], text, color, self.width);
     }
 }
 
-pub struct Panel(RenderPipeline);
+pub struct Panel {
+    pipeline: RenderPipeline,
+    font: Typeface,
+}
 pub struct Status<'a> {
     pub frame: u32,
     pub lane: usize,
@@ -66,9 +97,11 @@ pub struct Status<'a> {
     pub note: &'a str,
 }
 impl Panel {
-    pub fn new(device: &Device, format: TextureFormat) -> Self {
+    pub fn new(gpu: &crate::gpu::Gpu, scale: f64) -> Self {
+        let device = &gpu.device;
+        let format = gpu.format;
         let shader = device.create_shader_module(include_wgsl!("panel.wgsl"));
-        Self(device.create_render_pipeline(&RenderPipelineDescriptor {
+        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("Timeline lanes"),
             layout: None,
             vertex: VertexState {
@@ -76,16 +109,20 @@ impl Panel {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[VertexBufferLayout {
-                    array_stride: 32,
+                    array_stride: 48,
                     step_mode: VertexStepMode::Instance,
-                    attributes: &vertex_attr_array![0=>Float32x4,1=>Float32x4],
+                    attributes: &vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Float32x4],
                 }],
             },
             fragment: Some(FragmentState {
                 module: &shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(format.into())],
+                targets: &[Some(ColorTargetState {
+                    format,
+                    blend: Some(BlendState::ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
             }),
             primitive: PrimitiveState {
                 topology: PrimitiveTopology::TriangleStrip,
@@ -95,7 +132,12 @@ impl Panel {
             multisample: Default::default(),
             multiview: None,
             cache: None,
-        }))
+        });
+        let font = Typeface::new(gpu, &pipeline, scale);
+        Self { pipeline, font }
+    }
+    pub fn rescale(&mut self, gpu: &crate::gpu::Gpu, scale: f64) {
+        self.font = Typeface::new(gpu, &self.pipeline, scale);
     }
     pub fn draw(
         &self,
@@ -112,7 +154,8 @@ impl Panel {
             note,
         } = status;
         let mut c = Canvas {
-            rects: Vec::with_capacity(4096),
+            rects: Vec::with_capacity(640),
+            font: &self.font,
             width,
             height: h,
         };
@@ -121,12 +164,16 @@ impl Panel {
         let range = (width - LEFT - RIGHT).max(1.);
         let x = |at: u32| LEFT + range * at as f32 / frames as f32;
         let gold = 0xffc55b;
-        let white = 0xf2f4fc;
-        let dim = 0x9eaabc;
+        let white = 0xffffff;
+        let dim = 0xbec9da;
         let ink = 0x121720;
         c.rect(0., top, width, h - top, ink);
         for (i, label) in BUTTONS.iter().enumerate() {
-            let label = if i == 0 && playing { "PAUSE" } else { label };
+            let label = match i {
+                0 if playing => "Pause",
+                5 if p.active(lane, frame).is_some_and(|c| c.muted) => "Unmute",
+                _ => label,
+            };
             let left = 12. + BUTTON * i as f32;
             c.rect(
                 left,
@@ -135,21 +182,27 @@ impl Panel {
                 27.,
                 if i == 0 { gold } else { 0x293241 },
             );
-            c.text(
-                left + (BUTTON - 6. - label.len() as f32 * 10.) / 2.,
-                top + 14.,
+            c.centered(
+                Button,
+                [left + (BUTTON - 6.) / 2., top + 18.5],
                 label,
                 if i == 0 { ink } else { white },
             );
         }
+        let digits = (frames - 1).checked_ilog10().unwrap_or(0).max(4) as usize + 1;
+        let counter = format!("{:0digits$}  /  {:0digits$}", frame, frames - 1);
+        let counter_left = (width - RIGHT - c.font.width(Button, &counter))
+            .max(12. + BUTTON * BUTTONS.len() as f32);
         c.text(
-            width - 157.,
-            top + 14.,
-            &format!("{:05} / {:05}", frame, frames - 1),
+            Button,
+            counter_left,
+            top + 18.5,
+            &counter,
             white,
+            width - 8.,
         );
         let ruler = top + RULER;
-        c.text(9., ruler + 3., "SEEK", gold);
+        c.centered(Hint, [LEFT / 2., ruler + 7.], "Seek", gold);
         c.rect(LEFT, ruler + 6., range, 2., 0x596479);
         c.rect(LEFT, ruler + 6., x(frame) - LEFT, 2., gold);
         for tick in 0..=20 {
@@ -158,9 +211,10 @@ impl Panel {
         c.rect(x(frame) - 4., ruler + 2., 8., 10., gold);
         for (index, track) in p.tracks.iter().enumerate() {
             let y = top + TOOLS + index as f32 * ROW;
-            c.text(
-                13.,
-                y + 8.,
+            let mid = y + (ROW - 3.) / 2.;
+            c.centered(
+                Button,
+                [LEFT / 2., mid],
                 &format!("T{:02}", index + 1),
                 if lane == index { gold } else { dim },
             );
@@ -178,17 +232,36 @@ impl Panel {
                     c.rect(left, y, w, 2., gold);
                     c.rect(left, y + ROW - 5., w, 2., gold);
                 }
-                let text = format!(
-                    "{}{:02}   IN {}   {} {:.1}%   VIS {:.1}%",
-                    if clip.audio_only { "A" } else { "V" },
-                    i + 1,
-                    clip.source,
-                    if clip.muted { "MUTED" } else { "VOL" },
-                    clip.gain * 100.,
-                    clip.opacity * 100.
+                let end = left + w - 5.;
+                let id = format!("{}{:02}", if clip.audio_only { "A" } else { "V" }, i + 1);
+                c.text(Button, left + 9., mid, &id, white, end);
+                let start = left + 9. + c.font.width(Button, &id) + 18.;
+                if start >= end {
+                    continue;
+                }
+                let source = format!("In {}", clip.source);
+                let volume = format!(
+                    "{} {:.1}%",
+                    if clip.muted { "Muted" } else { "Volume" },
+                    clip.gain * 100.
                 );
-                let n = ((w - 12.) / 10.) as usize;
-                c.text(left + 6., y + 8., &text[..text.len().min(n)], white);
+                let opacity = format!("Opacity {:.1}%", clip.opacity * 100.);
+                let volume_x = start + 82_f32.max(c.font.width(Body, &source) + 14.);
+                let opacity_x = volume_x + 132_f32.max(c.font.width(Body, &volume) + 14.);
+                if opacity_x + c.font.width(Body, &opacity) <= end {
+                    c.text(Body, start, mid, &source, white, end);
+                    c.text(Body, volume_x, mid, &volume, white, end);
+                    c.text(Body, opacity_x, mid, &opacity, white, end);
+                } else {
+                    let short = format!(
+                        "In {}   {}{:.1}%   Vis {:.1}%",
+                        clip.source,
+                        if clip.muted { "Muted " } else { "Vol " },
+                        clip.gain * 100.,
+                        clip.opacity * 100.
+                    );
+                    c.text(Hint, start, mid, &short, white, end);
+                }
             }
         }
         let pos = x(frame);
@@ -200,7 +273,7 @@ impl Panel {
             gold,
         );
         c.rect(pos - 4., top + TOOLS - 5., 8., 5., gold);
-        c.text(15., h - 17., note, dim);
+        c.text(Hint, 15., h - 12., note, dim, width - 12.);
         let buffer = gpu.device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("Timeline rectangles"),
             contents: bytemuck::cast_slice(&c.rects),
@@ -220,7 +293,8 @@ impl Panel {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.0);
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.font.group, &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..4, 0..c.rects.len() as u32);
         }

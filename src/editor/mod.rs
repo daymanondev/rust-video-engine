@@ -1,5 +1,6 @@
 mod panel;
 pub(crate) mod scrub;
+mod typeface;
 use crate::gpu::{self, Gpu};
 use anyhow::{Context, Result, bail, ensure};
 use rust_video_engine::{
@@ -20,8 +21,7 @@ use winit::{
     window::{Window, WindowId},
 };
 
-const HELP: &str =
-    "SPACE PLAY   ARROWS STEP / LANE   X SPLIT   J JOIN   G GRID   DROP MEDIA TO ADD";
+const HELP: &str = "Space  Play / pause     |     Arrows  Step / track     |     X  Split     |     J  Join     |     G  Grid     |     Drop media to add";
 struct Editor {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -74,7 +74,7 @@ impl Editor {
                 window.scale_factor()
             );
         }
-        let panel = panel::Panel::new(&gpu.device, config.format);
+        let panel = panel::Panel::new(&gpu, window.scale_factor());
         Ok(Self {
             window,
             surface,
@@ -121,8 +121,10 @@ impl Editor {
         }
         let preview = self.scrub.as_ref().and_then(scrub::Scrub::image);
         let (video, shown, note) = match preview {
-            Some((v, frame, true)) => (v, frame, "PROXY PREVIEW    RELEASE FOR ORIGINAL"),
-            Some((v, frame, false)) => (v, frame, "SOURCE PREVIEW    RELEASE TO SET PLAYHEAD"),
+            Some((v, frame, true)) => (v, frame, "Proxy preview     |     Release for original"),
+            Some((v, frame, false)) => {
+                (v, frame, "Source preview     |     Release to set playhead")
+            }
             None => (&self.video, self.frame, self.note.as_str()),
         };
         let output = match self.surface.get_current_texture() {
@@ -304,7 +306,7 @@ impl Editor {
         self.audio = None;
         self.prepared = None;
         self.dirty = true;
-        self.note = "UNSAVED   S SAVE   X SPLIT   J JOIN   I / O TRIM   DRAG TO MOVE".into();
+        self.note = "Unsaved changes     |     S  Save     |     X  Split     |     J  Join     |     I / O  Trim     |     Drag to move".into();
         self.frame = self.frame.min(self.project.info().frames - 1);
         self.window
             .set_title("Rust Video Engine | Timeline | Unsaved");
@@ -323,7 +325,7 @@ impl Editor {
             self.project.save(&self.path, true)?;
             self.dirty = false;
             self.window.set_title("Rust Video Engine | Timeline");
-            self.note = "SAVED    SPACE PLAY    X SPLIT    J JOIN    G GRID".into();
+            self.note = "Saved     |     Space  Play / pause     |     X  Split     |     J  Join     |     G  Grid".into();
             return Ok(());
         }
         let clip = self
@@ -571,12 +573,18 @@ impl ApplicationHandler for App {
             } => {
                 if e.dirty && !self.confirming {
                     e.pause();
-                    e.note = "UNSAVED CHANGES    S TO SAVE    CLOSE AGAIN TO DISCARD".into();
+                    e.note = "Unsaved changes     |     Press S to save or close again to discard"
+                        .into();
                     self.confirming = true;
                     e.window.request_redraw();
                 } else {
                     el.exit();
                 }
+                return;
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                e.panel.rescale(&e.video.gpu, scale_factor);
+                e.window.request_redraw();
                 return;
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
@@ -675,7 +683,7 @@ pub fn poster(
     project: &Project,
     frame: u32,
 ) -> Result<()> {
-    let panel = panel::Panel::new(&video.gpu.device, video.gpu.format);
+    let panel = panel::Panel::new(&video.gpu, 1.);
     let image_height = height - panel::height(project.tracks.len()) as u32;
     video.draw(view, [width, image_height], false)?;
     panel.draw(
