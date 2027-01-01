@@ -253,10 +253,6 @@ impl Gpu {
         turn: u32,
         timestamp_writes: Option<RenderPassTimestampWrites<'_>>,
     ) {
-        let [vw, vh] = size.map(|v| v as f32);
-        let [w, h] = self.info.size(turn).map(|v| v as f32);
-        let scale = (vw / w).min(vh / h);
-        let (dw, dh) = ((w * scale).min(vw), (h * scale).min(vh));
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 timestamp_writes,
@@ -271,11 +267,21 @@ impl Gpu {
                 })],
                 ..Default::default()
             });
-            pass.set_viewport((vw - dw) / 2., (vh - dh) / 2., dw, dh, 0., 1.);
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.group, &[]);
-            pass.draw(0..3, turn..turn + 1);
+            self.draw_in_pass(&mut pass, size, turn);
         }
+    }
+
+    /// Encode the video into an existing pass so the transport and image
+    /// can share the same attachment, command encoder and submission.
+    pub fn draw_in_pass(&self, pass: &mut RenderPass<'_>, size: [u32; 2], turn: u32) {
+        let [vw, vh] = size.map(|v| v as f32);
+        let [w, h] = self.info.size(turn).map(|v| v as f32);
+        let scale = (vw / w).min(vh / h);
+        let (dw, dh) = ((w * scale).min(vw), (h * scale).min(vh));
+        pass.set_viewport((vw - dw) / 2., (vh - dh) / 2., dw, dh, 0., 1.);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.group, &[]);
+        pass.draw(0..3, turn..turn + 1);
     }
 
     /// Isolated steady-state pass timings. Keep timestamp features and query

@@ -36,6 +36,19 @@ fn defer_playback(r: Request, current: u32, playing: bool, pending: bool) -> boo
     playing && !pending && !r.edit && !r.proxy && current.checked_add(1) == Some(r.index)
 }
 
+// Recover small presentation stalls by submitting overdue frames in order.
+// Bound the recovery interval so sustained overload cannot grow an A/V backlog.
+fn next_picture(current: u32, seconds: f64, fps: f64) -> u32 {
+    let next = current.saturating_add(1);
+    let audio = seconds * fps;
+    let lag = audio - f64::from(current);
+    if lag >= 3. || lag / fps >= 0.1 {
+        next.max(audio.floor() as u32)
+    } else {
+        next
+    }
+}
+
 fn next_deadline(now: Instant, due: Instant, period: Duration, reset: bool) -> Instant {
     if reset || now.saturating_duration_since(due) >= period {
         now + period
@@ -328,11 +341,12 @@ impl Player {
         } else {
             &self.gpu
         };
-        if let Some(native) = self.native.as_ref().filter(|_| !self.showing_proxy) {
+        let video = if let Some(native) = self.native.as_ref().filter(|_| !self.showing_proxy) {
             native.draw(&view, [w, h - bar], self.turn)?;
+            None
         } else {
-            display.draw(&view, [w, h - bar], self.turn, false)?;
-        }
+            Some((display, self.turn))
+        };
         let levels = self.audio.as_ref().map_or([0.; 4], |a| {
             [
                 f32::from(a.volume) / 100.,
@@ -356,6 +370,7 @@ impl Player {
                 levels[2],
                 levels[3],
             ],
+            video,
         );
         self.window.pre_present_notify();
         output.present();
@@ -884,7 +899,7 @@ impl ApplicationHandler<Ready> for App {
                     && let Some((pos, _)) =
                         p.audio.as_ref().and_then(|a| a.position(Instant::now()))
                 {
-                    next = next.max((pos * p.info.fps()).floor() as u32);
+                    next = next_picture(p.frame, pos, p.info.fps());
                 }
                 p.request(next);
             } else {
@@ -1040,6 +1055,18 @@ impl SyncCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_stalls_preserve_order_but_sustained_lag_resyncs() {
+        // The original trace skipped frames 115 and 123 at these offsets.
+        for (frame, ms) in [(114, 68.980208), (122, 70.285584)] {
+            let audio = f64::from(frame) / 30. + ms / 1000.;
+            assert_eq!(next_picture(frame, audio, 30.), frame + 1);
+        }
+        assert_eq!(next_picture(30, 1.25, 30.), 37);
+        assert_eq!(next_picture(30, 0.95, 30.), 31);
+        assert_eq!(next_picture(60, 1.06, 60.), 63);
+    }
 
     #[test]
     fn input_supersedes_a_prepared_frame() {

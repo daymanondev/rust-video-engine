@@ -78,12 +78,7 @@ impl Controls {
     }
     pub fn set_peaks(&self, queue: &Queue, peaks: &[[f32; 2]]) {
         assert_eq!(peaks.len(), BINS);
-        let bytes: Vec<u8> = peaks
-            .as_flattened()
-            .iter()
-            .flat_map(|v| v.to_ne_bytes())
-            .collect();
-        queue.write_buffer(&self.peaks, 0, &bytes);
+        queue.write_buffer(&self.peaks, 0, bytemuck::cast_slice(peaks));
     }
     pub fn draw(
         &self,
@@ -92,6 +87,7 @@ impl Controls {
         view: &TextureView,
         size: [u32; 2],
         state: [f32; 8],
+        video: Option<(&crate::gpu::Gpu, u32)>,
     ) {
         let bytes = state.map(f32::to_ne_bytes);
         queue.write_buffer(&self.buffer, 0, bytes.as_flattened());
@@ -103,13 +99,20 @@ impl Controls {
                     resolve_target: None,
                     depth_slice: None,
                     ops: Operations {
-                        load: LoadOp::Load,
+                        load: if video.is_some() {
+                            LoadOp::Clear(Color::BLACK)
+                        } else {
+                            LoadOp::Load
+                        },
                         store: StoreOp::Store,
                     },
                 })],
                 ..Default::default()
             });
             let h = HEIGHT * state[1];
+            if let Some((gpu, turn)) = video {
+                gpu.draw_in_pass(&mut p, [size[0], size[1] - h as u32], turn);
+            }
             p.set_viewport(0., size[1] as f32 - h, size[0] as f32, h, 0., 1.);
             p.set_pipeline(&self.pipeline);
             p.set_bind_group(0, &self.group, &[]);
@@ -155,6 +158,7 @@ mod tests {
                 &view,
                 [904, 160],
                 [452., 2., 0.4, 1., 0.8, 0.2, muted as u8 as f32, 2.],
+                None,
             );
             let pixels = gpu.readback(&target)?;
             let pixel = |x: usize, y: usize| &pixels[4 * (y * 904 + x)..][..3];
@@ -168,6 +172,36 @@ mod tests {
                     assert!(c[0] > c[1]);
                 }
             }
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "Requires VIDEO_SAMPLE and Metal"]
+    fn combined_pass_matches_the_separate_video_and_controls() -> anyhow::Result<()> {
+        let path = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let mut decoder = crate::decode::Decoder::open(std::path::Path::new(&path))?;
+        let info = decoder.info();
+        let gpu = crate::gpu::Gpu::new(&crate::gpu::instance(), info, None)?;
+        let ui = Controls::new(&gpu.device, gpu.format);
+        gpu.upload.write(&decoder.read(41)?);
+        let size = info.size(0);
+        let reference = gpu.target(0);
+        let combined = gpu.target(0);
+        let a = reference.create_view(&Default::default());
+        let b = combined.create_view(&Default::default());
+        let state = [size[0] as f32, 1., 0.3, 1., 1., 0., 0., 1.];
+        for turn in [0, 1] {
+            gpu.draw(&a, [size[0], size[1] - HEIGHT as u32], turn, false)?;
+            ui.draw(&gpu.device, &gpu.upload.queue, &a, size, state, None);
+            ui.draw(
+                &gpu.device,
+                &gpu.upload.queue,
+                &b,
+                size,
+                state,
+                Some((&gpu, turn)),
+            );
+            assert!(gpu.readback(&reference)? == gpu.readback(&combined)?);
         }
         Ok(())
     }
