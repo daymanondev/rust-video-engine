@@ -26,7 +26,22 @@ struct Request {
     edit: bool,
 }
 use rust_video_engine::surface::{NativeRenderer, PixelBuffer};
-type Ready = Result<(Request, Option<PixelBuffer>)>;
+type Completed = (Request, Option<PixelBuffer>);
+type Ready = Result<Completed>;
+
+// A queued frame owns the upload slot until presented or superseded. Do
+// not wait for its deadline after a pause or a new seek.
+fn defer_playback(r: Request, current: u32, playing: bool, pending: bool) -> bool {
+    playing && !pending && !r.edit && !r.proxy && current.checked_add(1) == Some(r.index)
+}
+
+fn next_deadline(now: Instant, due: Instant, period: Duration, reset: bool) -> Instant {
+    if reset || now.saturating_duration_since(due) >= period {
+        now + period
+    } else {
+        due + period
+    }
+}
 struct App {
     path: PathBuf,
     events: EventLoopProxy<Ready>,
@@ -50,6 +65,8 @@ struct Player {
     frame: u32,
     turn: u32,
     busy: bool,
+    staged: Option<Completed>,
+    prepare_early: bool,
     pending: Option<Request>,
     mouse: [f64; 2],
     dragging: bool,
@@ -195,6 +212,8 @@ impl Player {
             frame: 0,
             turn: 0,
             busy: false,
+            staged: None,
+            prepare_early: std::env::var("RVE_EARLY_FRAME").as_deref() != Ok("0"),
             pending: None,
             mouse: [0.; 2],
             dragging: false,
@@ -286,6 +305,11 @@ impl Player {
     }
     fn toggle(&mut self) {
         self.playing = !self.playing;
+        // A prepared upload may already have replaced the displayed pixels.
+        // Restore the visible position when pausing during that upload.
+        if !self.playing && self.busy {
+            self.request(self.frame);
+        }
         if self.playing && self.frame + 1 >= self.info.frames {
             self.request(0);
         }
@@ -368,6 +392,14 @@ impl Player {
         (request, buffer): (Request, Option<PixelBuffer>),
         smoke: bool,
     ) -> Result<()> {
+        if self.prepare_early
+            && self.loaded
+            && defer_playback(request, self.frame, self.playing, self.pending.is_some())
+            && Instant::now() < self.due
+        {
+            self.staged = Some((request, buffer));
+            return Ok(());
+        }
         self.busy = false;
         let frame = request.index;
         let pending = self.pending.take().filter(|next| *next != request);
@@ -388,10 +420,12 @@ impl Player {
         self.showing_proxy = request.proxy;
         let period = Duration::from_secs_f64(1. / self.info.fps());
         let now = Instant::now();
-        if !self.loaded || now > self.due + period {
-            self.due = now;
-        }
-        self.due += period;
+        self.due = next_deadline(
+            now,
+            self.due,
+            period,
+            !self.loaded || request.edit || request.proxy,
+        );
         self.frame = frame;
         self.loaded = true;
         if self.frame == self.info.frames - 1 {
@@ -485,11 +519,23 @@ impl ApplicationHandler<Ready> for App {
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         el.set_control_flow(ControlFlow::Wait);
-        if let Some(p) = self.player.as_mut()
-            && p.playing
-            && !p.busy
-        {
-            if Instant::now() >= p.due {
+        let Some(p) = self.player.as_mut() else {
+            return;
+        };
+        if let Some(frame) = p.staged.take() {
+            if p.playing && p.pending.is_none() && Instant::now() < p.due {
+                p.staged = Some(frame);
+                el.set_control_flow(ControlFlow::WaitUntil(p.due));
+                return;
+            }
+            if let Err(e) = p.ready(el, frame, self.smoke) {
+                self.failure = Some(e);
+                el.exit();
+                return;
+            }
+        }
+        if p.playing && !p.busy {
+            if p.prepare_early || Instant::now() >= p.due {
                 p.request(p.frame + 1);
             } else {
                 el.set_control_flow(ControlFlow::WaitUntil(p.due));
@@ -518,4 +564,43 @@ pub fn run(path: &Path, smoke: bool) -> Result<()> {
         bail!("Incomplete window test");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_supersedes_a_prepared_frame() {
+        let r = Request {
+            index: 42,
+            edit: false,
+            proxy: false,
+        };
+        assert!(defer_playback(r, 41, true, false));
+        assert!(!defer_playback(r, 41, true, true));
+        assert!(!defer_playback(r, 41, false, false));
+        assert!(!defer_playback(r, 40, true, false));
+        assert!(!defer_playback(
+            Request { edit: true, ..r },
+            41,
+            true,
+            false
+        ));
+        assert!(!defer_playback(
+            Request { proxy: true, ..r },
+            41,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn minor_jitter_keeps_phase_and_long_stalls_reset_it() {
+        let t = Instant::now();
+        let d = Duration::from_millis;
+        assert_eq!(next_deadline(t + d(3), t, d(33), false), t + d(33));
+        assert_eq!(next_deadline(t + d(90), t, d(33), false), t + d(123));
+        assert_eq!(next_deadline(t + d(7), t, d(33), true), t + d(40));
+    }
 }
