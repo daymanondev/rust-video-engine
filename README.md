@@ -2,7 +2,7 @@
 
 A macOS video playback prototype by [Dung Pham](https://github.com/daymanondev). It uses FFmpeg directly for decoding and wgpu on Metal for drawing. The library and the player share the same renderer.
 
-[Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [Benchmark methodology](#measurement-boundaries) · [MIT](LICENSE)
+[Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
 
 ## Try a local clip
 
@@ -12,15 +12,34 @@ Use an Apple Silicon Mac with Xcode command line tools, Rust, pkg-config and FFm
 cargo run --release --locked -- play /path/to/input.mp4
 ```
 
-Click the video or press Space to play/pause. Drag the bottom bar to seek. Left/Right step one frame, Home/End jump to the beginning/end, R rotates clockwise and Escape exits. During a drag, a compatible proxy supplies previews. Releasing the pointer requests the exact source frame. Playback, frame stepping and the raw frame stream use the original.
+Click the video or press Space to play/pause. Drag the bottom bar to seek. Left/Right step one frame, Home/End jump to the beginning/end, R rotates clockwise and Escape exits. During a drag, a compatible proxy supplies previews. Releasing the pointer requests the exact source frame. Playback and frame stepping use the original unless you explicitly prepare lossless edit media. The raw stream always reads the original.
+
+## Faster full-resolution seeks on macOS
+
+[Measured on an Apple M4 Pro](docs/p31.md), full-resolution release p95 was **16.52 ms** with prepared all-intra media, 186.55 ms on the original alone and 171.47 ms on the P3 baseline. Preparation took 15.89 seconds and opening the prepared input took 3.30 seconds. See [per-run results](docs/p31/measurements.md) for playback memory and GPU timings.
+
+Use a local copy of a trusted clip. The commands below create a small preview and a **large** lossless edit file alongside it. They require an FFmpeg build with libx264 and the VideoToolbox encoder.
+
+```sh
+cargo build --release --locked
+clip=/absolute/path/to/input.mp4
+scripts/proxy.sh "$clip"
+target/release/rust-video-engine prepare "$clip"
+target/release/rust-video-engine play "$clip"
+```
+
+- `prepare` encodes every frame independently. The 28 MB reference input required another 1.74 GB for the edit copy. Use `prepare-compact` instead for an eight-frame GOP, or skip preparation to keep using the original.
+- Preparation compares all visible YUV bytes against the original and checks frame timing before publishing the local `.rve` directory. The player checks both file hashes on open. Missing or stale edit media falls back to the source. Keep files unchanged during playback and only use trusted sidecars. Move the generated directory away to disable or regenerate it.
+- `RVE_NATIVE=1 target/release/rust-video-engine play "$clip"` selects the experimental VideoToolbox surface path for the original. This bypasses prepared media, source caching and CPU plane uploads. A proxy can still handle scrubbing. The native renderer requires IOSurface-backed NV12 video-range frames and waits for Metal completion before releasing each frame. This setting applies to the player and smoke tests.
+- Run `target/release/rust-video-engine surfaces "$clip" bench/surfaces` to compare mapped and native rendering with the same VideoToolbox decoder settings.
 
 ## Data flow
 
 1. Rust uses ffmpeg-sys-next directly with libavformat and libavcodec. One worker owns an open decoder with four software threads. Sequential reads drain the decoder. A discontinuity seeks to a keyframe, flushes stale data and decodes to the exact target timestamp. At most one pending target waits behind the active operation.
 2. Each plane is uploaded with its source stride to one reusable R8 texture. The WGSL shader converts limited-range BT.709 YUV420P to RGB, accounts for left chroma siting and rotates by quarter turns in one pass. wgpu uses Metal. The player also draws a transport strip.
-3. The library can draw to an offscreen target or to a window. Use readback only for validation and offline output. The window avoids CPU readback. Both decoder paths upload planes to the GPU.
+3. The library can draw to an offscreen target or to a window. Use readback only for validation and offline output. The window avoids CPU readback. The optional native path shares VideoToolbox surfaces with Metal directly.
 
-Tested on Apple M4 Pro, macOS 27.2, Rust 1.91.1, FFmpeg 8.1.1 and wgpu 26.0.1. Scope is one zero-based, constant-rate 8-bit SDR clip with even dimensions, known frame count and fixed format, plus its proxy. No audio, VFR, HDR, automatic orientation metadata, multi-track timeline, Windows or built-in encoder. FFmpeg CLI handles only proxy creation and demo packaging.
+Tested on Apple M4 Pro, macOS 27.2, Rust 1.91.1, FFmpeg 8.1.1 and wgpu 26.0.1. Scope is one zero-based, constant-rate 8-bit SDR clip with even dimensions, known frame count and fixed format, plus its proxy. No audio, VFR, HDR, automatic orientation metadata, multi-track timeline, Windows or built-in encoder. The FFmpeg CLI creates proxies, lossless edit media and local demos.
 
 ## Initial measurements
 
@@ -73,7 +92,7 @@ Total latency includes the decoder call, upload, GPU draw and blocking wait for 
 
 ## VideoToolbox decoder
 
-The software decoder is the default. Set `RVE_DECODER=vt` for a strict VideoToolbox run, or `RVE_DECODER=cpu` for software. For example, run `RVE_DECODER=vt cargo run --release --locked -- play /path/to/clip.mp4`. The native decoder requests VideoToolbox frames, skips GOP preroll before mapping the target buffer, and splits interleaved NV12 chroma for the existing shader. This path still uploads planes to Metal. An unavailable backend or unsupported format fails explicitly, so measurements never silently switch decoders.
+The software decoder is the default. Set `RVE_DECODER=vt` for a strict VideoToolbox run, or `RVE_DECODER=cpu` for software. For example, run `RVE_DECODER=vt cargo run --release --locked -- play /path/to/clip.mp4`. The mapped decoder requests VideoToolbox frames, skips GOP preroll before mapping the target buffer, and splits interleaved NV12 chroma for the existing shader. This path still uploads planes to Metal. An unavailable backend or unsupported format fails explicitly, so measurements never silently switch decoders.
 
 ## Scrub previews
 
