@@ -1,4 +1,7 @@
+mod diagnostics;
+pub use diagnostics::stages;
 mod panel;
+use diagnostics::{Mode, Trace};
 pub(crate) mod scrub;
 mod typeface;
 use crate::gpu::{self, Gpu};
@@ -42,12 +45,16 @@ struct Editor {
     drag: Option<(usize, u32, u32)>,
     dirty: bool,
     smoke: bool,
+    mode: Mode,
+    trace: Trace,
     times: Vec<(u32, Instant)>,
 }
 
 impl Editor {
-    fn open(el: &ActiveEventLoop, path: &Path, smoke: bool) -> Result<Self> {
+    fn open(el: &ActiveEventLoop, path: &Path, mode: Mode) -> Result<Self> {
+        let smoke = mode != Mode::Preview;
         let project = Project::open(path)?;
+        mode.validate(&project)?;
         let window = Arc::new(
             el.create_window(
                 Window::default_attributes()
@@ -75,11 +82,15 @@ impl Editor {
             );
         }
         let panel = panel::Panel::new(&gpu, window.scale_factor());
+        let mut video = Compositor::new(gpu);
+        video.measure = matches!(mode, Mode::Trace { .. });
         Ok(Self {
+            mode,
+            trace: Trace::default(),
             window,
             surface,
             config,
-            video: Compositor::new(gpu),
+            video,
             panel,
             project,
             path: path.to_owned(),
@@ -107,7 +118,11 @@ impl Editor {
     }
     fn prepare(&mut self, frame: u32) -> Result<()> {
         if self.prepared != Some(frame) {
+            let start = self.video.measure.then(Instant::now);
             let count = self.video.prepare(&self.project, frame)?;
+            if let Some(start) = start {
+                self.trace.prepare(start, self.video.stats, count);
+            }
             if self.smoke {
                 ensure!(count == self.project.tracks.len(), "Missing visible lane");
             }
@@ -127,6 +142,7 @@ impl Editor {
             }
             None => (&self.video, self.frame, self.note.as_str()),
         };
+        let acquire = self.video.measure.then(Instant::now);
         let output = match self.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
@@ -136,6 +152,7 @@ impl Editor {
             Err(e) => return Err(e.into()),
         };
         let view = output.texture.create_view(&Default::default());
+        let draw = self.video.measure.then(Instant::now);
         let bar =
             (panel::height(self.project.tracks.len()) * self.window.scale_factor() as f32) as u32;
         video.draw(
@@ -146,21 +163,29 @@ impl Editor {
             ],
             false,
         )?;
-        self.panel.draw(
-            &self.video.gpu,
-            &view,
-            self.size(),
-            &self.project,
-            panel::Status {
-                lane: self.lane,
-                frame: shown,
-                playing: self.start.is_some(),
-                note,
-            },
-        );
+        let panel = self.video.measure.then(Instant::now);
+        if self.mode.panel() {
+            self.panel.draw(
+                &self.video.gpu,
+                &view,
+                self.size(),
+                &self.project,
+                panel::Status {
+                    lane: self.lane,
+                    frame: shown,
+                    playing: self.start.is_some(),
+                    note,
+                },
+            );
+        }
+        let present = self.video.measure.then(Instant::now);
         self.window.pre_present_notify();
         output.present();
-        Ok(Instant::now())
+        let now = Instant::now();
+        if let (Some(a), Some(b), Some(c), Some(d)) = (acquire, draw, panel, present) {
+            self.trace.present(a, b, c, d, now);
+        }
+        Ok(now)
     }
 
     fn pause(&mut self) {
@@ -194,6 +219,7 @@ impl Editor {
         }
         if self.smoke {
             self.times.push((self.frame, t));
+            self.trace.start(t);
         }
         Ok(())
     }
@@ -281,8 +307,26 @@ impl Editor {
         self.frame = next;
         let now = self.present()?;
         if self.smoke {
+            if self.video.measure {
+                let (prev, at) = *self.times.last().unwrap();
+                self.trace.record(self.frame, prev, now, at, due);
+            }
             self.times.push((self.frame, now));
-            if self.times.len() == 151 {
+            if let Mode::Trace { through, .. } = self.mode
+                && self.frame >= through
+            {
+                self.pause();
+                self.trace.print();
+                el.exit();
+                return Ok(());
+            }
+            if let Mode::Soak(cycles) = self.mode
+                && self.times.len() == 91
+            {
+                self.cycle(el, cycles)?;
+                return Ok(());
+            }
+            if self.mode == Mode::Smoke && self.times.len() == 151 {
                 self.pause();
                 println!("step,frame,gap_ms,skipped");
                 for (i, pair) in self.times.windows(2).enumerate() {
@@ -529,7 +573,7 @@ struct App {
     path: PathBuf,
     editor: Option<Editor>,
     failure: Option<anyhow::Error>,
-    smoke: bool,
+    mode: Mode,
     confirming: bool,
 }
 impl App {
@@ -543,9 +587,9 @@ impl ApplicationHandler for App {
         if self.editor.is_some() {
             return;
         }
-        match Editor::open(el, &self.path, self.smoke) {
+        match Editor::open(el, &self.path, self.mode) {
             Ok(mut e) => {
-                if self.smoke {
+                if e.smoke {
                     if let Err(error) = e.toggle() {
                         return self.fail(el, error);
                     }
@@ -603,7 +647,7 @@ impl ApplicationHandler for App {
                 }
                 return;
             }
-            _ if self.smoke => return,
+            _ if e.smoke => return,
             WindowEvent::CursorMoved { position, .. } => {
                 e.mouse = position.to_logical::<f32>(e.window.scale_factor()).into();
                 return;
@@ -658,11 +702,26 @@ impl ApplicationHandler for App {
 }
 
 pub fn run(path: &Path, smoke: bool) -> Result<()> {
+    launch(path, if smoke { Mode::Smoke } else { Mode::Preview })
+}
+pub fn trace(path: &Path, with_panel: bool, through: u32) -> Result<()> {
+    launch(
+        path,
+        Mode::Trace {
+            with_panel,
+            through,
+        },
+    )
+}
+pub fn soak(path: &Path, cycles: usize) -> Result<()> {
+    launch(path, Mode::Soak(cycles))
+}
+fn launch(path: &Path, mode: Mode) -> Result<()> {
     let mut app = App {
         path: path.canonicalize()?,
         editor: None,
         failure: None,
-        smoke,
+        mode,
         confirming: false,
     };
     EventLoop::new()?.run_app(&mut app)?;
@@ -670,7 +729,7 @@ pub fn run(path: &Path, smoke: bool) -> Result<()> {
         return Err(err);
     }
     ensure!(
-        !smoke || app.editor.is_some_and(|e| e.times.len() == 151),
+        app.editor.is_some_and(|e| e.complete()),
         "Incomplete timeline smoke run"
     );
     Ok(())

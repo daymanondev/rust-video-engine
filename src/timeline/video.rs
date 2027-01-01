@@ -7,11 +7,15 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool, mpsc},
     thread,
+    time::{Duration, Instant},
 };
 use wgpu::*;
 
 #[derive(Default, Clone, Copy)]
 pub struct Stats {
+    /// Concurrent maxima, potentially on different lanes. Do not add them.
+    pub decode: Duration,
+    pub upload: Duration,
     pub hits: u64,
     pub resident: usize,
     pub scratch: usize,
@@ -20,7 +24,7 @@ pub struct Stats {
 struct Layer {
     path: PathBuf,
     gpu: Gpu,
-    request: mpsc::Sender<u32>,
+    request: mpsc::Sender<(u32, bool)>,
     ready: mpsc::Receiver<Result<Stats>>,
 }
 
@@ -53,16 +57,25 @@ impl Layer {
                 } else {
                     CachedDecoder::timeline(decoder, lanes)
                 };
-                for frame in frames {
-                    let result =
-                        decoder
-                            .timeline_frame(frame)
-                            .map(|f| upload.write(&f))
-                            .map(|_| Stats {
-                                hits: decoder.hits + decoder.disk_hits,
-                                resident: decoder.resident_bytes(),
-                                scratch: decoder.disk_bytes(),
-                            });
+                for (frame, measure) in frames {
+                    let start = if measure { Some(Instant::now()) } else { None };
+                    let result = decoder
+                        .timeline_frame(frame)
+                        .map(|f| {
+                            let decoded = start.map(|_| Instant::now());
+                            upload.write(&f);
+                            match (start, decoded) {
+                                (Some(a), Some(b)) => (b - a, b.elapsed()),
+                                _ => Default::default(),
+                            }
+                        })
+                        .map(|(decode, upload)| Stats {
+                            decode,
+                            upload,
+                            hits: decoder.hits + decoder.disk_hits,
+                            resident: decoder.resident_bytes(),
+                            scratch: decoder.disk_bytes(),
+                        });
                     if done.send(result).is_err() {
                         break;
                     }
@@ -92,6 +105,7 @@ pub struct Compositor {
     visible: Vec<(usize, [f32; 4], f32)>,
     lanes: usize,
     pub stats: Stats,
+    pub measure: bool,
     cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -103,6 +117,7 @@ impl Compositor {
             visible: vec![],
             lanes: 0,
             stats: Stats::default(),
+            measure: false,
             cancel: None,
         }
     }
@@ -151,7 +166,7 @@ impl Compositor {
             slot.as_ref()
                 .unwrap()
                 .request
-                .send(clip.source_frame(frame))?;
+                .send((clip.source_frame(frame), self.measure))?;
             self.visible.push((lane, clip.rect, clip.opacity));
         }
         Ok(())
@@ -168,6 +183,8 @@ impl Compositor {
                 .context("Decoder exited")?;
             match done {
                 Ok(s) => {
+                    self.stats.decode = self.stats.decode.max(s.decode);
+                    self.stats.upload = self.stats.upload.max(s.upload);
                     self.stats.hits += s.hits;
                     self.stats.resident += s.resident;
                     self.stats.scratch += s.scratch;

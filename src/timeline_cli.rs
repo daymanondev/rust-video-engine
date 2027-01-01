@@ -28,6 +28,15 @@ pub fn run(args: &[String]) -> Result<()> {
                 .save(path, false);
         }
         ("preview" | "smoke", []) => return crate::editor::run(path, cmd == "smoke"),
+        ("trace", [panel, end]) => {
+            ensure!(
+                matches!(panel.as_str(), "ui" | "video"),
+                "Expected ui or video"
+            );
+            return crate::editor::trace(path, panel == "ui", end.parse()?);
+        }
+        ("stages", []) => return crate::editor::stages(path),
+        ("soak", [cycles]) => return crate::editor::soak(path, cycles.parse()?),
         ("bench", []) => return benchmark(path),
         _ => {}
     }
