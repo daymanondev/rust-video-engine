@@ -334,3 +334,70 @@ pub fn interaction(path: &Path, dir: &Path) -> Result<()> {
     println!("Source, proxy and cached reads matched their references");
     Ok(())
 }
+
+/// Same VT decoder and renderer, swapping only the surface handoff.
+pub fn surfaces(path: &Path, dir: &Path) -> Result<()> {
+    use rust_video_engine::surface::NativeRenderer;
+    std::fs::create_dir_all(dir)?;
+    let open = || Decoder::open_with(path, decode::Backend::VideoToolbox);
+    let mut mapped = open()?;
+    let mut shared = open()?;
+    let info = mapped.info();
+    let g = Gpu::new(&gpu::instance(), info, None)?;
+    let mut native = NativeRenderer::new(&g)?;
+    let tex = g.target(0);
+    let view = tex.create_view(&Default::default());
+    let mut out = BufWriter::new(File::create(dir.join("surfaces.csv"))?);
+    writeln!(out, "mode,frame,total_ms")?;
+    let count = info.frames.min(330);
+    ensure!(count > 30);
+    for i in 0..count {
+        // Alternate ordering to distribute first-submission costs.
+        for direct in [i % 2 == 0, i % 2 != 0] {
+            let start = Instant::now();
+            let mode = if direct {
+                native.bind(shared.read_surface(i)?)?;
+                native.draw(&view, info.size(0), 0)?;
+                "native"
+            } else {
+                g.upload.write(&mapped.read(i)?);
+                g.draw(&view, info.size(0), 0, true)?;
+                "mapped"
+            };
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            if i >= 30 {
+                writeln!(out, "{mode},{i},{ms:.6}")?;
+            }
+        }
+    }
+    out.flush()?;
+    // Compare the final RGBA output after seeks, outside timed sections.
+    let mut sw = Decoder::open_with(path, decode::Backend::Software)?;
+    let mut max_error = 0;
+    for i in [0, info.frames / 2, info.frames - 1, 41.min(info.frames - 1)] {
+        g.upload.write(&sw.read(i)?);
+        native.bind(shared.read_surface(i)?)?;
+        for turn in 0..4 {
+            let tex = g.target(turn);
+            let view = tex.create_view(&Default::default());
+            g.draw(&view, info.size(turn), turn, true)?;
+            let reference = g.readback(&tex)?;
+            native.draw(&view, info.size(turn), turn)?;
+            let actual = g.readback(&tex)?;
+            max_error = max_error.max(
+                reference
+                    .iter()
+                    .zip(actual)
+                    .map(|(a, b)| a.abs_diff(b))
+                    .max()
+                    .unwrap(),
+            );
+            ensure!(
+                max_error <= 1,
+                "Native RGBA mismatch at {i}, rotation {turn}, error {max_error}"
+            );
+        }
+    }
+    println!("Native vs software: 4 frames x 4 rotations, maximum RGBA error {max_error}/255");
+    Ok(())
+}
