@@ -87,6 +87,7 @@ fn interactive_threads(cpus: usize, width: i32, height: i32, h264: bool) -> i32 
 
 pub struct Decoder {
     forward_window: u32,
+    skip_preroll: bool,
     backend: Backend,
     mapped: *mut AVFrame,
     chroma: [Vec<u8>; 2],
@@ -156,9 +157,16 @@ impl Decoder {
             path,
             Backend::from_env()?,
             false,
-            (cpus / lanes.max(1)).clamp(1, 4) as i32,
+            if cpus / lanes.max(1) < 2 {
+                1
+            } else {
+                cpus.div_ceil(lanes.max(1)).min(6) as i32
+            },
         )?;
         d.forward_window = 12;
+        // SAFETY: open_impl returned an initialized codec owned by this decoder.
+        d.skip_preroll = d.backend == Backend::Software
+            && unsafe { (*d.codec).codec_id == AVCodecID::AV_CODEC_ID_H264 };
         Ok(d)
     }
 
@@ -166,6 +174,7 @@ impl Decoder {
         let name = CString::new(path.canonicalize()?.as_os_str().as_encoded_bytes())?;
         let mut d = Self {
             forward_window: 0,
+            skip_preroll: false,
             backend,
             mapped: null_mut(),
             chroma: Default::default(),
@@ -415,6 +424,18 @@ impl Decoder {
                     } else {
                         check(r)?;
                         let sent = if (*self.packet).stream_index == self.stream {
+                            // Only disposable H.264 pictures strictly before the requested
+                            // PTS may be skipped. Later packets can arrive out of order.
+                            // Restore default decoding for the target and future pictures.
+                            if self.skip_preroll {
+                                let pts = (*self.packet).pts;
+                                (*self.codec).skip_frame = if pts != AV_NOPTS_VALUE && pts < target
+                                {
+                                    AVDiscard::AVDISCARD_NONREF
+                                } else {
+                                    AVDiscard::AVDISCARD_DEFAULT
+                                };
+                            }
                             avcodec_send_packet(self.codec, self.packet)
                         } else {
                             0
@@ -501,6 +522,35 @@ mod tests {
                     .zip(v.bytes.chunks(v.stride as usize))
                 {
                     assert!(x[..u.width as usize] == y[..v.width as usize], "frame {i}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires VIDEO_SAMPLE with 3305 frames"]
+    fn timeline_preroll_preserves_pixels_and_following_frames() -> Result<()> {
+        let path = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let path = Path::new(&path);
+        for lanes in [2, 4, 8] {
+            let mut fast = Decoder::open_layer(path, lanes)?;
+            let mut reference = Decoder::open_with(path, Backend::Software)?;
+            for i in [429, 430, 431, 433, 223, 224, 3005, 3006, 3304, 2, 0] {
+                let a = fast.read(i)?;
+                let b = reference.read(i)?;
+                assert_eq!(a.pts, b.pts);
+                for (u, v) in a.planes.iter().zip(&b.planes) {
+                    for (x, y) in u
+                        .bytes
+                        .chunks(u.stride as usize)
+                        .zip(v.bytes.chunks(v.stride as usize))
+                    {
+                        assert!(
+                            x[..u.width as usize] == y[..v.width as usize],
+                            "lane count {lanes} frame {i}"
+                        );
+                    }
                 }
             }
         }
