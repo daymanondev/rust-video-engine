@@ -143,14 +143,24 @@ impl Decoder {
         let backend = Backend::from_env()?;
         let tune =
             backend == Backend::Software && std::env::var("RVE_FAST_SEEK").as_deref() != Ok("0");
-        Self::open_impl(path, backend, tune)
+        Self::open_impl(path, backend, tune, 4)
     }
 
     pub fn open_with(path: &Path, backend: Backend) -> Result<Self> {
-        Self::open_impl(path, backend, false)
+        Self::open_impl(path, backend, false, 4)
     }
 
-    fn open_impl(path: &Path, backend: Backend, tune: bool) -> Result<Self> {
+    pub(crate) fn open_layer(path: &Path, lanes: usize) -> Result<Self> {
+        let cpus = std::thread::available_parallelism().map_or(4, usize::from);
+        Self::open_impl(
+            path,
+            Backend::from_env()?,
+            false,
+            (cpus / lanes.max(1)).clamp(1, 4) as i32,
+        )
+    }
+
+    fn open_impl(path: &Path, backend: Backend, tune: bool, threads: i32) -> Result<Self> {
         let name = CString::new(path.canonicalize()?.as_os_str().as_encoded_bytes())?;
         let mut d = Self {
             forward_window: 0,
@@ -205,7 +215,7 @@ impl Decoder {
             d.codec = avcodec_alloc_context3(decoder);
             ensure!(!d.codec.is_null(), "Cannot allocate decoder");
             check(avcodec_parameters_to_context(d.codec, (*s).codecpar))?;
-            (*d.codec).thread_count = 4;
+            (*d.codec).thread_count = threads;
             if tune {
                 let cpus = std::thread::available_parallelism().map_or(4, usize::from);
                 let h264 = (*d.codec).codec_id == AVCodecID::AV_CODEC_ID_H264;
@@ -474,7 +484,7 @@ mod tests {
     fn forward_and_distant_seeks_match_every_visible_byte() -> Result<()> {
         let path = std::env::var("VIDEO_SAMPLE")?;
         let path = Path::new(&path);
-        let mut tuned = Decoder::open_impl(path, Backend::Software, true)?;
+        let mut tuned = Decoder::open_impl(path, Backend::Software, true, 4)?;
         let mut reference = Decoder::open_with(path, Backend::Software)?;
         for i in [
             0, 3, 16, 30, 159, 168, 169, 180, 1985, 1986, 1988, 1985, 3300, 3304, 0, 3304,

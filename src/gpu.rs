@@ -24,6 +24,12 @@ impl Upload {
     }
 }
 
+enum Mode {
+    Video,
+    Native,
+    Layer,
+}
+
 pub struct Gpu {
     pub device: Device,
     pub adapter: Adapter,
@@ -85,7 +91,14 @@ impl Gpu {
         eprintln!("{} / {:?} / {:?}", id.name, id.backend, format);
         let (device, queue) =
             pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
-        Ok(Self::on_device(device, queue, adapter, format, info, false))
+        Ok(Self::on_device(
+            device,
+            queue,
+            adapter,
+            format,
+            info,
+            Mode::Video,
+        ))
     }
     /// Independent YUV planes on the same adapter and presentation queue.
     pub fn for_input(&self, info: Info) -> Self {
@@ -95,16 +108,27 @@ impl Gpu {
             self.adapter.clone(),
             self.format,
             info,
-            false,
+            Mode::Video,
         )
     }
+    pub(crate) fn layer(&self, info: Info) -> Self {
+        Self::on_device(
+            self.device.clone(),
+            self.upload.queue.clone(),
+            self.adapter.clone(),
+            self.format,
+            info,
+            Mode::Layer,
+        )
+    }
+
     fn on_device(
         device: Device,
         queue: Queue,
         adapter: Adapter,
         format: TextureFormat,
         info: Info,
-        nv12: bool,
+        mode: Mode,
     ) -> Self {
         let planes = std::array::from_fn(|i| {
             let shift = usize::from(i > 0);
@@ -125,6 +149,17 @@ impl Gpu {
             ..Default::default()
         });
         let shader = device.create_shader_module(include_wgsl!("video.wgsl"));
+        let mut target = ColorTargetState::from(format);
+        if matches!(mode, Mode::Layer) {
+            target.blend = Some(BlendState {
+                color: BlendComponent {
+                    src_factor: BlendFactor::Constant,
+                    dst_factor: BlendFactor::OneMinusConstant,
+                    operation: BlendOperation::Add,
+                },
+                alpha: BlendComponent::REPLACE,
+            });
+        }
         let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("BT.709 + rotation"),
             layout: None,
@@ -136,8 +171,12 @@ impl Gpu {
             },
             fragment: Some(FragmentState {
                 module: &shader,
-                entry_point: Some(if nv12 { "fs_nv12" } else { "fs" }),
-                targets: &[Some(format.into())],
+                entry_point: Some(if matches!(mode, Mode::Native) {
+                    "fs_nv12"
+                } else {
+                    "fs"
+                }),
+                targets: &[Some(target)],
                 compilation_options: Default::default(),
             }),
             depth_stencil: None,
@@ -185,7 +224,7 @@ impl Gpu {
             self.adapter.clone(),
             self.format,
             self.info,
-            true,
+            Mode::Native,
         )
     }
     pub(crate) fn bind_nv12(&mut self, y: TextureView, uv: TextureView) {
@@ -274,11 +313,14 @@ impl Gpu {
     /// Encode the video into an existing pass so the transport and image
     /// can share the same attachment, command encoder and submission.
     pub fn draw_in_pass(&self, pass: &mut RenderPass<'_>, size: [u32; 2], turn: u32) {
-        let [vw, vh] = size.map(|v| v as f32);
+        self.draw_rect(pass, [0., 0., size[0] as f32, size[1] as f32], turn);
+    }
+
+    pub(crate) fn draw_rect(&self, pass: &mut RenderPass<'_>, [x, y, vw, vh]: [f32; 4], turn: u32) {
         let [w, h] = self.info.size(turn).map(|v| v as f32);
         let scale = (vw / w).min(vh / h);
         let (dw, dh) = ((w * scale).min(vw), (h * scale).min(vh));
-        pass.set_viewport((vw - dw) / 2., (vh - dh) / 2., dw, dh, 0., 1.);
+        pass.set_viewport(x + (vw - dw) / 2., y + (vh - dh) / 2., dw, dh, 0., 1.);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pass.draw(0..3, turn..turn + 1);
@@ -301,7 +343,7 @@ impl Gpu {
             self.adapter.clone(),
             self.format,
             self.info,
-            false,
+            Mode::Video,
         );
         let tex = g.target(0);
         let view = tex.create_view(&Default::default());

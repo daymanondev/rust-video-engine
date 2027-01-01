@@ -1,0 +1,216 @@
+//! Concurrent per-lane FFmpeg decoders. A frame barrier keeps uploads
+//! aligned to one timeline position before the shared Metal pass.
+use super::Project;
+use crate::{decode::Decoder, gpu::Gpu};
+use anyhow::{Context, Result, ensure};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+};
+use wgpu::*;
+
+struct Layer {
+    path: PathBuf,
+    gpu: Gpu,
+    request: mpsc::Sender<u32>,
+    ready: mpsc::Receiver<Result<()>>,
+}
+
+impl Layer {
+    fn open(gpu: &Gpu, path: &Path, lanes: usize) -> Result<Self> {
+        let (start, work) = mpsc::channel::<crate::gpu::Upload>();
+        let (init, metadata) = mpsc::channel();
+        let (request, frames) = mpsc::channel();
+        let (done, ready) = mpsc::channel();
+        let source = path.to_owned();
+        thread::Builder::new()
+            .name("timeline-video".into())
+            .spawn(move || {
+                let mut decoder = match Decoder::open_layer(&source, lanes) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = init.send(Err(e));
+                        return;
+                    }
+                };
+                if init.send(Ok(decoder.info())).is_err() {
+                    return;
+                }
+                let Ok(upload) = work.recv() else {
+                    return;
+                };
+                for frame in frames {
+                    let result = decoder.read(frame).map(|f| upload.write(&f));
+                    if done.send(result).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        let info = metadata.recv()??;
+        ensure!(
+            info.width.max(info.height) <= gpu.device.limits().max_texture_dimension_2d,
+            "Source exceeds texture limit"
+        );
+        let gpu = gpu.layer(info);
+        start
+            .send(gpu.upload.clone())
+            .map_err(|_| anyhow::anyhow!("Video worker exited"))?;
+        Ok(Self {
+            path: path.to_owned(),
+            gpu,
+            request,
+            ready,
+        })
+    }
+}
+
+pub struct Compositor {
+    pub gpu: Gpu,
+    layers: Vec<Option<Layer>>,
+    visible: Vec<(usize, [f32; 4], f32)>,
+}
+
+impl Compositor {
+    pub fn new(gpu: Gpu) -> Self {
+        Self {
+            gpu,
+            layers: vec![],
+            visible: vec![],
+        }
+    }
+
+    /// Decode every visible layer, even when two clips use the same file.
+    pub fn prepare(&mut self, p: &Project, frame: u32) -> Result<usize> {
+        ensure!(frame < p.info().frames, "Frame outside timeline");
+        self.visible.clear();
+        let n = p.tracks.len();
+        self.layers.resize_with(n, || None);
+        for lane in 0..n {
+            let Some(clip) = p
+                .active(lane, frame)
+                .filter(|c| !c.audio_only && c.opacity > 0.)
+            else {
+                continue;
+            };
+            let slot = &mut self.layers[lane];
+            if slot.as_ref().is_none_or(|l| l.path != clip.path) {
+                *slot = Some(Layer::open(&self.gpu, &clip.path, n)?);
+            }
+            self.visible.push((lane, clip.rect, clip.opacity));
+        }
+        for &(lane, _, _) in &self.visible {
+            let clip = p.active(lane, frame).unwrap();
+            self.layers[lane]
+                .as_ref()
+                .unwrap()
+                .request
+                .send(clip.source_frame(frame))?;
+        }
+        let mut result = Ok(());
+        for &(lane, _, _) in &self.visible {
+            let done = self.layers[lane]
+                .as_ref()
+                .unwrap()
+                .ready
+                .recv()
+                .context("Decoder exited")?;
+            result = result.and(done);
+        }
+        result?;
+        Ok(self.visible.len())
+    }
+
+    pub fn draw(&self, target: &TextureView, size: [u32; 2], wait: bool) -> Result<()> {
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        let [w, h] = size.map(|n| n as f32);
+        let [cw, ch] = self.gpu.source_size().map(|n| n as f32);
+        let scale = (w / cw).min(h / ch);
+        let (dw, dh) = (cw * scale, ch * scale);
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::BLACK),
+                        store: StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            for &(lane, [left, top, width, height], opacity) in &self.visible {
+                let a = f64::from(opacity);
+                pass.set_blend_constant(Color {
+                    r: a,
+                    g: a,
+                    b: a,
+                    a: 1.,
+                });
+                let x = (w - dw) * 0.5 + left * dw;
+                let y = (h - dh) * 0.5 + top * dh;
+                let rect = [x, y, (width * dw).min(w - x), (height * dh).min(h - y)];
+                self.layers[lane]
+                    .as_ref()
+                    .unwrap()
+                    .gpu
+                    .draw_rect(&mut pass, rect, 0);
+            }
+        }
+        let submission = self.gpu.upload.queue.submit([encoder.finish()]);
+        if wait {
+            self.gpu
+                .device
+                .poll(PollType::WaitForSubmissionIndex(submission))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu;
+    #[test]
+    #[ignore = "Requires VIDEO_SAMPLE and Metal"]
+    fn blend_matches_independent_source_pixels_and_gaps_are_black() -> Result<()> {
+        let source = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let path = Path::new(&source);
+        let mut p = Project::demo(path, 2, 300, false)?;
+        let g = Gpu::new(&gpu::instance(), p.info(), None)?;
+        let target = g.target(0);
+        let view = target.create_view(&Default::default());
+        let mut decoder = Decoder::open(path)?;
+        let mut refs = Vec::new();
+        for track in &p.tracks {
+            g.upload.write(&decoder.read(track[0].source + 11)?);
+            g.draw(&view, p.size, 0, true)?;
+            refs.push(g.readback(&target)?);
+        }
+        let mut compositor = Compositor::new(g);
+        assert_eq!(compositor.prepare(&p, 11)?, 2);
+        compositor.draw(&view, p.size, true)?;
+        let mixed = compositor.gpu.readback(&target)?;
+        let mut changed = 0;
+        for (i, &pixel) in mixed.iter().enumerate().step_by(211) {
+            let expected = (u16::from(refs[0][i]) + u16::from(refs[1][i])) / 2;
+            assert!(pixel.abs_diff(expected as u8) <= 2, "Pixel {i}");
+            changed += usize::from(pixel.abs_diff(refs[0][i]) > 4);
+        }
+        assert!(changed > 100);
+        for t in &mut p.tracks {
+            t[0].at = 1;
+        }
+        assert_eq!(compositor.prepare(&p, 0)?, 0);
+        compositor.draw(&view, p.size, true)?;
+        assert!(
+            compositor
+                .gpu
+                .readback(&target)?
+                .chunks_exact(4)
+                .all(|p| p == [0, 0, 0, 255])
+        );
+        Ok(())
+    }
+}
