@@ -48,6 +48,7 @@ struct App {
     player: Option<Player>,
     failure: Option<anyhow::Error>,
     smoke: bool,
+    trace: bool,
 }
 struct Player {
     window: Arc<Window>,
@@ -66,6 +67,9 @@ struct Player {
     turn: u32,
     busy: bool,
     staged: Option<Completed>,
+    trace: Option<Vec<[f64; 4]>>,
+    sent_at: Instant,
+    ready_at: Instant,
     prepare_early: bool,
     pending: Option<Request>,
     mouse: [f64; 2],
@@ -213,6 +217,9 @@ impl Player {
             turn: 0,
             busy: false,
             staged: None,
+            trace: None,
+            sent_at: Instant::now(),
+            ready_at: Instant::now(),
             prepare_early: std::env::var("RVE_EARLY_FRAME").as_deref() != Ok("0"),
             pending: None,
             mouse: [0.; 2],
@@ -231,6 +238,9 @@ impl Player {
         if self.busy {
             self.pending = Some(i);
             return;
+        }
+        if self.trace.is_some() {
+            self.sent_at = Instant::now();
         }
         self.busy = self.tx.send(i).is_ok();
     }
@@ -420,6 +430,7 @@ impl Player {
         self.showing_proxy = request.proxy;
         let period = Duration::from_secs_f64(1. / self.info.fps());
         let now = Instant::now();
+        let deadline = self.due;
         self.due = next_deadline(
             now,
             self.due,
@@ -434,6 +445,31 @@ impl Player {
         if self.present()? && smoke {
             let start = *self.started.get_or_insert_with(Instant::now);
             self.times.push(start.elapsed().as_secs_f64());
+            if let Some(trace) = self.trace.as_mut() {
+                let n = self.times.len() - 1;
+                anyhow::ensure!(
+                    frame as usize == n,
+                    "Expected consecutive presentation {n}, got {frame}"
+                );
+                if n > 0 {
+                    trace.push([
+                        (self.times[n] - self.times[n - 1]) * 1000.,
+                        self.ready_at.duration_since(self.sent_at).as_secs_f64() * 1000.,
+                        now.saturating_duration_since(deadline).as_secs_f64() * 1000.,
+                        now.elapsed().as_secs_f64() * 1000.,
+                    ]);
+                }
+                if n == 900 {
+                    println!("frame,gap_ms,request_to_ready_ms,late_start_ms,present_ms");
+                    for (i, [gap, ready, late, submit]) in trace.iter().enumerate() {
+                        println!("{},{gap:.6},{ready:.6},{late:.6},{submit:.6}", i + 1);
+                    }
+                    el.exit();
+                } else if n == 60 || n == 120 {
+                    self.rotate();
+                }
+                return Ok(());
+            }
             match self.times.len() {
                 60 => self.rotate(),
                 120 => self.rotate(),
@@ -492,6 +528,9 @@ impl ApplicationHandler<Ready> for App {
         }
         match Player::open(&self.path, el, self.events.clone()) {
             Ok(mut p) => {
+                if self.trace {
+                    p.trace = Some(Vec::with_capacity(900));
+                }
                 p.request(0);
                 self.player = Some(p);
             }
@@ -503,7 +542,12 @@ impl ApplicationHandler<Ready> for App {
     }
     fn user_event(&mut self, el: &ActiveEventLoop, result: Ready) {
         if let Some(p) = self.player.as_mut()
-            && let Err(e) = result.and_then(|i| p.ready(el, i, self.smoke))
+            && let Err(e) = result.and_then(|i| {
+                if self.trace {
+                    p.ready_at = Instant::now();
+                }
+                p.ready(el, i, self.smoke)
+            })
         {
             self.failure = Some(e);
             el.exit();
@@ -544,6 +588,18 @@ impl ApplicationHandler<Ready> for App {
     }
 }
 pub fn run(path: &Path, smoke: bool) -> Result<()> {
+    launch(path, smoke, false)
+}
+
+pub fn pace(path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        Decoder::open(path)?.info().frames >= 901,
+        "Need at least 901 frames"
+    );
+    launch(path, true, true)
+}
+
+fn launch(path: &Path, smoke: bool, trace: bool) -> Result<()> {
     let el = EventLoop::<Ready>::with_user_event().build()?;
     let mut app = App {
         path: path.to_owned(),
@@ -551,15 +607,21 @@ pub fn run(path: &Path, smoke: bool) -> Result<()> {
         events: el.create_proxy(),
         failure: None,
         smoke,
+        trace,
     };
     el.run_app(&mut app)?;
     if let Some(err) = app.failure {
         return Err(err);
     }
     if smoke
-        && app
-            .player
-            .is_none_or(|p| p.times.len() != 152 + usize::from(p.proxy_gpu.is_some()))
+        && app.player.is_none_or(|p| {
+            p.times.len()
+                != if trace {
+                    901
+                } else {
+                    152 + usize::from(p.proxy_gpu.is_some())
+                }
+        })
     {
         bail!("Incomplete window test");
     }

@@ -23,6 +23,7 @@ fn main() -> Result<()> {
         [cmd, file] if cmd == "play" || cmd == "smoke" => {
             player::run(Path::new(file), cmd == "smoke")
         }
+        [cmd, file] if cmd == "pace" => player::pace(Path::new(file)),
         [cmd, file] if cmd == "prepare-compact" => {
             rust_video_engine::exact::prepare_compact(Path::new(file))
         }
@@ -50,7 +51,7 @@ fn main() -> Result<()> {
             bench::stream(Path::new(file), first.parse()?, n.parse()?, turn.parse()?)
         }
         _ => bail!(
-            "Usage: rust-video-engine regions INPUT OUT_DIR MODE  or  play|smoke|gpu|prepare|prepare-compact INPUT  or  bench|verify|interaction|surfaces INPUT OUT_DIR  or  stream INPUT FIRST COUNT QUARTER_TURNS"
+            "Usage: rust-video-engine regions INPUT OUT_DIR MODE  or  play|smoke|pace|gpu|prepare|prepare-compact INPUT  or  bench|verify|interaction|surfaces INPUT OUT_DIR  or  stream INPUT FIRST COUNT QUARTER_TURNS"
         ),
     }
 }
