@@ -43,7 +43,35 @@ fn next_deadline(now: Instant, due: Instant, period: Duration, reset: bool) -> I
         due + period
     }
 }
+// Use the same monotonic clock for setup, first submission and the
+// initial PCM playback estimate. Diagnostics print once after frame one.
+struct Startup {
+    launch: Instant,
+    audio_setup: Duration,
+    first: Option<Instant>,
+}
+impl Startup {
+    fn record(&mut self, at: Instant, audio: &Output) -> bool {
+        if self.first.is_none() {
+            self.first = Some(at);
+            return false;
+        }
+        let Some(origin) = audio.deadline(0) else {
+            return false;
+        };
+        let ms = |d: Duration| d.as_secs_f64() * 1000.;
+        eprintln!(
+            "Startup audio_setup_ms={:.3} first_video_ms={:.3} first_audio_ms={:.3}",
+            ms(self.audio_setup),
+            ms(self.first.unwrap().duration_since(self.launch)),
+            ms(origin.saturating_duration_since(self.launch))
+        );
+        true
+    }
+}
+
 struct App {
+    launch: Instant,
     path: PathBuf,
     bed: Option<PathBuf>,
     sync: bool,
@@ -54,6 +82,7 @@ struct App {
     trace: bool,
 }
 struct Player {
+    startup: Option<Startup>,
     audio: Option<Output>,
     audio_started: Option<Instant>,
     sync: Option<SyncCheck>,
@@ -208,6 +237,7 @@ impl Player {
             }
         });
         Ok(Self {
+            startup: None,
             audio: None,
             audio_started: None,
             sync: None,
@@ -581,6 +611,12 @@ impl Player {
             a.play(frame);
             self.audio_started = Some(Instant::now());
         }
+        if let (Some(at), Some(start), Some(a)) =
+            (submitted, self.startup.as_mut(), self.audio.as_ref())
+            && start.record(at, a)
+        {
+            self.startup = None;
+        }
         if let (Some(at), Some(sync)) = (submitted, self.sync.as_mut()) {
             let result = sync.record(
                 at,
@@ -690,13 +726,23 @@ impl ApplicationHandler<Ready> for App {
         match Player::open(&self.path, el, self.events.clone()) {
             Ok(mut p) => {
                 if !self.trace && (self.sync || std::env::var("RVE_AUDIO").as_deref() != Ok("0")) {
+                    let loading = Instant::now();
                     match Output::open(
                         &self.path,
                         self.bed.as_deref(),
                         p.info,
                         self.smoke || self.sync,
                     ) {
-                        Ok(audio) => p.set_audio(audio),
+                        Ok(audio) => {
+                            p.set_audio(audio);
+                            if self.smoke || self.sync {
+                                p.startup = Some(Startup {
+                                    launch: self.launch,
+                                    audio_setup: loading.elapsed(),
+                                    first: None,
+                                });
+                            }
+                        }
                         Err(e) if self.bed.is_none() && !self.sync => {
                             eprintln!("Audio disabled: {e}")
                         }
@@ -849,8 +895,10 @@ pub fn avsync(path: &Path, bed: Option<&Path>) -> Result<()> {
     launch(path, bed, false, false, true)
 }
 fn launch(path: &Path, bed: Option<&Path>, smoke: bool, trace: bool, sync: bool) -> Result<()> {
+    let launch = Instant::now();
     let el = EventLoop::<Ready>::with_user_event().build()?;
     let mut app = App {
+        launch,
         path: path.to_owned(),
         bed: bed.map(Path::to_path_buf),
         sync,
