@@ -22,3 +22,4 @@ pub mod gpu;
 pub mod proxy;
 mod spill;
 pub mod surface;
+pub mod timeline;

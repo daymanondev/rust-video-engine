@@ -22,3 +22,6 @@ tempfile = "3.27"
 crc32fast = "1.5"
 cpal = "0.15.3"
 bytemuck = "1"
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+pathdiff = "0.2"
