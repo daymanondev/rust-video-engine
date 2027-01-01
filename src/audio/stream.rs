@@ -1,11 +1,11 @@
 //! Each worker owns one sequential decoder and a private, unnamed PCM file.
 //! Only the worker touches the file. The callback sees a rolling set of pages.
-use super::{BINS, Stereo, input};
+use super::{
+    BINS, Stereo, input,
+    spool::{PAGE, Spool},
+};
 use anyhow::{Result, ensure};
 use std::{
-    fs::File,
-    io::Write,
-    os::unix::fs::FileExt,
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
@@ -19,7 +19,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PAGE: usize = 8192;
 const SLOTS: usize = 8;
 const BYTES: usize = size_of::<Stereo>();
 // Limit scratch space to 2 GiB per track. Also fits the playback command.
@@ -32,6 +31,7 @@ struct Page {
 
 struct Analysis {
     peaks: Vec<f32>,
+    bytes: u64,
     frames: usize,
     elapsed: Duration,
 }
@@ -90,7 +90,7 @@ impl Shared {
 }
 
 struct Cache {
-    file: File,
+    spool: Spool,
     written: usize,
     resident: [usize; SLOTS],
     scratch: Vec<Stereo>,
@@ -99,11 +99,31 @@ struct Cache {
 impl Cache {
     fn new() -> Result<Self> {
         Ok(Self {
-            file: tempfile::tempfile()?,
+            spool: Spool::new()?,
             written: 0,
             resident: [usize::MAX; SLOTS],
             scratch: vec![[0.; 2]; PAGE],
         })
+    }
+
+    fn append(&mut self, page: &[Stereo], peaks: &mut [f32], frames: usize) -> Result<()> {
+        self.spool.append(page)?;
+        // Group contiguous samples by waveform bin. The ceiling division
+        // produces the same partition as floor(sample * BINS / frames).
+        let mut samples = page;
+        while !samples.is_empty() {
+            let bin = self.written * BINS / frames;
+            let end = ((bin + 1) * frames).div_ceil(BINS);
+            let count = (end - self.written).min(samples.len());
+            let peak = samples[..count]
+                .as_flattened()
+                .iter()
+                .fold(peaks[bin], |v, x| v.max(x.abs()));
+            peaks[bin] = peak.min(1.);
+            self.written += count;
+            samples = &samples[count..];
+        }
+        Ok(())
     }
 
     fn refill(&mut self, shared: &Shared, eof: bool) -> Result<()> {
@@ -126,10 +146,7 @@ impl Cache {
             }
             let start = index * PAGE;
             let n = (self.written - start).min(PAGE);
-            self.file.read_exact_at(
-                bytemuck::cast_slice_mut(&mut self.scratch[..n]),
-                (start * BYTES) as u64,
-            )?;
+            self.spool.read(index, &mut self.scratch[..n])?;
             self.scratch[n..].fill([0.; 2]);
             let mut page = shared.pages[slot].lock().unwrap();
             std::mem::swap(&mut page.data, &mut self.scratch);
@@ -150,22 +167,28 @@ fn produce(
     let start = Instant::now();
     let mut cache = Cache::new()?;
     let mut peaks = vec![0f32; BINS];
-    input::decode(path, rate, frames, |chunk| {
+    let mut page = Vec::with_capacity(PAGE);
+    input::decode(path, rate, frames, |mut chunk| {
         ensure!(!shared.stop.load(Acquire), "Playback closed");
-        for (i, [l, r]) in chunk.iter().enumerate() {
-            let v = &mut peaks[(cache.written + i) * BINS / frames];
-            *v = v.max(l.abs()).max(r.abs()).min(1.);
-        }
-        cache.file.write_all(bytemuck::cast_slice(chunk))?;
-        cache.written += chunk.len();
-        cache.refill(shared, false)?;
-        if cache.written >= PAGE
-            && let Some(tx) = ready.take()
-        {
-            tx.send(Ok(true)).ok();
+        while !chunk.is_empty() {
+            let n = (PAGE - page.len()).min(chunk.len());
+            page.extend_from_slice(&chunk[..n]);
+            chunk = &chunk[n..];
+            if page.len() == PAGE {
+                cache.append(&page, &mut peaks, frames)?;
+                page.clear();
+                cache.refill(shared, false)?;
+                if let Some(tx) = ready.take() {
+                    tx.send(Ok(true)).ok();
+                }
+            }
         }
         Ok(())
     })?;
+    if !page.is_empty() {
+        cache.append(&page, &mut peaks, frames)?;
+    }
+    drop(page);
     cache.refill(shared, true)?;
     let written = cache.written;
     shared
@@ -173,6 +196,7 @@ fn produce(
         .set(Analysis {
             peaks,
             frames: written,
+            bytes: cache.spool.bytes(),
             elapsed: start.elapsed(),
         })
         .ok();
@@ -184,7 +208,7 @@ fn produce(
     }
     while !shared.stop.load(Acquire) {
         cache.refill(shared, true)?;
-        thread::park_timeout(Duration::from_millis(20));
+        thread::park_timeout(Duration::from_millis(80));
     }
     Ok(())
 }
@@ -307,7 +331,7 @@ impl Preview {
                 for (bin, peak) in bins.iter_mut().zip(&a.peaks) {
                     bin[i] = *peak;
                 }
-                bytes += a.frames * BYTES;
+                bytes += a.bytes;
                 elapsed = elapsed.max(a.elapsed);
             }
         }
@@ -332,7 +356,9 @@ mod tests {
         let mut cache = Cache::new()?;
         let shared = Shared::new();
         let data: Vec<Stereo> = (0..PAGE * SLOTS + 1).map(|i| [i as f32, 1.]).collect();
-        cache.file.write_all(bytemuck::cast_slice(&data))?;
+        for page in data.chunks(PAGE) {
+            cache.spool.append(page)?;
+        }
         cache.written = data.len();
         cache.refill(&shared, false)?;
         let mut out = [[0.; 2]; 3];
