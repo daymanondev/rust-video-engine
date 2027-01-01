@@ -1,8 +1,8 @@
 # Rust Video Engine · macOS prototype
 
-A macOS video playback prototype by [Dung Pham](https://github.com/daymanondev). It uses FFmpeg directly for decoding and resampling, wgpu on Metal for drawing and CPAL on Core Audio for sound. The library and the player share the same renderer.
+A macOS video playback and multi-track editing prototype by [Dung Pham](https://github.com/daymanondev). It uses FFmpeg directly for decoding and resampling, wgpu on Metal for drawing and CPAL on Core Audio for sound. The library and the player share the same renderer.
 
-[Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P4.2 audio performance](docs/p42.md) · [P4.1 startup and memory](docs/p41.md) · [P4 audio and A/V sync](docs/p4.md) · [P3.3 seeking and playback](docs/p33.md) · [P3.2 adaptive cache](docs/p32.md) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
+[Timeline editor](docs/timeline.md) · [P5 multi-track benchmarks](docs/p5.md) · [Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P4.2 audio performance](docs/p42.md) · [P4.1 startup and memory](docs/p41.md) · [P4 audio and A/V sync](docs/p4.md) · [P3.3 seeking and playback](docs/p33.md) · [P3.2 adaptive cache](docs/p32.md) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
 
 ## Try a local clip
 
@@ -13,6 +13,19 @@ cargo run --release --locked -- play /path/to/input.mp4
 ```
 
 Click the video or press Space to play/pause. Drag the waveform to seek. Left/Right step one frame, Home/End jump to the beginning/end, R rotates clockwise and Escape exits. During a drag, a compatible proxy supplies previews. Releasing the pointer requests the exact source frame. Playback and frame stepping use the original unless you explicitly prepare lossless edit media. The raw stream always reads the original.
+
+## Edit multiple tracks
+
+[Open the timeline guide](docs/timeline.md) for drag-and-drop editing, keyboard controls, relative-path projects and PNG or WAV export.
+
+```sh
+cargo build --release --locked
+engine=target/release/rust-video-engine
+"$engine" timeline demo grid.rvt input.mp4 8 grid
+"$engine" timeline preview grid.rvt
+```
+
+The grid uses eight different sections of a single input with at least 307 frames. The [P5 report](docs/p5.md) measures overlapping full-frame layers. On the test Mac, median preview rates stayed near 30 FPS for 2, 4 and 8 tracks. Eight tracks skipped two pictures in one run and took a median 442 ms per seek.
 
 ## Audio preview and WAV export
 
@@ -79,7 +92,7 @@ target/release/rust-video-engine play "$clip"
 2. Each plane is uploaded with its source stride to one reusable R8 texture. The WGSL shader converts limited-range BT.709 YUV420P to RGB, accounts for left chroma siting and rotates by quarter turns in one pass. wgpu uses Metal. The player also draws a transport strip.
 3. The library can draw to an offscreen target or to a window. Use readback only for validation and offline output. The window avoids CPU readback. The optional native path shares VideoToolbox surfaces with Metal directly.
 
-Tested on Apple M4 Pro, macOS 27.2, Rust 1.91.1, FFmpeg 8.1.1 and wgpu 26.0.1. Scope is one zero-based, constant-rate 8-bit SDR clip with even dimensions, known frame count and fixed format, plus its proxy. The prototype does not support variable frame rates, HDR, automatic orientation metadata, a multi-clip timeline, Windows or built-in video encoding. The FFmpeg CLI creates proxies, lossless edit media and local demos.
+Tested on Apple M4 Pro, macOS 27.2, Rust 1.91.1, FFmpeg 8.1.1 and wgpu 26.0.1. Use zero-based, constant-rate 8-bit SDR clips with even dimensions, known frame counts and fixed formats. The single-clip player supports a proxy. Timeline clips share a frame rate and use the original media. The prototype does not support variable frame rates, HDR, automatic orientation metadata, Windows or built-in video encoding. The FFmpeg CLI creates proxies, lossless edit media and local demos.
 
 ## Initial measurements
 

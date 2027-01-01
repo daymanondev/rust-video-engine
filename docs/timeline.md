@@ -1,0 +1,79 @@
+# Edit a multi-track project
+
+Use the [macOS build prerequisites](../README.md#try-a-local-clip). The timeline is a separate window from the single-clip player. Both use FFmpeg, Rust and Metal. A project stores edits as JSON and leaves the original files intact.
+
+## Open a demo
+
+```sh
+cargo build --release --locked
+engine=target/release/rust-video-engine
+"$engine" timeline demo grid.rvt input.mp4 8 grid
+"$engine" timeline preview grid.rvt
+```
+
+The demo uses 300 frames from each of eight different positions in a single clip. It needs at least 307 source frames. Use 2 or 4 for fewer tracks. Use `stack` to blend every layer over the full image, as in the [P5 benchmark](p5.md).
+
+For a local, ad hoc signed macOS app, run `scripts/timeline_bundle.sh "$VIDEO_SAMPLE"` with an absolute input filename. Open `Rust Timeline.app` inside `.local/p5-demo/`. Keep the folder together. The app starts paused on `demo.rvt`, a copy of the eight-track grid. Drop `grid-2.rvt` or `grid-4.rvt` onto the window to switch projects. The script accepts a new destination directory as its second argument and refuses to replace an existing directory. The app uses the local FFmpeg libraries.
+
+## Edit in the window
+
+Click a clip to select its track and set the playhead. Drag the clip horizontally or onto another existing track to move it. A rejected edit leaves the project unchanged. A gold outline marks the selected clip.
+
+| Control | Action |
+| --- | --- |
+| Space or video click | Play or pause from the playhead |
+| Left / Right, Home / End | Step one frame or jump to a project boundary |
+| Up / Down | Select a track |
+| X | Split just before the current frame |
+| J | Join the selected clip to its next contiguous piece. Select the left piece first |
+| I / O | Keep frames from the playhead onward or through the playhead, inclusive |
+| M | Toggle mute and retain the previous gain |
+| Minus / Equals | Decrease or increase clip gain by five percentage points |
+| Left / Right bracket | Decrease or increase opacity by five percentage points |
+| G | Arrange video clips by track in a grid on the existing canvas and reset opacity to 100% |
+| Delete / Backspace | Remove the selected clip, leaving a gap |
+| S | Save the current project |
+| Escape or close | Exit. When there are unsaved edits, close again to discard them |
+
+Drop a supported video to add it at the playhead on a new track. A new video initially covers the canvas. Adjust opacity or press G to see earlier tracks. Dropping a standalone WAV, MP3, M4A, FLAC or AAC adds an audio-only clip through the end of the timeline with 20% gain. Save before dropping another project. There is no undo history. Keep a copy before editing a project you want to preserve.
+
+## Build an edit from the command line
+
+The example uses a video of at least 300 frames and makes a cut, appends another section, adds a translucent layer and exports the resulting frame and soundtrack.
+
+```sh
+engine=target/release/rust-video-engine
+"$engine" timeline new cut.rvt input.mp4
+"$engine" timeline trim cut.rvt 1 0 0 150
+"$engine" timeline add cut.rvt input.mp4 1 end 200 100
+"$engine" timeline add cut.rvt input.mp4 2 30 100 120
+"$engine" timeline levels cut.rvt 2 30 0.5 0.2
+"$engine" timeline levels cut.rvt 1 0 1 0.8
+"$engine" timeline frame cut.rvt 60 frame.png
+"$engine" timeline poster cut.rvt 60 editor.png
+"$engine" timeline wav cut.rvt mix.wav
+"$engine" timeline preview cut.rvt
+```
+
+Run `timeline COMMAND PROJECT.rvt` followed by the arguments below. Tracks start at 1. Frames start at 0 and durations count project frames, including audio-only ranges. New projects and exports require unused filenames. Each successful CLI edit replaces the project atomically.
+
+| Command | Arguments | Meaning |
+| --- | --- | --- |
+| `new` | `VIDEO` | Use the source frame rate, size and entire first clip |
+| `demo` | `VIDEO COUNT grid` or `VIDEO COUNT stack` | Create staggered 300-frame clips with equal gains |
+| `preview`, `show` | None | Open the editor or print the saved JSON |
+| `add`, `audio` | `FILE TRACK AT SOURCE LENGTH` | Insert video with its sound or audio alone. Use `end` for AT to append to the chosen track |
+| `split`, `join`, `mute`, `remove` | `TRACK FRAME` | Select a clip by position and apply the edit |
+| `move` | `TRACK FRAME DEST START` | Set the destination track and new start |
+| `trim` | `TRACK FRAME SKIP LENGTH` | Drop SKIP frames at the beginning and keep LENGTH. The start advances by SKIP |
+| `levels` | `TRACK FRAME OPACITY GAIN` | Set both values in the range 0–1 |
+| `frame`, `poster` | `FRAME OUTPUT.png` | Export a full-canvas composite or a 1000 × 820 editor preview |
+| `wav` | `OUTPUT.wav` | Export a stereo 48 kHz PCM16 mix |
+| `bench`, `smoke` | None | Collect offscreen or silent window metrics on a [benchmark project](p5.md) |
+
+## Current limits
+
+- The [project model](../src/timeline/mod.rs) supports 1–16 tracks, with at least one clip overall. Clips on a given track cannot overlap. Gaps contribute black or silence. Higher track numbers draw last. Joining requires matching media, contiguous source and timeline ranges, equal levels, mute state and placement. Append different files as separate clips.
+- Video must match the project frame rate and the [decoder format](../README.md#try-a-local-clip). Clip rectangles stretch to fit normalized canvas coordinates. The grid command uses the existing canvas. The demo creator adjusts the canvas width for rectangular grids. The [compositor](../src/timeline/video.rs) reads original frames and does not use the single-clip player's proxy or edit cache.
+- The [timeline mixer](../src/audio/timeline.rs) prepares PCM synchronously before playback and after changing edits. It shares the span from the first to last referenced sample of each file, including intervening gaps, with a 256 MiB combined PCM limit. Short audio ends in silence. Summed samples clamp to the output range. Lower gains to avoid clipping. Preview requires a supported stereo float device unless you set `RVE_AUDIO=0`.
+- Projects store paths relative to the project directory and can refer to files outside it. Keep private project files local. P5 exports PNG and WAV. It has no encoded timeline video export.
