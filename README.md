@@ -2,7 +2,7 @@
 
 A macOS video playback prototype by [Dung Pham](https://github.com/daymanondev). It uses FFmpeg directly for decoding and wgpu on Metal for drawing. The library and the player share the same renderer.
 
-[Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P3.2 adaptive cache](docs/p32.md) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
+[Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P3.3 seeking and playback](docs/p33.md) · [P3.2 adaptive cache](docs/p32.md) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
 
 ## Try a local clip
 
@@ -13,6 +13,12 @@ cargo run --release --locked -- play /path/to/input.mp4
 ```
 
 Click the video or press Space to play/pause. Drag the bottom bar to seek. Left/Right step one frame, Home/End jump to the beginning/end, R rotates clockwise and Escape exits. During a drag, a compatible proxy supplies previews. Releasing the pointer requests the exact source frame. Playback and frame stepping use the original unless you explicitly prepare lossless edit media. The raw stream always reads the original.
+
+## Seeking and playback on the original
+
+The [P3.3 comparison](docs/p33.md) measured first-visit p95 of **75.37 ms** on an Apple M4 Pro, down from 165.06 ms in a fresh P3.2 run. The seek benchmark used 57.45 MiB more peak resident memory. See the [individual runs and timing data](docs/p33/measurements.md) for the playback results and outliers.
+
+The software player scales H.264 decoder threads from 4 to 12 for sources up to 2,073,600 pixels. Nearby forward H.264 requests can reuse decoder state. Set `RVE_FAST_SEEK=0` for the old four-thread seek policy. Playback prepares one frame ahead and waits for its deadline. Set `RVE_EARLY_FRAME=0` to request the next frame at the deadline. Run `target/release/rust-video-engine pace /path/to/input.mp4` to record 900 presentation intervals as CSV on a clip with at least 901 frames.
 
 ## Adaptive caching for repeated edits
 
@@ -41,7 +47,7 @@ target/release/rust-video-engine play "$clip"
 
 ## Data flow
 
-1. Rust uses ffmpeg-sys-next directly with libavformat and libavcodec. One worker owns an open decoder with four software threads. Sequential reads drain the decoder. A discontinuity seeks to a keyframe, flushes stale data and decodes to the exact target timestamp. At most one pending target waits behind the active operation.
+1. Rust uses ffmpeg-sys-next directly with libavformat and libavcodec. One worker owns the active decoders. Sequential reads drain the decoder. A distant seek starts at a keyframe, flushes stale data and decodes to the exact target timestamp. At most one pending target waits behind the active operation.
 2. Each plane is uploaded with its source stride to one reusable R8 texture. The WGSL shader converts limited-range BT.709 YUV420P to RGB, accounts for left chroma siting and rotates by quarter turns in one pass. wgpu uses Metal. The player also draws a transport strip.
 3. The library can draw to an offscreen target or to a window. Use readback only for validation and offline output. The window avoids CPU readback. The optional native path shares VideoToolbox surfaces with Metal directly.
 
