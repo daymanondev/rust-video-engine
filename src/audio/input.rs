@@ -1,4 +1,4 @@
-//! FFmpeg audio decode and stereo conversion, confined to the loading thread.
+//! FFmpeg audio decode and stereo conversion, confined to the calling thread.
 use super::Stereo;
 use crate::decode::check;
 use anyhow::{Result, ensure};
@@ -31,7 +31,7 @@ impl Drop for Input {
 }
 
 impl Input {
-    fn convert(&self, dst: &mut Vec<Stereo>, limit: usize, flush: bool) -> Result<usize> {
+    fn convert(&self, dst: &mut Vec<Stereo>, flush: bool) -> Result<usize> {
         // SAFETY: the resampler produces packed f32 stereo. The supplied
         // capacity is in stereo frames. The AVFrame lives through the call.
         unsafe {
@@ -44,17 +44,15 @@ impl Input {
                     f.nb_samples,
                 )
             };
-            let n = check(swr_get_out_samples(self.swr, count))?
-                .min(65536)
-                .min((limit - dst.len()) as i32);
+            dst.clear();
+            let n = check(swr_get_out_samples(self.swr, count))?.min(65536);
             if n == 0 {
                 return Ok(0);
             }
-            let start = dst.len();
-            dst.resize(start + n as usize, [0.; 2]);
-            let data = dst[start..].as_mut_ptr().cast::<u8>();
+            dst.resize(n as usize, [0.; 2]);
+            let data = dst.as_mut_ptr().cast::<u8>();
             let wrote = check(swr_convert(self.swr, &data, n, src, count))? as usize;
-            dst.truncate(start + wrote);
+            dst.truncate(wrote);
             Ok(wrote)
         }
     }
@@ -62,7 +60,25 @@ impl Input {
 
 /// Decode the best audio stream. No audio stream is a valid silent input.
 pub(super) fn load(path: &Path, rate: u32, limit: usize) -> Result<Vec<Stereo>> {
-    ensure!((8000..=192000).contains(&rate) && limit <= super::MAX_FRAMES);
+    ensure!(limit <= super::MAX_FRAMES);
+    let mut pcm = Vec::new();
+    decode(path, rate, limit, |chunk| {
+        pcm.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(pcm)
+}
+
+/// Emit borrowed, project-aligned chunks. The sink can stop decoding by
+/// returning an error. No FFmpeg buffer or pointer crosses the thread boundary.
+pub(super) fn decode(
+    path: &Path,
+    rate: u32,
+    limit: usize,
+    mut emit: impl FnMut(&[Stereo]) -> Result<()>,
+) -> Result<()> {
+    ensure!((8000..=192000).contains(&rate));
+    let mut remaining = limit;
     let path = CString::new(path.canonicalize()?.as_os_str().as_encoded_bytes())?;
     let mut a = Input {
         format: null_mut(),
@@ -92,7 +108,7 @@ pub(super) fn load(path: &Path, rate: u32, limit: usize) -> Result<Vec<Stereo>> 
             0,
         );
         if stream == AVERROR_STREAM_NOT_FOUND {
-            return Ok(pcm);
+            return Ok(());
         }
         check(stream)?;
         let st = *(*a.format).streams.add(stream as usize);
@@ -116,7 +132,7 @@ pub(super) fn load(path: &Path, rate: u32, limit: usize) -> Result<Vec<Stereo>> 
         let mut channels = 0;
         let mut format = AVSampleFormat::AV_SAMPLE_FMT_NONE;
         let mut expected = 0i64;
-        while pcm.len() < limit {
+        while remaining != 0 {
             let status = avcodec_receive_frame(a.codec, a.frame);
             if status == AVERROR_EOF {
                 break;
@@ -181,7 +197,13 @@ pub(super) fn load(path: &Path, rate: u32, limit: usize) -> Result<Vec<Stereo>> 
                     offset.unsigned_abs() <= super::MAX_FRAMES as u64,
                     "Unsupported audio start time"
                 );
-                pcm.resize((offset.max(0) as usize).min(limit), [0.; 2]);
+                let mut gap = (offset.max(0) as usize).min(remaining);
+                while gap > 0 {
+                    let count = gap.min(4096);
+                    emit(&[[0.; 2]; 4096][..count])?;
+                    remaining -= count;
+                    gap -= count;
+                }
                 trim = (-offset).max(0) as usize;
                 expected = av_rescale_q(
                     first,
@@ -214,23 +236,53 @@ pub(super) fn load(path: &Path, rate: u32, limit: usize) -> Result<Vec<Stereo>> 
                 );
             }
             expected = expected.saturating_add(i64::from(f.nb_samples));
-            a.convert(&mut pcm, limit, false)?;
-            if trim > 0 {
-                let cut = trim.min(pcm.len());
-                pcm.drain(..cut);
-                trim -= cut;
-            }
+            a.convert(&mut pcm, false)?;
+            forward(&pcm, &mut trim, &mut remaining, &mut emit)?;
         }
-        if !a.swr.is_null() {
-            while a.convert(&mut pcm, limit, true)? > 0 {}
-        }
-        if trim > 0 {
-            pcm.drain(..trim.min(pcm.len()));
+        while remaining != 0 && !a.swr.is_null() && a.convert(&mut pcm, true)? > 0 {
+            forward(&pcm, &mut trim, &mut remaining, &mut emit)?;
         }
     }
-    ensure!(
-        pcm.iter().flatten().all(|v| v.is_finite()),
-        "Non-finite audio samples"
-    );
-    Ok(pcm)
+    Ok(())
+}
+
+fn forward(
+    pcm: &[Stereo],
+    trim: &mut usize,
+    remaining: &mut usize,
+    emit: &mut impl FnMut(&[Stereo]) -> Result<()>,
+) -> Result<()> {
+    let skip = (*trim).min(pcm.len());
+    *trim -= skip;
+    let count = (*remaining).min(pcm.len() - skip);
+    if count > 0 {
+        let samples = &pcm[skip..skip + count];
+        ensure!(
+            samples.iter().flatten().all(|v| v.is_finite()),
+            "Non-finite audio samples"
+        );
+        emit(samples)?;
+        *remaining -= count;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_and_limit_span_chunk_boundaries() -> Result<()> {
+        let mut collected = vec![];
+        let (mut trim, mut left) = (3, 2);
+        for i in [1., 2., 3.] {
+            forward(&[[i; 2]; 2], &mut trim, &mut left, &mut |chunk| {
+                collected.extend_from_slice(chunk);
+                Ok(())
+            })?;
+        }
+        assert_eq!(collected, [[2.; 2], [3.; 2]]);
+        assert_eq!((trim, left), (0, 0));
+        Ok(())
+    }
 }
