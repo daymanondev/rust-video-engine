@@ -403,3 +403,114 @@ pub fn surfaces(path: &Path, dir: &Path) -> Result<()> {
     println!("Native vs software: 4 frames x 4 rotations, maximum RGBA error {max_error}/255");
     Ok(())
 }
+
+/// Compare identical editing requests. Separate foreground work from idle
+/// lookahead and validate visible pixels against the original after timing.
+pub fn regions(path: &Path, dir: &Path, mode: &str) -> Result<()> {
+    use rust_video_engine::{
+        cache::{CachedDecoder, EDIT_DISK_BYTES, SOURCE_BYTES},
+        exact,
+    };
+    ensure!(decode::Backend::from_env()? == decode::Backend::Software);
+    std::fs::create_dir_all(dir)?;
+    let opened = Instant::now();
+    let source = match mode {
+        "prepared" => {
+            let (dec, used) = exact::open_source(path)?;
+            ensure!(used, "Expected verified all-intra media");
+            dec
+        }
+        "original" | "adaptive" => Decoder::open(path)?,
+        _ => anyhow::bail!("Expected original, adaptive or prepared"),
+    };
+    let open_ms = opened.elapsed().as_secs_f64() * 1000.;
+    let info = source.info();
+    ensure!(
+        info.frames == 3305 && info.size(0) == [1080, 1920],
+        "Expected the reference format"
+    );
+    let mut reader = CachedDecoder::new(source, SOURCE_BYTES);
+    if mode == "adaptive" {
+        reader = reader.with_edit_cache(EDIT_DISK_BYTES);
+    }
+    let gpu = Gpu::new(&gpu::instance(), info, None)?;
+    let target = gpu.target(0);
+    let view = target.create_view(&Default::default());
+    let mut out = BufWriter::new(File::create(dir.join("regions.csv"))?);
+    writeln!(
+        out,
+        "mode,phase,group,pass,frame,total_ms,idle_ms,hit,disk_bytes,ram_bytes"
+    )?;
+    let mut refs = BTreeMap::new();
+    // Warm the codec and pipeline without admitting anything to the edit cache.
+    for idx in 0..5 {
+        gpu.upload.write(&reader.read(idx)?);
+        gpu.draw(&view, info.size(0), 0, true)?;
+    }
+    let mut measure = |phase: &str, group: u32, pass: u32, idx: u32, idle: bool| -> Result<()> {
+        let before = (reader.hits, reader.disk_hits);
+        let start = Instant::now();
+        let f = reader.read_edit(idx)?;
+        gpu.upload.write(&f);
+        gpu.draw(&view, info.size(0), 0, true)?;
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        let sig = fingerprint(&f);
+        if let Some(prev) = refs.insert(idx, sig.clone()) {
+            ensure!(prev == sig, "Different pixels on revisit");
+        }
+        let hit = if reader.disk_hits != before.1 {
+            "disk"
+        } else if reader.hits != before.0 {
+            "ram"
+        } else {
+            "decode"
+        };
+        let tick = Instant::now();
+        if idle {
+            while reader.has_prefetch() {
+                reader.prefetch_one()?;
+            }
+        }
+        let idle_ms = tick.elapsed().as_secs_f64() * 1000.;
+        let (disk, ram) = (reader.disk_bytes(), reader.resident_bytes());
+        ensure!(disk <= EDIT_DISK_BYTES && ram <= SOURCE_BYTES);
+        writeln!(
+            out,
+            "{mode},{phase},{group},{pass},{idx},{ms:.6},{idle_ms:.6},{hit},{disk},{ram}"
+        )?;
+        Ok(())
+    };
+    for group in 0..4 {
+        for (pass, offset) in [0, 0, 2, 4, 1].into_iter().enumerate() {
+            for i in 0..6 {
+                let idx = 63 + group * 113 + i * 525 + offset;
+                measure(
+                    if pass == 0 { "first" } else { "return" },
+                    group,
+                    pass as u32,
+                    idx,
+                    true,
+                )?;
+            }
+        }
+    }
+    // No idle time on a different set of one-off targets.
+    for i in 0..100 {
+        measure("unique", 4, 0, (i * 1217 + 173) % 3300, false)?;
+    }
+    out.flush()?;
+    let mut sw = Decoder::open_with(path, decode::Backend::Software)?;
+    for i in 0..info.frames {
+        let f = sw.read(i)?;
+        if let Some(expected) = refs.get(&i) {
+            ensure!(&fingerprint(&f) == expected, "Source mismatch at {i}");
+        }
+    }
+    println!(
+        "mode={mode} open_ms={open_ms:.4} checked=220 disk_hits={} ram_hits={} disk_bytes={}",
+        reader.disk_hits,
+        reader.hits,
+        reader.disk_bytes()
+    );
+    Ok(())
+}

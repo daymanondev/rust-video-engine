@@ -37,6 +37,9 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        [cmd, file, out, mode] if cmd == "regions" => {
+            bench::regions(Path::new(file), Path::new(out), mode)
+        }
         [cmd, file, out] if cmd == "surfaces" => bench::surfaces(Path::new(file), Path::new(out)),
         [cmd, file, out] if cmd == "bench" => bench::bench(Path::new(file), Path::new(out)),
         [cmd, file, out] if cmd == "interaction" => {
@@ -47,7 +50,7 @@ fn main() -> Result<()> {
             bench::stream(Path::new(file), first.parse()?, n.parse()?, turn.parse()?)
         }
         _ => bail!(
-            "Usage: rust-video-engine play|smoke|gpu|prepare|prepare-compact INPUT  or  bench|verify|interaction|surfaces INPUT OUT_DIR  or  stream INPUT FIRST COUNT QUARTER_TURNS"
+            "Usage: rust-video-engine regions INPUT OUT_DIR MODE  or  play|smoke|gpu|prepare|prepare-compact INPUT  or  bench|verify|interaction|surfaces INPUT OUT_DIR  or  stream INPUT FIRST COUNT QUARTER_TURNS"
         ),
     }
 }
