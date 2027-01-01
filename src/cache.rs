@@ -4,8 +4,8 @@ use crate::decode::{Decoder, Frame, Info, Plane};
 use anyhow::Result;
 use std::collections::VecDeque;
 
-pub const SOURCE_BYTES: usize = 96 << 20;
-pub const PROXY_BYTES: usize = 16 << 20;
+pub const SOURCE_BYTES: usize = 48 << 20;
+pub const PROXY_BYTES: usize = 8 << 20;
 
 struct Entry {
     index: u32,

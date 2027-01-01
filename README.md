@@ -83,7 +83,7 @@ The proxy uses half-size H.264 with a 15-frame GOP. Its decoder and textures sta
 
 ## Frame cache
 
-Playback keeps visible YUV rows in a per-source LRU. The original has a 96 MiB pixel budget and the proxy has 16 MiB, with at most 128 entries each. These limits exclude decoder, driver and application memory. A frame larger than its budget bypasses the cache. Small backwards misses rebuild a short run of earlier frames. The worker uses idle time to decode up to five upcoming source frames, checking for new requests between frames. It does not prefetch during proxy scrubbing.
+Playback keeps visible YUV rows in a per-source LRU. The original has a 48 MiB pixel budget and the proxy has 8 MiB, with at most 128 entries each. These limits exclude decoder, driver and application memory. A frame larger than its budget bypasses the cache. Small backwards misses rebuild a short run of earlier frames. The worker uses idle time to decode up to five upcoming source frames, checking for new requests between frames. It does not prefetch during proxy scrubbing.
 
 The raw `Decoder` and `bench` paths remain available for comparisons without the cache.
 
