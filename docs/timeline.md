@@ -13,7 +13,21 @@ engine=target/release/rust-video-engine
 
 The demo uses 300 frames from each of eight different positions in a single clip. It needs at least 307 source frames. Use 2 or 4 for fewer tracks. Use `stack` to blend every layer over the full image, as in the [P5 benchmark](p5.md).
 
-For a local, ad hoc signed macOS app, run `scripts/timeline_bundle.sh "$VIDEO_SAMPLE"` with an absolute input filename. Open `Rust Timeline.app` inside `.local/p5-demo/`. Keep the folder together. The app starts paused on `demo.rvt`, a copy of the eight-track grid. Drop `grid-2.rvt` or `grid-4.rvt` onto the window to switch projects. The script accepts a new destination directory as its second argument and refuses to replace an existing directory. The app uses the local FFmpeg libraries.
+For a local, ad hoc signed macOS app, run `scripts/timeline_bundle.sh "$VIDEO_SAMPLE"` with an absolute input filename. Open `Rust Timeline.app` inside `.local/p5-demo/`. Keep the folder together. The app starts paused on `demo.rvt`, a copy of the eight-track grid. Drop `grid-2.rvt` or `grid-4.rvt` onto the window to switch projects. The script accepts a new destination directory as its second argument and refuses to replace an existing directory. The app uses the local FFmpeg libraries. The bundle script also prepares a half-size proxy for the sample.
+
+## Scrub a timeline
+
+Drag the gold **SEEK** ruler above the clips. The editor pauses and requests a preview at the pointer. Dragging on a clip still moves it. Release the ruler to restore the exact source frame. The preview label identifies the use of a proxy. Projects and exports continue to reference the original.
+
+To enable half-size previews for your own source, run the following command before dragging.
+
+```sh
+scripts/proxy.sh input.mp4
+```
+
+The script creates a sibling `input.mp4.proxy.mp4` with the VideoToolbox H.264 encoder. It leaves existing files alone. Prepare one proxy per source. The editor checks freshness, dimensions, aspect ratio, rate and frame count at the start of a drag. Sources without a usable proxy fall back to full-size decoding. The editor does not transcode files on a pointer event.
+
+A drag uses a separate worker group. One request can be in flight while the newest pointer position replaces pending input. The editor samples motion after an initial 66 ms window and then at intervals of at least 33 ms. Superseded work can stop between decoder operations. Input sampling, event dispatch and display refresh add latency beyond the [offscreen scrub measurements](p51.md).
 
 ## Edit in the window
 
@@ -21,6 +35,7 @@ Click a clip to select its track and set the playhead. Drag the clip horizontall
 
 | Control | Action |
 | --- | --- |
+| SEEK ruler | Drag for a transient preview and release for the exact source frame |
 | Space or video click | Play or pause from the playhead |
 | Left / Right, Home / End | Step one frame or jump to a project boundary |
 | Up / Down | Select a track |
@@ -69,11 +84,12 @@ Run `timeline COMMAND PROJECT.rvt` followed by the arguments below. Tracks start
 | `levels` | `TRACK FRAME OPACITY GAIN` | Set both values in the range 0–1 |
 | `frame`, `poster` | `FRAME OUTPUT.png` | Export a full-canvas composite or a 1000 × 820 editor preview |
 | `wav` | `OUTPUT.wav` | Export a stereo 48 kHz PCM16 mix |
+| `scrub` | None | Measure preview requests, a rapid burst and exact release on a stacked demo |
 | `bench`, `smoke` | None | Collect offscreen or silent window metrics on a [benchmark project](p5.md) |
 
 ## Current limits
 
 - The [project model](../src/timeline/mod.rs) supports 1–16 tracks, with at least one clip overall. Clips on a given track cannot overlap. Gaps contribute black or silence. Higher track numbers draw last. Joining requires matching media, contiguous source and timeline ranges, equal levels, mute state and placement. Append different files as separate clips.
-- Video must match the project frame rate and the [decoder format](../README.md#try-a-local-clip). Clip rectangles stretch to fit normalized canvas coordinates. The grid command uses the existing canvas. The demo creator adjusts the canvas width for rectangular grids. The [compositor](../src/timeline/video.rs) reads original frames and does not use the single-clip player's proxy or edit cache.
-- The [timeline mixer](../src/audio/timeline.rs) prepares PCM synchronously before playback and after changing edits. It shares the span from the first to last referenced sample of each file, including intervening gaps, with a 256 MiB combined PCM limit. Short audio ends in silence. Summed samples clamp to the output range. Lower gains to avoid clipping. Preview requires a supported stereo float device unless you set `RVE_AUDIO=0`.
-- Projects store paths relative to the project directory and can refer to files outside it. Keep private project files local. P5 exports PNG and WAV. It has no encoded timeline video export.
+- Video must match the project frame rate and the [decoder format](../README.md#try-a-local-clip). Clip rectangles stretch to fit normalized canvas coordinates. The grid command uses the existing canvas. The demo creator adjusts the canvas width for rectangular grids. The [compositor](../src/timeline/video.rs) uses original media for settled frames. Repeated jumps can reuse packed YUV frames. The active decoder group splits a 32 MiB RAM budget and a 192 MiB temporary file budget across lanes. A frame larger than its lane allowance bypasses the cache. Continuous playback does not populate it.
+- The [timeline mixer](../src/audio/timeline.rs) prepares PCM before playback and rebuilds it on the next play after an edit. It packs the union of referenced sample ranges per file, omitting gaps, with a 256 MiB combined PCM limit. Decoding still traverses intervening samples. Short audio ends in silence. Summed samples clamp to the output range. Lower gains to avoid clipping. Preview requires a supported stereo float device unless you set `RVE_AUDIO=0`.
+- Projects store paths relative to the project directory and can refer to files outside it. Keep private project files local. The timeline exports PNG and WAV. It has no encoded timeline video export.

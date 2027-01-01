@@ -2,7 +2,7 @@
 
 A macOS video playback and multi-track editing prototype by [Dung Pham](https://github.com/daymanondev). It uses FFmpeg directly for decoding and resampling, wgpu on Metal for drawing and CPAL on Core Audio for sound. The library and the player share the same renderer.
 
-[Timeline editor](docs/timeline.md) · [P5 multi-track benchmarks](docs/p5.md) · [Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P4.2 audio performance](docs/p42.md) · [P4.1 startup and memory](docs/p41.md) · [P4 audio and A/V sync](docs/p4.md) · [P3.3 seeking and playback](docs/p33.md) · [P3.2 adaptive cache](docs/p32.md) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
+[Timeline editor](docs/timeline.md) · [P5.1 seek and preview comparison](docs/p51.md) · [P5 multi-track benchmarks](docs/p5.md) · [Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P4.2 audio performance](docs/p42.md) · [P4.1 startup and memory](docs/p41.md) · [P4 audio and A/V sync](docs/p4.md) · [P3.3 seeking and playback](docs/p33.md) · [P3.2 adaptive cache](docs/p32.md) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
 
 ## Try a local clip
 
@@ -25,7 +25,7 @@ engine=target/release/rust-video-engine
 "$engine" timeline preview grid.rvt
 ```
 
-The grid uses eight different sections of a single input with at least 307 frames. The [P5 report](docs/p5.md) measures overlapping full-frame layers. On the test Mac, median preview rates stayed near 30 FPS for 2, 4 and 8 tracks. Eight tracks skipped two pictures in one run and took a median 442 ms per seek.
+The grid uses eight different sections of a single input with at least 307 frames. Drag the **SEEK** ruler to preview a position and release for the exact source frame. Run `scripts/proxy.sh input.mp4` to enable half-size drag previews. The [P5.1 comparison](docs/p51.md) measures full-resolution startup, exact jumps, repeated jumps and window playback against P5. It reports proxy results separately.
 
 ## Audio preview and WAV export
 
