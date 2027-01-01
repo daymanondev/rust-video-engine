@@ -1,7 +1,7 @@
 //! Concurrent per-lane FFmpeg decoders. A frame barrier keeps uploads
 //! aligned to one timeline position before the shared Metal pass.
 use super::Project;
-use crate::{decode::Decoder, gpu::Gpu};
+use crate::{cache::CachedDecoder, decode::Decoder, gpu::Gpu};
 use anyhow::{Context, Result, ensure};
 use std::{
     path::{Path, PathBuf},
@@ -10,11 +10,18 @@ use std::{
 };
 use wgpu::*;
 
+#[derive(Default, Clone, Copy)]
+pub struct Stats {
+    pub hits: u64,
+    pub resident: usize,
+    pub scratch: usize,
+}
+
 struct Layer {
     path: PathBuf,
     gpu: Gpu,
     request: mpsc::Sender<u32>,
-    ready: mpsc::Receiver<Result<()>>,
+    ready: mpsc::Receiver<Result<Stats>>,
 }
 
 impl Layer {
@@ -27,7 +34,7 @@ impl Layer {
         thread::Builder::new()
             .name("timeline-video".into())
             .spawn(move || {
-                let mut decoder = match Decoder::open_layer(&source, lanes) {
+                let decoder = match Decoder::open_layer(&source, lanes) {
                     Ok(d) => d,
                     Err(e) => {
                         let _ = init.send(Err(e));
@@ -40,8 +47,17 @@ impl Layer {
                 let Ok(upload) = work.recv() else {
                     return;
                 };
+                let mut decoder = CachedDecoder::timeline(decoder, lanes);
                 for frame in frames {
-                    let result = decoder.read(frame).map(|f| upload.write(&f));
+                    let result =
+                        decoder
+                            .timeline_frame(frame)
+                            .map(|f| upload.write(&f))
+                            .map(|_| Stats {
+                                hits: decoder.hits + decoder.disk_hits,
+                                resident: decoder.resident_bytes(),
+                                scratch: decoder.disk_bytes(),
+                            });
                     if done.send(result).is_err() {
                         break;
                     }
@@ -69,6 +85,8 @@ pub struct Compositor {
     pub gpu: Gpu,
     layers: Vec<Option<Layer>>,
     visible: Vec<(usize, [f32; 4], f32)>,
+    lanes: usize,
+    pub stats: Stats,
 }
 
 impl Compositor {
@@ -77,6 +95,8 @@ impl Compositor {
             gpu,
             layers: vec![],
             visible: vec![],
+            lanes: 0,
+            stats: Stats::default(),
         }
     }
 
@@ -85,7 +105,11 @@ impl Compositor {
         ensure!(frame < p.info().frames, "Frame outside timeline");
         self.visible.clear();
         let n = p.tracks.len();
-        self.layers.resize_with(n, || None);
+        if self.lanes != n {
+            self.layers.clear();
+            self.layers.resize_with(n, || None);
+            self.lanes = n;
+        }
         for lane in 0..n {
             let Some(clip) = p
                 .active(lane, frame)
@@ -108,6 +132,7 @@ impl Compositor {
                 .send(clip.source_frame(frame))?;
         }
         let mut result = Ok(());
+        self.stats = Stats::default();
         for &(lane, _, _) in &self.visible {
             let done = self.layers[lane]
                 .as_ref()
@@ -115,7 +140,14 @@ impl Compositor {
                 .ready
                 .recv()
                 .context("Decoder exited")?;
-            result = result.and(done);
+            match done {
+                Ok(s) => {
+                    self.stats.hits += s.hits;
+                    self.stats.resident += s.resident;
+                    self.stats.scratch += s.scratch;
+                }
+                Err(e) => result = Err(e),
+            }
         }
         result?;
         Ok(self.visible.len())

@@ -182,6 +182,11 @@ fn benchmark(path: &Path) -> Result<()> {
             eprintln!("First composite ms={:.6}", ms(launch, done));
         }
     }
+    let stats = renderer.stats;
+    eprintln!(
+        "Seek cache hits={} resident_bytes={} scratch_bytes={}",
+        stats.hits, stats.resident, stats.scratch
+    );
     println!("phase,frame,layers,voices,decode_upload_ms,mix_ms,submit_wait_ms,total_ms");
     for (phase, frame, layers, voices, decode, mix, draw, total) in rows {
         println!("{phase},{frame},{layers},{voices},{decode:.6},{mix:.6},{draw:.6},{total:.6}");

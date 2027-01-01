@@ -67,6 +67,25 @@ impl CachedDecoder {
         }
     }
 
+    /// One resident random-access frame per lane at most. Sequential reads
+    /// borrow the decoder directly, without packing or writing a history.
+    pub(crate) fn timeline(decoder: Decoder, lanes: usize) -> Self {
+        let info = decoder.info();
+        let bytes = (info.width * info.height) as usize * 3 / 2;
+        Self::new(decoder, bytes.min((32 << 20) / lanes)).with_edit_cache((192 << 20) / lanes)
+    }
+
+    pub(crate) fn timeline_frame(&mut self, index: u32) -> Result<Frame<'_>> {
+        if self
+            .last
+            .is_none_or(|last| last.checked_add(1) == Some(index))
+        {
+            self.last = Some(index);
+            return self.decoder.read(index);
+        }
+        self.read_edit(index)
+    }
+
     pub fn resident_bytes(&self) -> usize {
         self.slots.len() * self.bytes
     }
@@ -217,6 +236,37 @@ impl CachedDecoder {
 mod tests {
     use super::*;
     use std::path::Path;
+    #[test]
+    #[ignore = "Requires VIDEO_SAMPLE"]
+    fn timeline_spills_jumps_only_and_recovers_playback() -> Result<()> {
+        let path = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let path = Path::new(&path);
+        let mut fast = CachedDecoder::timeline(Decoder::open_layer(path, 8)?, 8);
+        let mut reference = Decoder::open(path)?;
+        for i in 0..15 {
+            fast.timeline_frame(i)?;
+        }
+        assert_eq!(fast.disk_bytes() + fast.resident_bytes(), 0);
+        for i in [130, 41, 210, 130, 131, 132, 41, 41] {
+            let a = fast.timeline_frame(i)?;
+            let b = reference.read(i)?;
+            assert_eq!(a.pts, b.pts);
+            for (x, y) in a.planes.iter().zip(&b.planes) {
+                for (l, r) in x
+                    .bytes
+                    .chunks(x.stride as usize)
+                    .zip(y.bytes.chunks(y.stride as usize))
+                {
+                    assert!(l[..x.width as usize] == r[..y.width as usize]);
+                }
+            }
+        }
+        assert_eq!(fast.hits, 1);
+        assert_eq!(fast.disk_hits, 2);
+        assert!(fast.resident_bytes() <= 4 << 20 && fast.disk_bytes() <= 24 << 20);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "set VIDEO_SAMPLE to the reference clip"]
     fn cached_pixels_match_and_memory_is_bounded() -> Result<()> {
