@@ -276,6 +276,12 @@ impl Player {
             proxy: self.dragging && self.proxy_gpu.is_some(),
             edit: !self.playing && !self.dragging,
         };
+        if self.audio_started.is_none()
+            && !i.proxy
+            && let Some(a) = &self.audio
+        {
+            a.prepare(i.index);
+        }
         if self.busy {
             self.pending = Some(i);
             return;
@@ -725,6 +731,11 @@ impl ApplicationHandler<Ready> for App {
         }
         match Player::open(&self.path, el, self.events.clone()) {
             Ok(mut p) => {
+                if self.trace {
+                    p.trace = Some(Vec::with_capacity(900));
+                }
+                // Let the video worker prepare frame zero while Core Audio opens.
+                p.request(0);
                 if !self.trace && (self.sync || std::env::var("RVE_AUDIO").as_deref() != Ok("0")) {
                     let loading = Instant::now();
                     match Output::open(
@@ -763,10 +774,6 @@ impl ApplicationHandler<Ready> for App {
                     }
                     p.sync = Some(SyncCheck::new());
                 }
-                if self.trace {
-                    p.trace = Some(Vec::with_capacity(900));
-                }
-                p.request(0);
                 self.player = Some(p);
             }
             Err(e) => {
@@ -834,6 +841,16 @@ impl ApplicationHandler<Ready> for App {
         let Some(p) = self.player.as_mut() else {
             return;
         };
+        if let Some(a) = &mut p.audio {
+            if a.update_peaks() {
+                p.controls.set_peaks(&p.gpu.upload.queue, &a.peaks);
+                p.window.request_redraw();
+            } else if a.analyzing() && !p.playing {
+                el.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(50),
+                ));
+            }
+        }
         if let Some(frame) = p.staged.take() {
             if p.playing && p.pending.is_none() && Instant::now() < p.due {
                 p.staged = Some(frame);
@@ -853,7 +870,7 @@ impl ApplicationHandler<Ready> for App {
             if let (Some(start), Some(a)) = (p.audio_started, &p.audio)
                 && a.deadline(p.frame).is_none()
                 && !a.failed()
-                && start.elapsed() < Duration::from_millis(250)
+                && (a.waiting() || start.elapsed() < Duration::from_millis(250))
             {
                 el.set_control_flow(ControlFlow::WaitUntil(
                     Instant::now() + Duration::from_millis(1),
@@ -911,6 +928,13 @@ fn launch(path: &Path, bed: Option<&Path>, smoke: bool, trace: bool, sync: bool)
     el.run_app(&mut app)?;
     if let Some(err) = app.failure {
         return Err(err);
+    }
+    if (sync || smoke)
+        && let Some(a) = app.player.as_ref().and_then(|p| p.audio.as_ref())
+    {
+        let (waits, underruns) = a.stalls();
+        eprintln!("Audio initial_wait_buffers={waits} underrun_buffers={underruns}");
+        anyhow::ensure!(!a.failed(), "Audio output failed");
     }
     if sync
         && !app

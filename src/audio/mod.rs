@@ -1,5 +1,6 @@
-//! In-memory stereo preview and deterministic offline mixing for short clips.
+//! Streaming playback and deterministic in-memory WAV export for short clips.
 mod input;
+mod stream;
 use crate::decode::Info;
 use anyhow::{Result, ensure};
 use std::{

@@ -1651,6 +1651,7 @@ name = "rust-video-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "cpal",
  "crc32fast",
  "ffmpeg-sys-next",
