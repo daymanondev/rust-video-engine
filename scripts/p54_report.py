@@ -73,11 +73,13 @@ def high_rate(folder):
 
 def report(folder, name):
     title = {"uhd": "Replay and memory", "control": "Derived UHD60 follow-up",
-             "eclipse": "NASA eclipse control"}[name]
+             "eclipse": "NASA eclipse control", "surface": "Surface copy diagnostic"}[name]
+    builds = ("Before is P5.4 and after is the experimental build without surface copy flags."
+              if name == "surface" else "Before is P5.3 and after is P5.4.")
     lines = [f"# P5.4 measurements · {title}", "",
              "[Method and limitations](../p54.md) · "
              f"[UHD60 runs]({name}_runs.csv) · [Intervals]({name}_frames.csv)", "",
-             "Before is P5.3 and after is P5.4. All runs use eight tracks. RSS and "
+             f"{builds} All runs use eight tracks. RSS and "
              "macOS footprint are separate process peaks in MiB. CPU time is in seconds.", ""]
     runs, frames = high_rate(folder)
     files = {name + "_runs": runs, name + "_frames": frames}
@@ -123,7 +125,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     mode = parser.add_mutually_exclusive_group()
-    for series in ("eclipse", "control"):
+    for series in ("eclipse", "control", "surface"):
         mode.add_argument("--" + series, dest="name", action="store_const", const=series)
     args = parser.parse_args()
     report(args.folder, args.name or "uhd")
