@@ -2,7 +2,7 @@
 
 A macOS video playback prototype by [Dung Pham](https://github.com/daymanondev). It uses FFmpeg directly for decoding and resampling, wgpu on Metal for drawing and CPAL on Core Audio for sound. The library and the player share the same renderer.
 
-[Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P4 audio and A/V sync](docs/p4.md) · [P3.3 seeking and playback](docs/p33.md) · [P3.2 adaptive cache](docs/p32.md) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
+[Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P4.1 startup and memory](docs/p41.md) · [P4 audio and A/V sync](docs/p4.md) · [P3.3 seeking and playback](docs/p33.md) · [P3.2 adaptive cache](docs/p32.md) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
 
 ## Try a local clip
 
@@ -30,7 +30,13 @@ engine=target/release/rust-video-engine
 
 Both export commands write a new stereo 48 kHz PCM16 WAV matching the video length. Short tracks end in silence and long ones are trimmed. The two optional linear gains range from 0 to 1 and default to 0.8 and 0.2. The mixer clamps peaks, so reduce levels if the sum clips. Exports refuse to overwrite existing files.
 
-Audio is decoded into RAM when a clip opens. The current limit is 33,554,432 stereo frames per track, about 11 minutes 39 seconds at 48 kHz. Set `RVE_AUDIO=0` to play video only. The player can fall back to video alone when the default output is unavailable or the original track cannot load. Explicit background loading reports errors. See [P4 measurements and limitations](docs/p4.md) for the memory cost and estimated sync during playback and seeks.
+### Preview memory and startup
+
+The [P4.1 benchmark](docs/p41.md) compares launch time and peak resident memory with P4. Preview starts after the first 8,192 stereo frames per track are ready. The waveform appears when background decoding finishes. Seeking beyond the decoded region can delay audio while the worker catches up.
+
+Each track keeps eight pages of audio in RAM (512 KiB of PCM plus a 64 KiB transfer buffer). To preserve exact seeks, the worker writes float stereo samples to a private temporary file. The file can use about 22 MiB per minute at 48 kHz. Closing the track releases it. Preview accepts projects up to 268,435,456 stereo frames, about 93 minutes at 48 kHz, with a 2 GiB scratch limit per track. Have enough free temporary space for both tracks. WAV export still uses the in-memory mixer and its 33,554,432-frame limit, about 11 minutes 39 seconds at 48 kHz.
+
+Set `RVE_AUDIO=0` to play video only. The player can fall back to video alone if the default output is unavailable or the original track cannot load. Explicit background loading reports errors. See [P4 audio measurements](docs/p4.md) for the original mixer and sync methodology.
 
 ## Seeking and playback on the original
 
