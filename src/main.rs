@@ -8,6 +8,21 @@ use std::path::Path;
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, file, out] if cmd == "extract" => {
+            export(Path::new(file), None, Path::new(out), [1., 0.])
+        }
+        [cmd, file, bed, out] if cmd == "mix" => export(
+            Path::new(file),
+            Some(Path::new(bed)),
+            Path::new(out),
+            [0.8, 0.2],
+        ),
+        [cmd, file, bed, out, voice, music] if cmd == "mix" => export(
+            Path::new(file),
+            Some(Path::new(bed)),
+            Path::new(out),
+            [voice.parse()?, music.parse()?],
+        ),
         [] => {
             let sample = std::env::current_exe()?.with_file_name("../Resources/sample.mp4");
             anyhow::ensure!(
@@ -51,7 +66,21 @@ fn main() -> Result<()> {
             bench::stream(Path::new(file), first.parse()?, n.parse()?, turn.parse()?)
         }
         _ => bail!(
-            "Usage: rust-video-engine regions INPUT OUT_DIR MODE  or  play|smoke|pace|gpu|prepare|prepare-compact INPUT  or  bench|verify|interaction|surfaces INPUT OUT_DIR  or  stream INPUT FIRST COUNT QUARTER_TURNS"
+            "Usage: rust-video-engine extract INPUT OUT.wav  or  mix INPUT BED OUT.wav [SOURCE_GAIN BED_GAIN]  or  regions INPUT OUT_DIR MODE  or  play|smoke|pace|gpu|prepare|prepare-compact INPUT  or  bench|verify|interaction|surfaces INPUT OUT_DIR  or  stream INPUT FIRST COUNT QUARTER_TURNS"
         ),
     }
+}
+
+fn export(path: &Path, bed: Option<&Path>, out: &Path, gain: [f32; 2]) -> Result<()> {
+    use rust_video_engine::audio::{EXPORT_RATE, Mix};
+    let info = decode::Decoder::open(path)?.info();
+    let mix = Mix::open(path, bed, info, EXPORT_RATE)?;
+    mix.export(out, gain)?;
+    println!(
+        "Stereo PCM rate={} frames={} source_frames={}",
+        mix.rate,
+        mix.frames,
+        mix.source_frames()
+    );
+    Ok(())
 }

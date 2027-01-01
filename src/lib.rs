@@ -14,6 +14,7 @@
 //! renderer.draw(&view, info.size(turn), turn, true)?;
 //! # Ok::<(), anyhow::Error>(())
 //! ```
+pub mod audio;
 pub mod cache;
 pub mod decode;
 pub mod exact;

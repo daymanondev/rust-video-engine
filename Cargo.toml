@@ -10,7 +10,7 @@ description = "A Rust video engine prototype for macOS with FFmpeg decoding and 
 
 [dependencies]
 anyhow = "1"
-ffmpeg-sys-next = { version = "=8.1.0", default-features = false, features = ["avformat", "avcodec"] }
+ffmpeg-sys-next = { version = "=8.1.0", default-features = false, features = ["avformat", "avcodec", "swresample"] }
 wgpu = { version = "26", default-features = false, features = ["std", "metal", "wgsl"] }
 winit = "0.30"
 pollster = "0.4"
@@ -20,3 +20,4 @@ metal = "0.32"
 foreign-types = "0.5"
 tempfile = "3.27"
 crc32fast = "1.5"
+cpal = "0.15.3"

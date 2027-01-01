@@ -101,7 +101,7 @@ pub struct Decoder {
     info: Info,
 }
 
-fn check(code: i32) -> Result<i32> {
+pub(crate) fn check(code: i32) -> Result<i32> {
     if code < 0 {
         let mut msg = [0i8; 256];
         // SAFETY: av_strerror writes a terminated string within msg.
