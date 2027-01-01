@@ -36,6 +36,7 @@ struct Editor {
     audio: Option<TimelineOutput>,
     start: Option<(u32, Instant)>,
     prepared: Option<u32>,
+    paused_cost: Duration,
     frame: u32,
     lane: usize,
     note: String,
@@ -97,6 +98,7 @@ impl Editor {
             audio: None,
             start: None,
             prepared: None,
+            paused_cost: Duration::ZERO,
             frame: 0,
             lane: 0,
             note: HELP.into(),
@@ -118,9 +120,14 @@ impl Editor {
     }
     fn prepare(&mut self, frame: u32) -> Result<()> {
         if self.prepared != Some(frame) {
-            let start = self.video.measure.then(Instant::now);
+            let start = Instant::now();
             let count = self.video.prepare(&self.project, frame)?;
-            if let Some(start) = start {
+            self.paused_cost = if self.start.is_none() {
+                start.elapsed()
+            } else {
+                Duration::ZERO
+            };
+            if self.video.measure {
                 self.trace.prepare(start, self.video.stats, count);
             }
             if self.smoke {
@@ -217,6 +224,11 @@ impl Editor {
         if let Some(a) = &self.audio {
             a.play(self.frame);
         }
+        // Keep the last costly start across cheap seeks and normal pauses.
+        if self.paused_cost >= Duration::from_secs_f64(1. / self.project.info().fps()) {
+            self.video.remember_start(&self.project, self.frame);
+        }
+        self.paused_cost = Duration::ZERO;
         if self.smoke {
             self.times.push((self.frame, t));
             self.trace.start(t);

@@ -1,6 +1,6 @@
 //! FFmpeg boundary. Own one demuxer and decoder on a single thread.
 //! Pixels borrowed by a Frame cannot outlive the next decoder operation.
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ffmpeg_sys_next::*;
 use std::{
     ffi::{CStr, CString},
@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Info {
     pub width: u32,
     pub height: u32,
@@ -390,6 +390,18 @@ impl Decoder {
     }
 
     fn decode_to(&mut self, index: u32) -> Result<i64> {
+        self.advance(index, false, || false)?
+            .context("Unexpected decoder interruption")
+    }
+
+    /// Allow an idle decoder to yield between packets. Only resume the same
+    /// target, with no intervening reads on this decoder.
+    pub(crate) fn advance(
+        &mut self,
+        index: u32,
+        continuing: bool,
+        mut busy: impl FnMut() -> bool,
+    ) -> Result<Option<i64>> {
         ensure!(index < self.info.frames, "Frame {index} out of bounds");
         let [num, den] = self.info.rate;
         // SAFETY: self has exclusive access. Drain decoded frames before feeding
@@ -405,9 +417,10 @@ impl Decoder {
             );
             // Drain a nearby forward target in presentation order, even
             // across B-frame reordering. Never skip reconstruction or PTS checks.
-            if !self
-                .next
-                .is_some_and(|next| index >= next && index - next <= self.forward_window)
+            if !continuing
+                && !self
+                    .next
+                    .is_some_and(|next| index >= next && index - next <= self.forward_window)
             {
                 check(av_seek_frame(
                     self.format,
@@ -420,6 +433,9 @@ impl Decoder {
             }
             self.next = None;
             loop {
+                if busy() {
+                    return Ok(None);
+                }
                 // A cancelled scrub leaves next unset so a later request reseeks.
                 if self
                     .cancel
@@ -485,7 +501,7 @@ impl Decoder {
                         "Decoder did not produce a VideoToolbox frame"
                     );
                 }
-                return Ok(pts);
+                return Ok(Some(pts));
             }
         }
     }

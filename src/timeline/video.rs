@@ -3,7 +3,7 @@
 use super::Project;
 use crate::{
     cache::CachedDecoder,
-    decode::Decoder,
+    decode::{Backend, Decoder},
     gpu::{Gpu, Staging},
 };
 use anyhow::{Context, Result, ensure};
@@ -31,11 +31,76 @@ struct Reply {
     staged: Option<Staging>,
 }
 
+enum Request {
+    Picture(u32, bool),
+    Remember(u32),
+}
+
+// Both contexts stay on the lane's FFmpeg thread. A replay request
+// never queues a picture, touches a texture or holds the frame barrier.
+#[derive(Default)]
+struct Replay {
+    spare: Option<Decoder>,
+    target: Option<u32>,
+    continuing: bool,
+    ready: bool,
+}
+
+impl Replay {
+    fn arm(&mut self, path: &Path, lanes: usize, at: u32) {
+        if self.target == Some(at) {
+            return;
+        }
+        if self.spare.is_none() {
+            self.spare = Decoder::open_layer(path, lanes).ok();
+        }
+        self.target = self.spare.as_ref().map(|_| at);
+        self.ready = false;
+        self.continuing = false;
+    }
+
+    fn next(&mut self, frames: &mpsc::Receiver<Request>) -> Option<Request> {
+        if !self.ready
+            && let (Some(at), Some(spare)) = (self.target, &mut self.spare)
+        {
+            let mut pending = None;
+            let progress = spare.advance(at, self.continuing, || {
+                match frames.try_recv() {
+                    Ok(r) => pending = Some(r),
+                    Err(mpsc::TryRecvError::Empty) => return false,
+                    Err(mpsc::TryRecvError::Disconnected) => (),
+                }
+                true
+            });
+            match progress {
+                Ok(Some(_)) => self.ready = true,
+                Ok(None) => {
+                    self.continuing = true;
+                    return pending;
+                }
+                Err(_) => *self = Self::default(),
+            }
+        }
+        frames.recv().ok()
+    }
+
+    fn activate(&mut self, frame: u32, decoder: &mut CachedDecoder) {
+        if self.ready
+            && let (Some(at), Some(spare)) = (self.target, &mut self.spare)
+            && at + 1 == frame
+            && decoder.resume_from(at, spare)
+        {
+            self.ready = false;
+            self.continuing = false;
+        }
+    }
+}
+
 struct Layer {
     recycle: mpsc::Sender<Staging>,
     path: PathBuf,
     gpu: Gpu,
-    request: mpsc::Sender<(u32, bool)>,
+    request: mpsc::Sender<Request>,
     ready: mpsc::Receiver<Result<Reply>>,
 }
 
@@ -70,7 +135,16 @@ impl Layer {
                 } else {
                     CachedDecoder::timeline(decoder, lanes)
                 };
-                for (frame, measure) in frames {
+                let mut replay = Replay::default();
+                while let Some(request) = replay.next(&frames) {
+                    let (frame, measure) = match request {
+                        Request::Remember(at) => {
+                            replay.arm(&source, lanes, at);
+                            continue;
+                        }
+                        Request::Picture(frame, measure) => (frame, measure),
+                    };
+                    replay.activate(frame, &mut decoder);
                     let start = if measure { Some(Instant::now()) } else { None };
                     let result = (|| -> Result<Reply> {
                         let f = decoder.timeline_frame(frame)?;
@@ -158,6 +232,34 @@ impl Compositor {
         }
     }
 
+    /// Prepare one replay position per eligible lane during worker idle time.
+    /// No speculative work for scrub, export, ordinary startup or large stacks.
+    pub fn remember_start(&self, p: &Project, frame: u32) {
+        if frame == 0
+            || self.cancel.is_some()
+            || !matches!(Backend::from_env(), Ok(Backend::Software))
+        {
+            return;
+        }
+        for &(lane, _, _) in &self.visible {
+            let Some(clip) = p.active(lane, frame) else {
+                continue;
+            };
+            let layer = self.layers[lane].as_ref().unwrap();
+            let [w, h] = layer.gpu.source_size();
+            let pixels = w as usize * h as usize;
+            if pixels <= 1920 * 1080
+                && pixels * 3 / 2 <= (32 << 20) / self.lanes
+                && frame + 1 < clip.end()
+                && clip.path == layer.path
+            {
+                let _ = layer
+                    .request
+                    .send(Request::Remember(clip.source_frame(frame)));
+            }
+        }
+    }
+
     /// Decode every visible layer, even when two clips use the same file.
     pub fn prepare(&mut self, p: &Project, frame: u32) -> Result<usize> {
         ensure!(frame < p.info().frames, "Frame outside timeline");
@@ -197,7 +299,7 @@ impl Compositor {
             slot.as_ref()
                 .unwrap()
                 .request
-                .send((clip.source_frame(frame), self.measure))?;
+                .send(Request::Picture(clip.source_frame(frame), self.measure))?;
             self.visible.push((lane, clip.rect, clip.opacity));
         }
         Ok(())
@@ -295,6 +397,68 @@ impl Compositor {
 mod tests {
     use super::*;
     use crate::gpu;
+    #[test]
+    #[ignore = "Requires VIDEO_SAMPLE"]
+    fn replay_yields_and_preserves_exact_frames() -> Result<()> {
+        let source = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let path = Path::new(&source);
+        let mut live = CachedDecoder::timeline(Decoder::open_layer(path, 8)?, 8);
+        let mut reference = Decoder::open(path)?;
+        let mut replay = Replay::default();
+        let (tx, rx) = mpsc::channel();
+        replay.arm(path, 8, 41);
+        tx.send(Request::Picture(10, false))?;
+        assert!(matches!(
+            replay.next(&rx),
+            Some(Request::Picture(10, false))
+        ));
+        assert!(replay.continuing && !replay.ready);
+        // Replace an incomplete target, then prime in short bursts.
+        replay.arm(path, 8, 170);
+        assert!(!replay.continuing);
+        for start in [170, 170, 41] {
+            replay.arm(path, 8, start);
+            let spare = replay.spare.as_mut().unwrap();
+            loop {
+                let mut calls = 0;
+                if spare
+                    .advance(start, replay.continuing, || {
+                        calls += 1;
+                        calls > 3
+                    })?
+                    .is_some()
+                {
+                    replay.ready = true;
+                    break;
+                }
+                replay.continuing = true;
+            }
+            live.timeline_frame(start)?;
+            live.timeline_frame(10)?;
+            live.timeline_frame(11)?;
+            replay.activate(start + 1, &mut live);
+            assert!(replay.ready, "Do not consume an unrelated bookmark");
+            live.timeline_frame(start)?;
+            replay.activate(start + 1, &mut live);
+            assert!(!replay.ready);
+            for i in start + 1..=start + 5 {
+                let a = live.timeline_frame(i)?;
+                let b = reference.read(i)?;
+                assert_eq!(a.pts, b.pts);
+                for (x, y) in a.planes.iter().zip(&b.planes) {
+                    for (l, r) in x
+                        .bytes
+                        .chunks(x.stride as usize)
+                        .zip(y.bytes.chunks(y.stride as usize))
+                    {
+                        assert!(l[..x.width as usize] == r[..y.width as usize]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Requires VIDEO_SAMPLE and Metal"]
     fn blend_matches_independent_source_pixels_and_gaps_are_black() -> Result<()> {

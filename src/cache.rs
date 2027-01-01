@@ -86,6 +86,16 @@ impl CachedDecoder {
         self.read_edit(index)
     }
 
+    /// The spare belongs to this lane and has already reached the requested
+    /// start. Keep edit history and counters on the active cache.
+    pub(crate) fn resume_from(&mut self, start: u32, spare: &mut Decoder) -> bool {
+        if self.last != Some(start) || self.decoder.info() != spare.info() {
+            return false;
+        }
+        std::mem::swap(&mut self.decoder, spare);
+        true
+    }
+
     pub fn resident_bytes(&self) -> usize {
         self.slots.len() * self.bytes
     }
