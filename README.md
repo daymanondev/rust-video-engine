@@ -86,3 +86,7 @@ The proxy uses half-size H.264 with a 15-frame GOP. Its decoder and textures sta
 Playback keeps visible YUV rows in a per-source LRU. The original has a 96 MiB pixel budget and the proxy has 16 MiB, with at most 128 entries each. These limits exclude decoder, driver and application memory. A frame larger than its budget bypasses the cache. Small backwards misses rebuild a short run of earlier frames. The worker uses idle time to decode up to five upcoming source frames, checking for new requests between frames. It does not prefetch during proxy scrubbing.
 
 The raw `Decoder` and `bench` paths remain available for comparisons without the cache.
+
+## P3 benchmark
+
+See [P3 measurements and reproduction steps](docs/p3.md) for the separate drag, release, cache, playback and VideoToolbox results. On the reference clip, drag p95 fell from 172.76 to 8.46 ms with a proxy. Full-resolution release still took 173.73 ms at p95.
