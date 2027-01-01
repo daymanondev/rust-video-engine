@@ -35,6 +35,11 @@ fn main() -> Result<()> {
             let sample = std::env::current_exe()?.with_file_name("../Resources/sample.mp4");
             player::run(&sample, true)
         }
+        [cmd, file, bed] if cmd == "play" => player::with_bed(Path::new(file), Path::new(bed)),
+        [cmd, file] if cmd == "avsync" => player::avsync(Path::new(file), None),
+        [cmd, file, bed] if cmd == "avsync" => {
+            player::avsync(Path::new(file), Some(Path::new(bed)))
+        }
         [cmd, file] if cmd == "play" || cmd == "smoke" => {
             player::run(Path::new(file), cmd == "smoke")
         }
@@ -66,7 +71,7 @@ fn main() -> Result<()> {
             bench::stream(Path::new(file), first.parse()?, n.parse()?, turn.parse()?)
         }
         _ => bail!(
-            "Usage: rust-video-engine extract INPUT OUT.wav  or  mix INPUT BED OUT.wav [SOURCE_GAIN BED_GAIN]  or  regions INPUT OUT_DIR MODE  or  play|smoke|pace|gpu|prepare|prepare-compact INPUT  or  bench|verify|interaction|surfaces INPUT OUT_DIR  or  stream INPUT FIRST COUNT QUARTER_TURNS"
+            "Usage: rust-video-engine extract INPUT OUT.wav  or  mix INPUT BED OUT.wav [SOURCE_GAIN BED_GAIN]  or  regions INPUT OUT_DIR MODE  or  play|avsync INPUT [BED]  or  smoke|pace|gpu|prepare|prepare-compact INPUT  or  bench|verify|interaction|surfaces INPUT OUT_DIR  or  stream INPUT FIRST COUNT QUARTER_TURNS"
         ),
     }
 }

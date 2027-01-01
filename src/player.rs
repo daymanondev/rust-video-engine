@@ -25,6 +25,7 @@ struct Request {
     proxy: bool,
     edit: bool,
 }
+use rust_video_engine::audio::output::Output;
 use rust_video_engine::surface::{NativeRenderer, PixelBuffer};
 type Completed = (Request, Option<PixelBuffer>);
 type Ready = Result<Completed>;
@@ -44,6 +45,8 @@ fn next_deadline(now: Instant, due: Instant, period: Duration, reset: bool) -> I
 }
 struct App {
     path: PathBuf,
+    bed: Option<PathBuf>,
+    sync: bool,
     events: EventLoopProxy<Ready>,
     player: Option<Player>,
     failure: Option<anyhow::Error>,
@@ -51,6 +54,9 @@ struct App {
     trace: bool,
 }
 struct Player {
+    audio: Option<Output>,
+    start_audio: bool,
+    sync: Option<SyncCheck>,
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -201,6 +207,9 @@ impl Player {
             }
         });
         Ok(Self {
+            audio: None,
+            start_audio: true,
+            sync: None,
             window,
             surface,
             config,
@@ -253,25 +262,25 @@ impl Player {
         self.surface.configure(&self.gpu.device, &self.config);
         self.window.request_redraw();
     }
-    fn present(&mut self) -> Result<bool> {
+    fn present(&mut self) -> Result<Option<Instant>> {
         if self.busy || !self.loaded {
-            return Ok(false);
+            return Ok(None);
         }
         let scale = self.window.scale_factor() as f32;
         let bar = (48. * scale) as u32;
         let (w, h) = (self.config.width, self.config.height);
         if h <= bar || w == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         let output = match self.surface.get_current_texture() {
             Ok(out) => out,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 self.resize(w, h);
-                return Ok(false);
+                return Ok(None);
             }
             Err(wgpu::SurfaceError::Timeout) => {
                 self.window.request_redraw();
-                return Ok(false);
+                return Ok(None);
             }
             Err(e) => bail!("Surface error: {e}"),
         };
@@ -300,6 +309,7 @@ impl Player {
         );
         self.window.pre_present_notify();
         output.present();
+        let submitted = Instant::now();
         if !self.playing || self.frame.is_multiple_of(10) {
             let secs = (self.frame as f64 / self.info.fps()) as u32;
             self.window.set_title(&format!(
@@ -311,10 +321,27 @@ impl Player {
                 self.turn * 90
             ));
         }
-        Ok(true)
+        Ok(Some(submitted))
+    }
+    fn pause_audio(&mut self) {
+        if let Some(audio) = &self.audio {
+            audio.pause();
+        }
+        self.start_audio = true;
     }
     fn toggle(&mut self) {
         self.playing = !self.playing;
+        if !self.playing {
+            self.pause_audio();
+        } else if !self.busy
+            && self.loaded
+            && !self.showing_proxy
+            && self.frame + 1 < self.info.frames
+            && let Some(a) = &self.audio
+        {
+            a.play(self.frame);
+            self.start_audio = false;
+        }
         // A prepared upload may already have replaced the displayed pixels.
         // Restore the visible position when pausing during that upload.
         if !self.playing && self.busy {
@@ -330,6 +357,7 @@ impl Player {
         let width = self.config.width as f64 / self.window.scale_factor();
         let pos = ((self.mouse[0] - 52.) / (width - 104.).max(1.)).clamp(0., 1.);
         self.playing = false;
+        self.pause_audio();
         self.request((pos * (self.info.frames - 1) as f64).round() as u32);
     }
     fn rotate(&mut self) {
@@ -351,6 +379,7 @@ impl Player {
                         KeyCode::KeyR if !event.repeat => self.rotate(),
                         KeyCode::ArrowRight | KeyCode::ArrowLeft | KeyCode::Home | KeyCode::End => {
                             self.playing = false;
+                            self.pause_audio();
                             let index = match code {
                                 KeyCode::ArrowRight => self.frame + 1,
                                 KeyCode::ArrowLeft => self.frame.saturating_sub(1),
@@ -442,7 +471,40 @@ impl Player {
         if self.frame == self.info.frames - 1 {
             self.playing = false;
         }
-        if self.present()? && smoke {
+        let submitted = self.present()?;
+        let shown = submitted.is_some();
+        if shown
+            && self.playing
+            && !self.showing_proxy
+            && !self.dragging
+            && self.start_audio
+            && let Some(a) = &self.audio
+        {
+            a.play(frame);
+            self.start_audio = false;
+        }
+        if let (Some(at), Some(sync)) = (submitted, self.sync.as_mut()) {
+            let result = sync.record(
+                at,
+                self.audio.as_ref().context("Missing audio")?,
+                self.info,
+                frame,
+            )?;
+            match result {
+                Advance::Seek(idx) => {
+                    self.pause_audio();
+                    self.request(idx);
+                }
+                Advance::Done => {
+                    self.playing = false;
+                    self.pause_audio();
+                    el.exit();
+                }
+                Advance::Continue => {}
+            }
+            return Ok(());
+        }
+        if shown && smoke {
             let start = *self.started.get_or_insert_with(Instant::now);
             self.times.push(start.elapsed().as_secs_f64());
             if let Some(trace) = self.trace.as_mut() {
@@ -489,6 +551,7 @@ impl Player {
                         gaps.iter().filter(|&&g| g > 50.).count()
                     );
                     self.playing = false;
+                    self.pause_audio();
                     self.dragging = self.proxy_gpu.is_some();
                     self.request(1985);
                 }
@@ -528,6 +591,34 @@ impl ApplicationHandler<Ready> for App {
         }
         match Player::open(&self.path, el, self.events.clone()) {
             Ok(mut p) => {
+                if !self.trace && (self.sync || std::env::var("RVE_AUDIO").as_deref() != Ok("0")) {
+                    match Output::open(
+                        &self.path,
+                        self.bed.as_deref(),
+                        p.info,
+                        self.smoke || self.sync,
+                    ) {
+                        Ok(audio) => p.audio = audio,
+                        Err(e) if self.bed.is_none() && !self.sync => {
+                            eprintln!("Audio disabled: {e}")
+                        }
+                        Err(e) => {
+                            self.failure = Some(e);
+                            el.exit();
+                            return;
+                        }
+                    }
+                }
+                if self.sync {
+                    if p.audio.is_none() || p.info.frames < 3200 {
+                        self.failure = Some(anyhow::anyhow!(
+                            "Sync test requires reference video and audio output"
+                        ));
+                        el.exit();
+                        return;
+                    }
+                    p.sync = Some(SyncCheck::new());
+                }
                 if self.trace {
                     p.trace = Some(Vec::with_capacity(900));
                 }
@@ -545,6 +636,16 @@ impl ApplicationHandler<Ready> for App {
             && let Err(e) = result.and_then(|i| {
                 if self.trace {
                     p.ready_at = Instant::now();
+                }
+                // Refresh the deadline from the device's last buffer boundary. Do
+                // this only once per completion so a staged frame cannot chase jitter.
+                if p.playing
+                    && !p.start_audio
+                    && !i.0.edit
+                    && !i.0.proxy
+                    && let Some(due) = p.audio.as_ref().and_then(|a| a.deadline(i.0.index))
+                {
+                    p.due = due;
                 }
                 p.ready(el, i, self.smoke)
             })
@@ -580,7 +681,15 @@ impl ApplicationHandler<Ready> for App {
         }
         if p.playing && !p.busy {
             if p.prepare_early || Instant::now() >= p.due {
-                p.request(p.frame + 1);
+                let mut next = p.frame + 1;
+                // After a stall, avoid presenting a burst of obsolete frames.
+                if !p.start_audio
+                    && let Some((pos, _)) =
+                        p.audio.as_ref().and_then(|a| a.position(Instant::now()))
+                {
+                    next = next.max((pos * p.info.fps()).floor() as u32);
+                }
+                p.request(next);
             } else {
                 el.set_control_flow(ControlFlow::WaitUntil(p.due));
             }
@@ -588,7 +697,7 @@ impl ApplicationHandler<Ready> for App {
     }
 }
 pub fn run(path: &Path, smoke: bool) -> Result<()> {
-    launch(path, smoke, false)
+    launch(path, None, smoke, false, false)
 }
 
 pub fn pace(path: &Path) -> Result<()> {
@@ -596,13 +705,21 @@ pub fn pace(path: &Path) -> Result<()> {
         Decoder::open(path)?.info().frames >= 901,
         "Need at least 901 frames"
     );
-    launch(path, true, true)
+    launch(path, None, true, true, false)
 }
 
-fn launch(path: &Path, smoke: bool, trace: bool) -> Result<()> {
+pub fn with_bed(path: &Path, bed: &Path) -> Result<()> {
+    launch(path, Some(bed), false, false, false)
+}
+pub fn avsync(path: &Path, bed: Option<&Path>) -> Result<()> {
+    launch(path, bed, false, false, true)
+}
+fn launch(path: &Path, bed: Option<&Path>, smoke: bool, trace: bool, sync: bool) -> Result<()> {
     let el = EventLoop::<Ready>::with_user_event().build()?;
     let mut app = App {
         path: path.to_owned(),
+        bed: bed.map(Path::to_path_buf),
+        sync,
         player: None,
         events: el.create_proxy(),
         failure: None,
@@ -612,6 +729,15 @@ fn launch(path: &Path, smoke: bool, trace: bool) -> Result<()> {
     el.run_app(&mut app)?;
     if let Some(err) = app.failure {
         return Err(err);
+    }
+    if sync
+        && !app
+            .player
+            .as_ref()
+            .and_then(|p| p.sync.as_ref())
+            .is_some_and(|s| s.done)
+    {
+        bail!("Incomplete sync trace");
     }
     if smoke
         && app.player.is_none_or(|p| {
@@ -626,6 +752,83 @@ fn launch(path: &Path, smoke: bool, trace: bool) -> Result<()> {
         bail!("Incomplete window test");
     }
     Ok(())
+}
+
+const STARTS: [u32; 4] = [0, 1985, 41, 3000];
+
+enum Advance {
+    Continue,
+    Seek(u32),
+    Done,
+}
+struct SyncCheck {
+    segment: usize,
+    count: u32,
+    previous: u32,
+    start: Instant,
+    requested: Instant,
+    done: bool,
+    rows: Vec<String>,
+}
+impl SyncCheck {
+    fn new() -> Self {
+        Self {
+            segment: 0,
+            count: 0,
+            previous: 0,
+            start: Instant::now(),
+            requested: Instant::now(),
+            done: false,
+            rows: Vec::with_capacity(360),
+        }
+    }
+    fn record(&mut self, now: Instant, a: &Output, info: Info, frame: u32) -> Result<Advance> {
+        anyhow::ensure!(frame + 1 < info.frames, "End of video during sync trace");
+        anyhow::ensure!(!a.failed(), "Output stream failed");
+        let first = STARTS[self.segment];
+        if self.count == 0 {
+            anyhow::ensure!(frame == first, "Wrong first frame");
+            self.start = now;
+        } else {
+            anyhow::ensure!(frame > self.previous, "Frame order changed");
+            let (pos, delay) = a.position(now).context("No live audio clock")?;
+            let drift = (pos - f64::from(frame) / info.fps()) * 1000.;
+            let gap = frame - self.previous - 1;
+            let startup = a
+                .deadline(first)
+                .context("Missing audio origin")?
+                .saturating_duration_since(self.start)
+                .as_secs_f64()
+                * 1000.;
+            let seek = self.start.duration_since(self.requested).as_secs_f64() * 1000.;
+            self.rows.push(format!(
+                "{},{},{},{},{:.6},{:.6},{gap},{startup:.6},{seek:.6}",
+                self.segment,
+                self.count,
+                frame,
+                a.rate(),
+                drift,
+                delay * 1000.
+            ));
+        }
+        self.previous = frame;
+        self.count += 1;
+        if self.count <= 90 {
+            return Ok(Advance::Continue);
+        }
+        self.segment += 1;
+        self.count = 0;
+        if self.segment == STARTS.len() {
+            println!("segment,step,frame,rate,drift_ms,buffer_ms,skipped,origin_ms,seek_ms");
+            for line in &self.rows {
+                println!("{line}");
+            }
+            self.done = true;
+            return Ok(Advance::Done);
+        }
+        self.requested = Instant::now();
+        Ok(Advance::Seek(STARTS[self.segment]))
+    }
 }
 
 #[cfg(test)]
