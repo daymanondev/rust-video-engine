@@ -55,7 +55,7 @@ struct App {
 }
 struct Player {
     audio: Option<Output>,
-    start_audio: bool,
+    audio_started: Option<Instant>,
     sync: Option<SyncCheck>,
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -209,7 +209,7 @@ impl Player {
         });
         Ok(Self {
             audio: None,
-            start_audio: true,
+            audio_started: None,
             sync: None,
             window,
             surface,
@@ -353,7 +353,7 @@ impl Player {
         }
         self.audio = audio;
         self.gain_drag = None;
-        self.start_audio = true;
+        self.audio_started = None;
     }
     fn replace_bed(&mut self, path: &Path, bed: Option<&Path>) {
         if self.playing {
@@ -379,7 +379,7 @@ impl Player {
         if let Some(audio) = &self.audio {
             audio.pause();
         }
-        self.start_audio = true;
+        self.audio_started = None;
     }
     fn toggle(&mut self) {
         self.playing = !self.playing;
@@ -392,7 +392,7 @@ impl Player {
             && let Some(a) = &self.audio
         {
             a.play(self.frame);
-            self.start_audio = false;
+            self.audio_started = Some(Instant::now());
         }
         // A prepared upload may already have replaced the displayed pixels.
         // Restore the visible position when pausing during that upload.
@@ -559,7 +559,10 @@ impl Player {
             now,
             self.due,
             period,
-            !self.loaded || request.edit || request.proxy,
+            !self.loaded
+                || request.edit
+                || request.proxy
+                || (self.audio.is_some() && self.audio_started.is_none()),
         );
         self.frame = frame;
         self.loaded = true;
@@ -572,11 +575,11 @@ impl Player {
             && self.playing
             && !self.showing_proxy
             && !self.dragging
-            && self.start_audio
+            && self.audio_started.is_none()
             && let Some(a) = &self.audio
         {
             a.play(frame);
-            self.start_audio = false;
+            self.audio_started = Some(Instant::now());
         }
         if let (Some(at), Some(sync)) = (submitted, self.sync.as_mut()) {
             let result = sync.record(
@@ -735,7 +738,7 @@ impl ApplicationHandler<Ready> for App {
                 // Refresh the deadline from the device's last buffer boundary. Do
                 // this only once per completion so a staged frame cannot chase jitter.
                 if p.playing
-                    && !p.start_audio
+                    && p.audio_started.is_some()
                     && !i.0.edit
                     && !i.0.proxy
                     && let Some(due) = p.audio.as_ref().and_then(|a| a.deadline(i.0.index))
@@ -798,10 +801,23 @@ impl ApplicationHandler<Ready> for App {
             }
         }
         if p.playing && !p.busy {
+            // A seek invalidates the old clock. Wait for the callback to
+            // acknowledge this position before scheduling the second frame.
+            // Keep the event loop responsive and bound the wait on device loss.
+            if let (Some(start), Some(a)) = (p.audio_started, &p.audio)
+                && a.deadline(p.frame).is_none()
+                && !a.failed()
+                && start.elapsed() < Duration::from_millis(250)
+            {
+                el.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(1),
+                ));
+                return;
+            }
             if p.prepare_early || Instant::now() >= p.due {
                 let mut next = p.frame + 1;
                 // After a stall, avoid presenting a burst of obsolete frames.
-                if !p.start_audio
+                if p.audio_started.is_some()
                     && let Some((pos, _)) =
                         p.audio.as_ref().and_then(|a| a.position(Instant::now()))
                 {
