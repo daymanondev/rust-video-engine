@@ -36,6 +36,9 @@ pub fn run(args: &[String]) -> Result<()> {
             return crate::editor::trace(path, panel == "ui", end.parse()?);
         }
         ("stages", []) => return crate::editor::stages(path),
+        ("resume", [delay, trials]) => {
+            return crate::editor::resume(path, delay.parse()?, trials.parse()?);
+        }
         ("soak", [cycles]) => return crate::editor::soak(path, cycles.parse()?),
         ("bench", []) => return benchmark(path),
         _ => {}

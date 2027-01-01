@@ -21,6 +21,7 @@ pub struct Stats {
     pub decode: Duration,
     pub upload: Duration,
     pub hits: u64,
+    pub direct: usize,
     pub resident: usize,
     pub scratch: usize,
 }
@@ -86,10 +87,12 @@ impl Layer {
                             (Some(a), Some(b)) => (b - a, b.elapsed()),
                             _ => Default::default(),
                         };
+                        let direct = usize::from(staged.is_none());
                         Ok(Reply {
                             staged,
                             stats: Stats {
                                 decode,
+                                direct,
                                 upload,
                                 hits: decoder.hits + decoder.disk_hits,
                                 resident: decoder.resident_bytes(),
@@ -223,6 +226,7 @@ impl Compositor {
                     }
                     self.stats.decode = self.stats.decode.max(s.decode);
                     self.stats.upload = self.stats.upload.max(s.upload);
+                    self.stats.direct += s.direct;
                     self.stats.hits += s.hits;
                     self.stats.resident += s.resident;
                     self.stats.scratch += s.scratch;

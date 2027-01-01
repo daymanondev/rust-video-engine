@@ -13,6 +13,7 @@ pub(super) enum Mode {
     Smoke,
     Trace { with_panel: bool, through: u32 },
     Soak(usize),
+    Resume { delay_ms: u64, trials: usize },
 }
 
 impl Mode {
@@ -31,7 +32,7 @@ impl Mode {
                 through > 0 && through < p.info().frames,
                 "Trace end outside project"
             ),
-            Self::Soak(n) => {
+            Self::Soak(n) | Self::Resume { trials: n, .. } => {
                 ensure!(
                     n > 0
                         && p.tracks
@@ -66,6 +67,9 @@ pub(super) struct Trace {
     rows: Vec<String>,
     last: Option<Instant>,
     cycles: usize,
+    seek: Option<(Instant, Instant, Instant, u64)>,
+    direct: usize,
+    uploads: usize,
 }
 
 fn ms(d: Duration) -> f64 {
@@ -90,6 +94,8 @@ impl Trace {
         i.lanes = count;
         i.decode += stats.decode;
         i.upload += stats.upload;
+        self.direct += stats.direct;
+        self.uploads += count;
     }
 
     pub fn present(&mut self, a: Instant, b: Instant, c: Instant, d: Instant, e: Instant) {
@@ -126,6 +132,7 @@ impl Trace {
     }
 
     pub fn print(&self) {
+        eprintln!("Direct uploads={} total={}", self.direct, self.uploads);
         println!(
             "frame,skipped,lanes,attempts,gap_ms,wake_ms,prepare_ms,decode_max_ms,upload_max_ms,other_ms,acquire_ms,video_ms,panel_ms,present_ms,late_ms"
         );
@@ -141,8 +148,70 @@ impl Editor {
             Mode::Preview => true,
             Mode::Smoke => self.times.len() == 151,
             Mode::Trace { through, .. } => self.frame >= through,
-            Mode::Soak(n) => self.trace.cycles == n,
+            Mode::Soak(n) | Mode::Resume { trials: n, .. } => self.trace.cycles == n,
         }
+    }
+
+    // Use the same paused presentation and Play path as a settled pointer seek.
+    // Warm the window and the audio device once before timing any visits.
+    pub(super) fn resume_trial(
+        &mut self,
+        el: &ActiveEventLoop,
+        delay_ms: u64,
+        trials: usize,
+    ) -> Result<()> {
+        self.pause();
+        if let Some((seek, settled, play, hits)) = self.trace.seek.take() {
+            let events = &self.times;
+            let first = events[0];
+            let next = events[1];
+            let last = events[15];
+            let max_later = events[1..]
+                .windows(2)
+                .map(|p| p[1].1 - p[0].1)
+                .max()
+                .unwrap();
+            self.trace.cycles += 1;
+            println!(
+                "{},{hits},{:.6},{:.6},{:.6},{:.6},{:.6},{},{:.6},{:.6},{}",
+                self.trace.cycles,
+                ms(settled - seek),
+                ms(play - settled),
+                ms(first.1 - play),
+                ms(next.1 - play),
+                ms(next.1 - seek),
+                next.0,
+                ms(max_later),
+                ms(last.1 - play),
+                last.0 - first.0 - 15
+            );
+            if self.trace.cycles == trials {
+                el.exit();
+                return Ok(());
+            }
+        } else {
+            println!(
+                "trial,hits,seek_ms,dwell_ms,play_to_target_ms,play_to_motion_ms,seek_to_motion_ms,next_frame,later_max_ms,play_to_15_ms,skipped"
+            );
+        }
+        // A sequential step forces the decoder to leave the target even
+        // when frame 99 itself is already in the edit cache.
+        for frame in [99, 100] {
+            self.frame = frame;
+            self.present()?;
+        }
+        let before = self.video.stats.hits;
+        let seek = Instant::now();
+        self.frame = 170;
+        let settled = self.present()?;
+        let hits = self.video.stats.hits - before;
+        self.times.clear();
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        let play = Instant::now();
+        self.trace.seek = Some((seek, settled, play, hits));
+        self.toggle()?;
+        el.set_control_flow(ControlFlow::Poll);
+        Ok(())
     }
 
     pub(super) fn cycle(&mut self, el: &ActiveEventLoop, cycles: usize) -> Result<()> {

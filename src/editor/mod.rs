@@ -320,6 +320,12 @@ impl Editor {
                 el.exit();
                 return Ok(());
             }
+            if let Mode::Resume { delay_ms, trials } = self.mode
+                && self.times.len() == 16
+            {
+                self.resume_trial(el, delay_ms, trials)?;
+                return Ok(());
+            }
             if let Mode::Soak(cycles) = self.mode
                 && self.times.len() == 91
             {
@@ -712,6 +718,9 @@ pub fn trace(path: &Path, with_panel: bool, through: u32) -> Result<()> {
             through,
         },
     )
+}
+pub fn resume(path: &Path, delay_ms: u64, trials: usize) -> Result<()> {
+    launch(path, Mode::Resume { delay_ms, trials })
 }
 pub fn soak(path: &Path, cycles: usize) -> Result<()> {
     launch(path, Mode::Soak(cycles))
