@@ -165,7 +165,9 @@ impl Editor {
         }
         if self.audio.is_none() && (self.smoke || std::env::var("RVE_AUDIO").as_deref() != Ok("0"))
         {
-            self.audio = TimelineOutput::open(&self.project, self.smoke)?;
+            let project = self.project.clone();
+            self.audio =
+                TimelineOutput::with_video(&project, self.smoke, || self.prepare(self.frame))?;
         }
         ensure!(!self.smoke || self.audio.is_some(), "Smoke needs audio");
         self.prepare(self.frame)?;

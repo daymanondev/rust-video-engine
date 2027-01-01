@@ -130,11 +130,16 @@ fn benchmark(path: &Path) -> Result<()> {
     let p = Project::open(path)?;
     let info = p.info();
     ensure!(info.frames >= 300, "Benchmark needs 300 frames");
-    let mix = TimelineMix::open(&p, EXPORT_RATE)?;
-    let gpu = gpu::Gpu::new(&gpu::instance(), info, None)?;
-    let target = gpu.target(0);
+    let (mix, (mut renderer, target, first_layers, first_start, first_ready)) =
+        TimelineMix::alongside(&p, EXPORT_RATE, || {
+            let gpu = gpu::Gpu::new(&gpu::instance(), info, None)?;
+            let target = gpu.target(0);
+            let mut renderer = Compositor::new(gpu);
+            let start = Instant::now();
+            let layers = renderer.prepare(&p, 0)?;
+            Ok((renderer, target, layers, start, Instant::now()))
+        })?;
     let view = target.create_view(&Default::default());
-    let mut renderer = Compositor::new(gpu);
     let mut pcm = vec![0.; 2 * (sample_at(1, info, EXPORT_RATE) + 1)];
     let mut rows = Vec::with_capacity(210);
     let targets = [233, 41, 260, 10, 183, 63];
@@ -147,9 +152,11 @@ fn benchmark(path: &Path) -> Result<()> {
             195..=200 => "seek",
             _ => "repeat",
         };
-        let start = Instant::now();
-        let layers = renderer.prepare(&p, frame)?;
-        let ready = Instant::now();
+        let (start, layers, ready) = if step == 0 {
+            (first_start, first_layers, first_ready)
+        } else {
+            (Instant::now(), renderer.prepare(&p, frame)?, Instant::now())
+        };
         let from = sample_at(frame, info, EXPORT_RATE);
         let n = sample_at(frame + 1, info, EXPORT_RATE) - from;
         let voices = mix.render(from, &mut pcm[..n * 2]);

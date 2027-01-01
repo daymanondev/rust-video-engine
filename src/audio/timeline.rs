@@ -1,9 +1,33 @@
 //! Timeline audio shares immutable PCM between overlapping uses of one file.
-//! Only referenced sample spans are retained. No file reads in the callback.
+//! Disjoint sample spans are packed without unused gaps. No file reads in the callback.
 use super::{MAX_FRAMES, Stereo, input, sample_at, wav::Writer};
 use crate::timeline::Project;
 use anyhow::{Result, ensure};
 use std::{collections::HashMap, path::Path, sync::Arc};
+
+/// Source ranges with their dense PCM offsets. Each voice fits in one span.
+#[derive(Debug, PartialEq)]
+struct Span {
+    start: usize,
+    end: usize,
+    offset: usize,
+}
+
+fn compact(mut intervals: Vec<(usize, usize)>) -> Vec<Span> {
+    intervals.sort_unstable();
+    let mut spans: Vec<Span> = vec![];
+    for (start, end) in intervals {
+        if let Some(prev) = spans.last_mut()
+            && start <= prev.end
+        {
+            prev.end = prev.end.max(end);
+        } else {
+            let offset = spans.last().map_or(0, |s| s.offset + s.end - s.start);
+            spans.push(Span { start, end, offset });
+        }
+    }
+    spans
+}
 
 struct Voice {
     at: usize,
@@ -20,6 +44,22 @@ pub struct TimelineMix {
 }
 
 impl TimelineMix {
+    /// Overlap PCM preparation with the first video request on the calling thread.
+    pub fn alongside<T>(
+        project: &Project,
+        rate: u32,
+        video: impl FnOnce() -> Result<T>,
+    ) -> Result<(Self, T)> {
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| Self::open(project, rate));
+            let first = video();
+            let audio = worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("Timeline audio worker failed"))??;
+            Ok((audio, first?))
+        })
+    }
+
     pub fn open(project: &Project, rate: u32) -> Result<Self> {
         let info = project.info();
         ensure!(
@@ -51,33 +91,50 @@ impl TimelineMix {
                 at - delta
             };
             let last = first + end - at;
-            let range = ranges.entry(&c.path).or_insert((first, last));
-            range.0 = range.0.min(first);
-            range.1 = range.1.max(last);
+            ranges
+                .entry(&c.path)
+                .or_insert_with(Vec::new)
+                .push((first, last));
             plan.push((c, at, end, first));
         }
         let mut storage = HashMap::new();
         let mut remaining = MAX_FRAMES;
-        for (path, (first, last)) in ranges {
+        for (path, intervals) in ranges {
+            let spans = compact(intervals);
+            let tail = spans.last().unwrap();
+            let count = tail.offset + tail.end - tail.start;
             ensure!(
-                last - first <= remaining,
+                count <= remaining,
                 "Timeline audio spans exceed the 256 MiB PCM budget"
             );
-            remaining -= last - first;
-            let mut pcm = Vec::with_capacity(last - first);
+            remaining -= count;
+            let mut pcm = Vec::with_capacity(count);
             let mut cursor = 0;
-            input::decode(path, rate, last, |chunk| {
-                let skip = first.saturating_sub(cursor).min(chunk.len());
-                pcm.extend_from_slice(&chunk[skip..]);
-                cursor += chunk.len();
+            let mut i = 0;
+            input::decode(path, rate, tail.end, |chunk| {
+                let limit = cursor + chunk.len();
+                while let Some(span) = spans.get(i) {
+                    if span.start >= limit {
+                        break;
+                    }
+                    let lo = span.start.saturating_sub(cursor);
+                    let hi = span.end.min(limit) - cursor;
+                    pcm.extend_from_slice(&chunk[lo..hi]);
+                    if span.end > limit {
+                        break;
+                    }
+                    i += 1;
+                }
+                cursor = limit;
                 Ok(())
             })?;
-            storage.insert(path, (first, Arc::new(pcm)));
+            storage.insert(path, (spans, Arc::new(pcm)));
         }
         let mut voices = vec![];
         for (c, at, end, first) in plan {
-            let (base, data) = &storage[&c.path];
-            let offset = first - base;
+            let (spans, data) = &storage[&c.path];
+            let span = &spans[spans.partition_point(|s| s.end <= first)];
+            let offset = span.offset + (first - span.start);
             ensure!(
                 !c.audio_only || offset < data.len(),
                 "Audio-only clip has no samples at its source position"
@@ -151,6 +208,26 @@ impl TimelineMix {
 mod tests {
     use super::*;
     #[test]
+    fn overlapping_and_adjacent_ranges_share_one_dense_span() {
+        let s = compact(vec![(90, 110), (2, 7), (6, 8), (3, 4), (8, 10)]);
+        assert_eq!(
+            s,
+            vec![
+                Span {
+                    start: 2,
+                    end: 10,
+                    offset: 0
+                },
+                Span {
+                    start: 90,
+                    end: 110,
+                    offset: 8
+                }
+            ]
+        );
+    }
+
+    #[test]
     fn voices_cross_cuts_and_sum_before_clamping() {
         let voice = |at, end, value| Voice {
             at,
@@ -176,6 +253,8 @@ mod tests {
         p.rate = [30000, 1001];
         let a = TimelineMix::open(&p, 48000)?;
         assert!(Arc::ptr_eq(&a.voices[0].samples, &a.voices[1].samples));
+        assert!(a.voices[0].samples.len() <= 2 * a.frames);
+        assert_eq!(a.voices[1].offset, a.frames);
         p.edit(1, 75, crate::timeline::Edit::Split)?;
         let b = TimelineMix::open(&p, 48000)?;
         let mut left = [0.; 8192];

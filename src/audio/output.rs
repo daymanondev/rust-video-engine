@@ -294,6 +294,13 @@ pub struct TimelineOutput {
 }
 impl TimelineOutput {
     pub fn open(project: &crate::timeline::Project, silent: bool) -> Result<Option<Self>> {
+        Self::with_video(project, silent, || Ok(()))
+    }
+    pub fn with_video(
+        project: &crate::timeline::Project,
+        silent: bool,
+        video: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<Self>> {
         let device = cpal::default_host()
             .default_output_device()
             .context("No default audio output")?;
@@ -306,7 +313,7 @@ impl TimelineOutput {
         if silent {
             eprintln!("Audio rate={rate}");
         }
-        let mix = super::timeline::TimelineMix::open(project, rate)?;
+        let (mix, ()) = super::timeline::TimelineMix::alongside(project, rate, video)?;
         if mix.is_silent() {
             return Ok(None);
         }
