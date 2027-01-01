@@ -85,7 +85,7 @@ impl Gpu {
         eprintln!("{} / {:?} / {:?}", id.name, id.backend, format);
         let (device, queue) =
             pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
-        Ok(Self::on_device(device, queue, adapter, format, info))
+        Ok(Self::on_device(device, queue, adapter, format, info, false))
     }
     /// Independent YUV planes on the same adapter and presentation queue.
     pub fn for_input(&self, info: Info) -> Self {
@@ -95,6 +95,7 @@ impl Gpu {
             self.adapter.clone(),
             self.format,
             info,
+            false,
         )
     }
     fn on_device(
@@ -103,6 +104,7 @@ impl Gpu {
         adapter: Adapter,
         format: TextureFormat,
         info: Info,
+        nv12: bool,
     ) -> Self {
         let planes = std::array::from_fn(|i| {
             let shift = usize::from(i > 0);
@@ -134,7 +136,7 @@ impl Gpu {
             },
             fragment: Some(FragmentState {
                 module: &shader,
-                entry_point: Some("fs"),
+                entry_point: Some(if nv12 { "fs_nv12" } else { "fs" }),
                 targets: &[Some(format.into())],
                 compilation_options: Default::default(),
             }),
@@ -175,6 +177,49 @@ impl Gpu {
             info,
             format,
         }
+    }
+    pub(crate) fn native_input(&self) -> Self {
+        Self::on_device(
+            self.device.clone(),
+            self.upload.queue.clone(),
+            self.adapter.clone(),
+            self.format,
+            self.info,
+            true,
+        )
+    }
+    pub(crate) fn bind_nv12(&mut self, y: TextureView, uv: TextureView) {
+        let sampler = self.device.create_sampler(&SamplerDescriptor {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        // Both chroma bindings refer to the same interleaved RG texture.
+        self.group = self.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Core Video NV12"),
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&y),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&uv),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(&uv),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+    }
+    pub(crate) fn source_size(&self) -> [u32; 2] {
+        self.info.size(0)
     }
     pub fn target(&self, turn: u32) -> Texture {
         let [w, h] = self.info.size(turn);
@@ -244,7 +289,14 @@ impl Gpu {
             required_features: Features::TIMESTAMP_QUERY,
             ..Default::default()
         }))?;
-        let g = Self::on_device(device, queue, self.adapter.clone(), self.format, self.info);
+        let g = Self::on_device(
+            device,
+            queue,
+            self.adapter.clone(),
+            self.format,
+            self.info,
+            false,
+        );
         let tex = g.target(0);
         let view = tex.create_view(&Default::default());
         g.upload.write(frame);

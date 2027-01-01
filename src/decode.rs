@@ -1,4 +1,4 @@
-//! The only unsafe boundary. Own one demuxer and decoder on a single thread.
+//! FFmpeg boundary. Own one demuxer and decoder on a single thread.
 //! Pixels borrowed by a Frame cannot outlive the next decoder operation.
 use anyhow::{Result, bail, ensure};
 use ffmpeg_sys_next::*;
@@ -218,6 +218,113 @@ impl Decoder {
     }
 
     pub fn read(&mut self, index: u32) -> Result<Frame<'_>> {
+        let pts = self.decode_to(index)?;
+        // SAFETY: decode_to leaves the requested frame alive until the next
+        // mutable decoder call. The returned slices borrow this decoder.
+        unsafe {
+            let f = &*self.frame;
+            if self.backend == Backend::VideoToolbox {
+                // Map only the requested frame, never the GOP preroll.
+                // mapped holds the CVPixelBuffer lock until the next mutable call.
+                check(av_hwframe_map(
+                    self.mapped,
+                    self.frame,
+                    AV_HWFRAME_MAP_READ as i32,
+                ))?;
+                let map = &*self.mapped;
+                ensure!(
+                    map.format == AVPixelFormat::AV_PIX_FMT_NV12 as i32
+                        && map.width == f.width
+                        && map.height == f.height,
+                    "Expected NV12 mapping, got format {}",
+                    map.format
+                );
+                let w = self.info.width;
+                let h = self.info.height;
+                let rows = |i: usize, height: u32| -> Result<Plane<'_>> {
+                    ensure!(
+                        !map.data[i].is_null() && map.linesize[i] >= w as i32,
+                        "Invalid NV12 stride"
+                    );
+                    let stride = map.linesize[i] as u32;
+                    let len = stride as usize * (height - 1) as usize + w as usize;
+                    Ok(Plane {
+                        width: w,
+                        height,
+                        stride,
+                        bytes: std::slice::from_raw_parts(map.data[i], len),
+                    })
+                };
+                let y = rows(0, h)?;
+                let uv = rows(1, h / 2)?;
+                let [u, v] = &mut self.chroma;
+                u.resize((w * h / 4) as usize, 0);
+                v.resize(u.len(), 0);
+                let half = (w / 2) as usize;
+                for ((line, a), b) in uv
+                    .bytes
+                    .chunks(uv.stride as usize)
+                    .zip(u.chunks_exact_mut(half))
+                    .zip(v.chunks_exact_mut(half))
+                {
+                    for ((pair, x), z) in line[..w as usize].chunks_exact(2).zip(a).zip(b) {
+                        *x = pair[0];
+                        *z = pair[1];
+                    }
+                }
+                let [u, v] = self.chroma.each_ref().map(|bytes| Plane {
+                    bytes,
+                    width: w / 2,
+                    height: h / 2,
+                    stride: w / 2,
+                });
+                return Ok(Frame {
+                    pts,
+                    planes: [y, u, v],
+                });
+            }
+            ensure!(
+                f.format == AVPixelFormat::AV_PIX_FMT_YUV420P as i32,
+                "Expected software YUV420P"
+            );
+            let plane = |i: usize| -> Result<Plane<'_>> {
+                let width = self.info.width >> usize::from(i != 0);
+                let height = self.info.height >> usize::from(i != 0);
+                ensure!(
+                    !f.data[i].is_null() && f.linesize[i] >= width as i32,
+                    "Invalid plane layout"
+                );
+                let stride = f.linesize[i] as u32;
+                // FFmpeg owns these positive-stride decoded rows until the
+                // next receive/free. No trailing padding required on last row.
+                let len = stride as usize * (height as usize - 1) + width as usize;
+                Ok(Plane {
+                    bytes: std::slice::from_raw_parts(f.data[i], len),
+                    stride,
+                    width,
+                    height,
+                })
+            };
+
+            Ok(Frame {
+                pts,
+                planes: [plane(0)?, plane(1)?, plane(2)?],
+            })
+        }
+    }
+
+    pub fn read_surface(&mut self, index: u32) -> Result<crate::surface::PixelBuffer> {
+        ensure!(
+            self.backend == Backend::VideoToolbox,
+            "Native surfaces require VideoToolbox"
+        );
+        self.decode_to(index)?;
+        // SAFETY: AV_PIX_FMT_VIDEOTOOLBOX puts a CVPixelBufferRef in data[3].
+        // Retain it before FFmpeg can unref the current frame.
+        unsafe { crate::surface::PixelBuffer::retain((*self.frame).data[3].cast()) }
+    }
+
+    fn decode_to(&mut self, index: u32) -> Result<i64> {
         ensure!(index < self.info.frames, "Frame {index} out of bounds");
         let [num, den] = self.info.rate;
         // SAFETY: self has exclusive access. Drain decoded frames before feeding
@@ -287,92 +394,8 @@ impl Decoder {
                         f.format == AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX as i32,
                         "Decoder did not produce a VideoToolbox frame"
                     );
-                    // Map only the requested frame, never the GOP preroll.
-                    // mapped holds the CVPixelBuffer lock until the next mutable call.
-                    check(av_hwframe_map(
-                        self.mapped,
-                        self.frame,
-                        AV_HWFRAME_MAP_READ as i32,
-                    ))?;
-                    let map = &*self.mapped;
-                    ensure!(
-                        map.format == AVPixelFormat::AV_PIX_FMT_NV12 as i32
-                            && map.width == f.width
-                            && map.height == f.height,
-                        "Expected NV12 mapping, got format {}",
-                        map.format
-                    );
-                    let w = self.info.width;
-                    let h = self.info.height;
-                    let rows = |i: usize, height: u32| -> Result<Plane<'_>> {
-                        ensure!(
-                            !map.data[i].is_null() && map.linesize[i] >= w as i32,
-                            "Invalid NV12 stride"
-                        );
-                        let stride = map.linesize[i] as u32;
-                        let len = stride as usize * (height - 1) as usize + w as usize;
-                        Ok(Plane {
-                            width: w,
-                            height,
-                            stride,
-                            bytes: std::slice::from_raw_parts(map.data[i], len),
-                        })
-                    };
-                    let y = rows(0, h)?;
-                    let uv = rows(1, h / 2)?;
-                    let [u, v] = &mut self.chroma;
-                    u.resize((w * h / 4) as usize, 0);
-                    v.resize(u.len(), 0);
-                    let half = (w / 2) as usize;
-                    for ((line, a), b) in uv
-                        .bytes
-                        .chunks(uv.stride as usize)
-                        .zip(u.chunks_exact_mut(half))
-                        .zip(v.chunks_exact_mut(half))
-                    {
-                        for ((pair, x), z) in line[..w as usize].chunks_exact(2).zip(a).zip(b) {
-                            *x = pair[0];
-                            *z = pair[1];
-                        }
-                    }
-                    let [u, v] = self.chroma.each_ref().map(|bytes| Plane {
-                        bytes,
-                        width: w / 2,
-                        height: h / 2,
-                        stride: w / 2,
-                    });
-                    return Ok(Frame {
-                        pts,
-                        planes: [y, u, v],
-                    });
                 }
-                ensure!(
-                    f.format == AVPixelFormat::AV_PIX_FMT_YUV420P as i32,
-                    "Expected software YUV420P"
-                );
-                let plane = |i: usize| -> Result<Plane<'_>> {
-                    let width = self.info.width >> usize::from(i != 0);
-                    let height = self.info.height >> usize::from(i != 0);
-                    ensure!(
-                        !f.data[i].is_null() && f.linesize[i] >= width as i32,
-                        "Invalid plane layout"
-                    );
-                    let stride = f.linesize[i] as u32;
-                    // FFmpeg owns these positive-stride decoded rows until the
-                    // next receive/free. No trailing padding required on last row.
-                    let len = stride as usize * (height as usize - 1) + width as usize;
-                    Ok(Plane {
-                        bytes: std::slice::from_raw_parts(f.data[i], len),
-                        stride,
-                        width,
-                        height,
-                    })
-                };
-
-                return Ok(Frame {
-                    pts,
-                    planes: [plane(0)?, plane(1)?, plane(2)?],
-                });
+                return Ok(pts);
             }
         }
     }

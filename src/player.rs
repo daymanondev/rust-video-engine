@@ -24,7 +24,8 @@ struct Request {
     index: u32,
     proxy: bool,
 }
-type Ready = Result<Request>;
+use rust_video_engine::surface::{NativeRenderer, PixelBuffer};
+type Ready = Result<(Request, Option<PixelBuffer>)>;
 struct App {
     path: PathBuf,
     events: EventLoopProxy<Ready>,
@@ -40,6 +41,7 @@ struct Player {
     controls: Controls,
     tx: mpsc::Sender<Request>,
     proxy_gpu: Option<Gpu>,
+    native: Option<NativeRenderer>,
     showing_proxy: bool,
     info: Info,
     playing: bool,
@@ -80,6 +82,8 @@ impl Player {
             eprintln!("Ignoring proxy: {e}");
             None
         });
+        let direct = std::env::var("RVE_NATIVE").as_deref() == Ok("1");
+        let native = direct.then(|| NativeRenderer::new(&gpu)).transpose()?;
         let proxy_gpu = proxy.as_ref().map(|(_, info)| gpu.for_input(*info));
         let proxy_upload = proxy_gpu.as_ref().map(|g| g.upload.clone());
         let (tx, rx) = mpsc::channel::<Request>();
@@ -89,8 +93,17 @@ impl Player {
         // the UI, so a slow keyframe seek cannot queue hundreds of stale jobs.
         std::thread::spawn(move || {
             let run = || -> Result<()> {
-                let mut decoder =
-                    CachedDecoder::new(rust_video_engine::exact::open(&path)?, SOURCE_BYTES);
+                let mut hardware = direct
+                    .then(|| Decoder::open_with(&path, crate::decode::Backend::VideoToolbox))
+                    .transpose()?;
+                let mut decoder = if direct {
+                    None
+                } else {
+                    Some(CachedDecoder::new(
+                        rust_video_engine::exact::open(&path)?,
+                        SOURCE_BYTES,
+                    ))
+                };
                 let mut preview = proxy
                     .and_then(|(p, _)| {
                         Decoder::open_with(&p, crate::decode::Backend::Software).ok()
@@ -99,7 +112,10 @@ impl Player {
                     .zip(proxy_upload);
                 let mut source_active = true;
                 loop {
-                    let mut request = if source_active && decoder.has_prefetch() {
+                    let mut request = if let Some(decoder) = decoder
+                        .as_mut()
+                        .filter(|d| source_active && d.has_prefetch())
+                    {
                         match rx.recv_timeout(Duration::from_millis(3)) {
                             Ok(r) => r,
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -122,7 +138,7 @@ impl Player {
                         match d.read(request.index) {
                             Ok(f) => {
                                 u.write(&f);
-                                if events.send_event(Ok(request)).is_err() {
+                                if events.send_event(Ok((request, None))).is_err() {
                                     break;
                                 }
                                 continue;
@@ -134,8 +150,18 @@ impl Player {
                         }
                     }
                     request.proxy = false;
-                    upload.write(&decoder.read(request.index)?);
-                    if events.send_event(Ok(request)).is_err() {
+                    let buffer = if let Some(hw) = hardware.as_mut() {
+                        Some(hw.read_surface(request.index)?)
+                    } else {
+                        upload.write(
+                            &decoder
+                                .as_mut()
+                                .context("No source decoder")?
+                                .read(request.index)?,
+                        );
+                        None
+                    };
+                    if events.send_event(Ok((request, buffer))).is_err() {
                         break;
                     }
                 }
@@ -153,6 +179,7 @@ impl Player {
             controls,
             tx,
             proxy_gpu,
+            native,
             showing_proxy: false,
             info,
             playing: true,
@@ -216,7 +243,11 @@ impl Player {
         } else {
             &self.gpu
         };
-        display.draw(&view, [w, h - bar], self.turn, false)?;
+        if let Some(native) = self.native.as_ref().filter(|_| !self.showing_proxy) {
+            native.draw(&view, [w, h - bar], self.turn)?;
+        } else {
+            display.draw(&view, [w, h - bar], self.turn, false)?;
+        }
         self.controls.draw(
             &self.gpu.device,
             &self.gpu.upload.queue,
@@ -322,7 +353,12 @@ impl Player {
         }
         Ok(())
     }
-    fn ready(&mut self, el: &ActiveEventLoop, request: Request, smoke: bool) -> Result<()> {
+    fn ready(
+        &mut self,
+        el: &ActiveEventLoop,
+        (request, buffer): (Request, Option<PixelBuffer>),
+        smoke: bool,
+    ) -> Result<()> {
         self.busy = false;
         let frame = request.index;
         let pending = self.pending.take().filter(|next| *next != request);
@@ -333,6 +369,12 @@ impl Player {
         {
             self.request(next.index);
             return Ok(());
+        }
+        if let Some(buffer) = buffer {
+            self.native
+                .as_mut()
+                .context("No native renderer")?
+                .bind(buffer)?;
         }
         self.showing_proxy = request.proxy;
         let period = Duration::from_secs_f64(1. / self.info.fps());

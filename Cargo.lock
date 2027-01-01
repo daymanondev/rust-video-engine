@@ -1471,6 +1471,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ffmpeg-sys-next",
+ "foreign-types",
+ "metal",
  "png",
  "pollster",
  "sha2",

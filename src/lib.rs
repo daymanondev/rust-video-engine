@@ -19,3 +19,4 @@ pub mod decode;
 pub mod exact;
 pub mod gpu;
 pub mod proxy;
+pub mod surface;
