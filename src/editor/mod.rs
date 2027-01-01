@@ -121,7 +121,11 @@ impl Editor {
     fn prepare(&mut self, frame: u32) -> Result<()> {
         if self.prepared != Some(frame) {
             let start = Instant::now();
-            let count = self.video.prepare(&self.project, frame)?;
+            let count = if self.start.is_some() {
+                self.video.prepare_playback(&self.project, frame)?
+            } else {
+                self.video.prepare(&self.project, frame)?
+            };
             self.paused_cost = if self.start.is_none() {
                 start.elapsed()
             } else {

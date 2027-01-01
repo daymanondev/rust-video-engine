@@ -32,7 +32,11 @@ struct Reply {
 }
 
 enum Request {
-    Picture(u32, bool),
+    Picture {
+        frame: u32,
+        measure: bool,
+        playing: bool,
+    },
     Remember(u32),
 }
 
@@ -113,6 +117,7 @@ impl Layer {
         let (done, ready) = mpsc::channel();
         let source = path.to_owned();
         let reuse_uploads = cancel.is_none();
+        let device = gpu.device.clone();
         thread::Builder::new()
             .name("timeline-video".into())
             .spawn(move || {
@@ -123,7 +128,12 @@ impl Layer {
                         return;
                     }
                 };
-                if init.send(Ok(decoder.info())).is_err() {
+                let info = decoder.info();
+                let high_rate = reuse_uploads
+                    && info.fps() >= 50.
+                    && info.width * info.height >= 3840 * 2160
+                    && lanes >= 8;
+                if init.send(Ok(info)).is_err() {
                     return;
                 }
                 let Ok(upload) = work.recv() else {
@@ -136,13 +146,18 @@ impl Layer {
                     CachedDecoder::timeline(decoder, lanes)
                 };
                 let mut replay = Replay::default();
+                let mut ahead_time = Duration::ZERO;
                 while let Some(request) = replay.next(&frames) {
-                    let (frame, measure) = match request {
+                    let (frame, measure, playing) = match request {
                         Request::Remember(at) => {
                             replay.arm(&source, lanes, at);
                             continue;
                         }
-                        Request::Picture(frame, measure) => (frame, measure),
+                        Request::Picture {
+                            frame,
+                            measure,
+                            playing,
+                        } => (frame, measure, playing),
                     };
                     replay.activate(frame, &mut decoder);
                     let start = if measure { Some(Instant::now()) } else { None };
@@ -151,7 +166,15 @@ impl Layer {
                         let decoded = start.map(|_| Instant::now());
                         // A busy or oversized buffer uses the original path.
                         // Never wait for a mapping or omit a picture.
-                        let staged = free.try_recv().ok();
+                        let staged = free.try_recv().ok().or_else(|| {
+                            // A GPU copy can complete while FFmpeg is decoding.
+                            if high_rate && playing {
+                                let _ = device.poll(PollType::Poll);
+                                free.try_recv().ok()
+                            } else {
+                                None
+                            }
+                        });
                         if let Some(buffer) = &staged {
                             buffer.write(&f);
                         } else {
@@ -165,7 +188,9 @@ impl Layer {
                         Ok(Reply {
                             staged,
                             stats: Stats {
-                                decode,
+                                // Charge speculative decode to the next request,
+                                // even when a seek makes that work redundant.
+                                decode: decode + ahead_time,
                                 direct,
                                 upload,
                                 hits: decoder.hits + decoder.disk_hits,
@@ -174,8 +199,19 @@ impl Layer {
                             },
                         })
                     })();
+                    let ahead = playing && high_rate && result.is_ok();
                     if done.send(result).is_err() {
                         break;
+                    }
+                    ahead_time = Duration::ZERO;
+                    if ahead {
+                        // The frame barrier has released this worker. Only decode
+                        // here: uploading would overwrite the current picture.
+                        let start = measure.then(Instant::now);
+                        decoder.prime(frame + 1);
+                        if let Some(t) = start {
+                            ahead_time = t.elapsed();
+                        }
                     }
                 }
             })?;
@@ -262,8 +298,18 @@ impl Compositor {
 
     /// Decode every visible layer, even when two clips use the same file.
     pub fn prepare(&mut self, p: &Project, frame: u32) -> Result<usize> {
+        self.prepare_frame(p, frame, false)
+    }
+
+    /// During playback a worker may decode one more sequential picture
+    /// after handing off the requested frame. No extra texture is allocated.
+    pub fn prepare_playback(&mut self, p: &Project, frame: u32) -> Result<usize> {
+        self.prepare_frame(p, frame, true)
+    }
+
+    fn prepare_frame(&mut self, p: &Project, frame: u32, playing: bool) -> Result<usize> {
         ensure!(frame < p.info().frames, "Frame outside timeline");
-        if let Err(e) = self.dispatch(p, frame) {
+        if let Err(e) = self.dispatch(p, frame, playing) {
             // No pending reply from a partially initialized frame may be reused.
             self.layers.clear();
             self.visible.clear();
@@ -273,7 +319,7 @@ impl Compositor {
         self.finish()
     }
 
-    fn dispatch(&mut self, p: &Project, frame: u32) -> Result<()> {
+    fn dispatch(&mut self, p: &Project, frame: u32, playing: bool) -> Result<()> {
         self.visible.clear();
         if self.cancel.is_none() && !self.layers.is_empty() {
             self.gpu.device.poll(PollType::Poll)?;
@@ -296,10 +342,11 @@ impl Compositor {
                 *slot = Some(Layer::open(&self.gpu, &clip.path, n, self.cancel.clone())?);
             }
             // Earlier lanes can start preroll while later inputs are opening.
-            slot.as_ref()
-                .unwrap()
-                .request
-                .send(Request::Picture(clip.source_frame(frame), self.measure))?;
+            slot.as_ref().unwrap().request.send(Request::Picture {
+                frame: clip.source_frame(frame),
+                measure: self.measure,
+                playing: playing && frame + 1 < clip.end(),
+            })?;
             self.visible.push((lane, clip.rect, clip.opacity));
         }
         Ok(())
@@ -407,10 +454,18 @@ mod tests {
         let mut replay = Replay::default();
         let (tx, rx) = mpsc::channel();
         replay.arm(path, 8, 41);
-        tx.send(Request::Picture(10, false))?;
+        tx.send(Request::Picture {
+            frame: 10,
+            measure: false,
+            playing: false,
+        })?;
         assert!(matches!(
             replay.next(&rx),
-            Some(Request::Picture(10, false))
+            Some(Request::Picture {
+                frame: 10,
+                measure: false,
+                playing: false
+            })
         ));
         assert!(replay.continuing && !replay.ready);
         // Replace an incomplete target, then prime in short bursts.

@@ -102,6 +102,7 @@ pub struct Decoder {
     frame: *mut AVFrame,
     stream: i32,
     time_base: AVRational,
+    primed: Option<(u32, i64)>,
     next: Option<u32>,
     draining: bool,
     info: Info,
@@ -190,6 +191,7 @@ impl Decoder {
             frame: null_mut(),
             stream: -1,
             time_base: AVRational { num: 0, den: 1 },
+            primed: None,
             next: Some(0),
             draining: false,
             info: Info {
@@ -282,8 +284,20 @@ impl Decoder {
         Ok(d)
     }
 
+    /// Borrow FFmpeg's current frame until the next request. On a miss or
+    /// failed speculation the ordinary checked read remains authoritative.
+    pub(crate) fn prime(&mut self, index: u32) {
+        if self.backend == Backend::Software && self.next == Some(index) && index < self.info.frames
+        {
+            self.primed = self.decode_to(index).ok().map(|pts| (index, pts));
+        }
+    }
+
     pub fn read(&mut self, index: u32) -> Result<Frame<'_>> {
-        let pts = self.decode_to(index)?;
+        let pts = match self.primed.take() {
+            Some((target, pts)) if target == index => pts,
+            _ => self.decode_to(index)?,
+        };
         // SAFETY: decode_to leaves the requested frame alive until the next
         // mutable decoder call. The returned slices borrow this decoder.
         unsafe {
@@ -402,6 +416,7 @@ impl Decoder {
         continuing: bool,
         mut busy: impl FnMut() -> bool,
     ) -> Result<Option<i64>> {
+        self.primed = None;
         ensure!(index < self.info.frames, "Frame {index} out of bounds");
         let [num, den] = self.info.rate;
         // SAFETY: self has exclusive access. Drain decoded frames before feeding
@@ -510,6 +525,33 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "Requires VIDEO_SAMPLE"]
+    fn lookahead_matches_sequential_reads_and_abandoned_targets() -> Result<()> {
+        let source = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let path = std::path::Path::new(&source);
+        let mut fast = Decoder::open_layer(path, 8)?;
+        let mut reference = Decoder::open(path)?;
+        let end = fast.info.frames - 1;
+        for index in [0, 1, 2, 10, 11, 13, 1, 2, 170, 171, 171, end, 41, 42] {
+            let actual = fast.read(index)?;
+            let expected = reference.read(index)?;
+            assert_eq!(actual.pts, expected.pts);
+            for (x, y) in actual.planes.iter().zip(&expected.planes) {
+                for (l, r) in x
+                    .bytes
+                    .chunks(x.stride as usize)
+                    .zip(y.bytes.chunks(y.stride as usize))
+                {
+                    assert!(l[..x.width as usize] == r[..y.width as usize]);
+                }
+            }
+            fast.prime(index + 1);
+            assert_eq!(fast.primed.is_some(), index < end);
+        }
+        Ok(())
+    }
+
     #[test]
     fn rotation_sizes_and_fractional_fps() {
         let i = Info {
