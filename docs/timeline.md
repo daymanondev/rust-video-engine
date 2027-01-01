@@ -15,6 +15,22 @@ The demo uses 300 frames from each of eight different positions in a single clip
 
 For a local, ad hoc signed macOS app, run `scripts/timeline_bundle.sh "$VIDEO_SAMPLE"` with an absolute input filename. Open `Rust Timeline.app` inside `.local/p5-demo/`. Keep the folder together. The app starts paused on `demo.rvt`, a copy of the eight-track grid. Drop `grid-2.rvt` or `grid-4.rvt` onto the window to switch projects. The script accepts a new destination directory as its second argument and refuses to replace an existing directory. The app uses the local FFmpeg libraries. The bundle script also prepares a half-size proxy for the sample.
 
+## Measure playback on a stacked project
+
+The [P5.2 report](p52.md) explains the timings and memory budgets. These opt-in commands write CSV to standard output. Use a stack with every lane visible throughout the measurement.
+
+```sh
+"$engine" timeline demo stack.rvt input.mp4 8 stack
+"$engine" timeline trace stack.rvt ui 150
+"$engine" timeline trace stack.rvt video 150
+"$engine" timeline stages stack.rvt
+"$engine" timeline soak stack.rvt 40
+```
+
+- `trace` runs through the requested timeline index. It mixes audio with silent output and records presentation gaps. The `video` control omits panel drawing but preserves the viewport. Normal preview always draws the panel.
+- `stages` measures 100 offscreen pictures with GPU waits between upload, video and panel passes. It runs without audio.
+- `soak` expects one clip of at least 300 frames per lane starting at zero. It plays 90 intervals per cycle, samples process RSS, splits a clip, toggles mute twice and rejoins the pieces. It checks that the project is unchanged after each cycle and never saves the test edits.
+
 ## Scrub a timeline
 
 Drag the gold **SEEK** ruler above the clips. The editor pauses and requests a preview at the pointer. Dragging on a clip still moves it. Release the ruler to restore the exact source frame. The preview label identifies the use of a proxy. Projects and exports continue to reference the original.
