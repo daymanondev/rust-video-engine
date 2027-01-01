@@ -34,7 +34,12 @@ impl TimelineMix {
         );
         let mut ranges = HashMap::new();
         let mut plan = vec![];
-        for c in project.tracks.iter().flatten().filter(|c| c.gain > 0.) {
+        for c in project
+            .tracks
+            .iter()
+            .flatten()
+            .filter(|c| !c.muted && c.gain > 0.)
+        {
             // Round the relative offset only once so splitting a clip on
             // fractional frame rates cannot introduce a one-sample splice.
             let at = sample(c.at);

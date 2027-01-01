@@ -18,6 +18,8 @@ pub struct Clip {
     pub source: u32,
     pub length: u32,
     pub gain: f32,
+    #[serde(default)]
+    pub muted: bool,
     pub opacity: f32,
     /// Normalized left, top, width and height within the output canvas.
     pub rect: [f32; 4],
@@ -47,6 +49,7 @@ pub struct Project {
 
 #[derive(Clone, Debug)]
 pub enum Edit {
+    ToggleMute,
     Split,
     Join,
     Remove,
@@ -88,6 +91,7 @@ impl Project {
             gain: 1.,
             opacity: 1.,
             rect: [0., 0., 1., 1.],
+            muted: false,
             audio_only: false,
         };
         Ok(Self {
@@ -96,6 +100,23 @@ impl Project {
             rate: info.rate,
             tracks: vec![vec![clip]],
         })
+    }
+    fn grid(count: usize) -> (usize, usize) {
+        let cols = if count == 8 {
+            4
+        } else {
+            (count as f32).sqrt().ceil() as usize
+        };
+        (cols, count.div_ceil(cols))
+    }
+    pub fn grid_rect(count: usize, i: usize) -> [f32; 4] {
+        let (cols, rows) = Self::grid(count);
+        [
+            (i % cols) as f32 / cols as f32,
+            (i / cols) as f32 / rows as f32,
+            1. / cols as f32,
+            1. / rows as f32,
+        ]
     }
     /// Time-shift each independent track. In stack mode, source-over with
     /// opacity 1/n gives each of the first n clips equal weight.
@@ -110,8 +131,10 @@ impl Project {
             length > 0 && template.length >= length && template.length - length >= count as u32 - 1,
             "Source too short for distinct offsets"
         );
-        let cols = (count as f32).sqrt().ceil() as usize;
-        let rows = count.div_ceil(cols);
+        if grid {
+            let (cols, rows) = Self::grid(count);
+            p.size[0] = (p.size[0] * cols as u32 / rows as u32) & !1;
+        }
         p.tracks = (0..count)
             .map(|i| {
                 let mut c = template.clone();
@@ -120,12 +143,7 @@ impl Project {
                     / (count - 1).max(1) as u64) as u32;
                 c.gain = 1. / count as f32;
                 if grid {
-                    c.rect = [
-                        (i % cols) as f32 / cols as f32,
-                        (i / cols) as f32 / rows as f32,
-                        1. / cols as f32,
-                        1. / rows as f32,
-                    ];
+                    c.rect = Self::grid_rect(count, i);
                 } else {
                     c.opacity = 1. / (i + 1) as f32;
                 }
@@ -255,6 +273,10 @@ impl Project {
                 c.gain = gain;
                 track.insert(i, c);
             }
+            Edit::ToggleMute => {
+                c.muted = !c.muted;
+                track.insert(i, c);
+            }
             Edit::Split => {
                 ensure!(frame > c.at, "Split inside a clip");
                 let mut right = c.clone();
@@ -274,6 +296,7 @@ impl Project {
                         && c.rect == right.rect
                         && c.opacity == right.opacity
                         && c.gain == right.gain
+                        && c.muted == right.muted
                         && c.audio_only == right.audio_only,
                     "Join requires adjacent pieces of the same source with matching levels and placement"
                 );
@@ -345,6 +368,7 @@ mod tests {
                 gain: 1.,
                 opacity: 1.,
                 rect: [0., 0., 1., 1.],
+                muted: false,
                 audio_only: false,
             }]],
         }
@@ -370,6 +394,28 @@ mod tests {
         assert!(p.active(2, 15).is_none() && p.active(0, 14).is_none());
         Ok(())
     }
+    #[test]
+    fn mute_keeps_gain_and_prevents_a_lossy_join() -> Result<()> {
+        let mut p = project();
+        p.edit(
+            0,
+            10,
+            Edit::Levels {
+                opacity: 1.,
+                gain: 0.125,
+            },
+        )?;
+        let original = p.clone();
+        p.edit(0, 11, Edit::Split)?;
+        p.edit(0, 11, Edit::ToggleMute)?;
+        assert!(p.active(0, 11).unwrap().muted);
+        assert!(p.edit(0, 10, Edit::Join).is_err());
+        p.edit(0, 11, Edit::ToggleMute)?;
+        p.edit(0, 10, Edit::Join)?;
+        assert_eq!(original, p);
+        Ok(())
+    }
+
     #[test]
     fn invalid_edits_roll_back() -> Result<()> {
         let mut p = project();

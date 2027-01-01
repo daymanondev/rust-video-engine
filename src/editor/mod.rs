@@ -1,0 +1,614 @@
+mod panel;
+use crate::gpu::{self, Gpu};
+use anyhow::{Context, Result, bail, ensure};
+use rust_video_engine::{
+    audio::output::TimelineOutput,
+    timeline::{Clip, Edit, Project, video::Compositor},
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use winit::{
+    application::ApplicationHandler,
+    dpi::LogicalSize,
+    event::{ElementState, MouseButton, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::{KeyCode, PhysicalKey},
+    window::{Window, WindowId},
+};
+
+const HELP: &str =
+    "SPACE PLAY   ARROWS STEP / LANE   X SPLIT   J JOIN   G GRID   DROP MEDIA TO ADD";
+struct Editor {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    video: Compositor,
+    panel: panel::Panel,
+    project: Project,
+    path: PathBuf,
+    audio: Option<TimelineOutput>,
+    start: Option<(u32, Instant)>,
+    prepared: Option<u32>,
+    frame: u32,
+    lane: usize,
+    note: String,
+    mouse: [f32; 2],
+    drag: Option<(usize, u32, u32)>,
+    dirty: bool,
+    smoke: bool,
+    times: Vec<(u32, Instant)>,
+}
+
+impl Editor {
+    fn open(el: &ActiveEventLoop, path: &Path, smoke: bool) -> Result<Self> {
+        let project = Project::open(path)?;
+        let window = Arc::new(
+            el.create_window(
+                Window::default_attributes()
+                    .with_title("Rust Video Engine | Timeline")
+                    .with_inner_size(LogicalSize::new(1000., 820.))
+                    .with_min_inner_size(LogicalSize::new(800., 620.)),
+            )?,
+        );
+        let ins = gpu::instance();
+        let surface = ins.create_surface(window.clone())?;
+        let gpu = Gpu::new(&ins, project.info(), Some(&surface))?;
+        let size = window.inner_size();
+        let mut config = surface
+            .get_default_config(&gpu.adapter, size.width, size.height)
+            .context("Unsupported timeline surface")?;
+        config.format = gpu.format;
+        config.present_mode = wgpu::PresentMode::Fifo;
+        surface.configure(&gpu.device, &config);
+        if smoke {
+            eprintln!(
+                "Window pixels={}x{} scale={}",
+                size.width,
+                size.height,
+                window.scale_factor()
+            );
+        }
+        let panel = panel::Panel::new(&gpu.device, config.format);
+        Ok(Self {
+            window,
+            surface,
+            config,
+            video: Compositor::new(gpu),
+            panel,
+            project,
+            path: path.to_owned(),
+            audio: None,
+            start: None,
+            prepared: None,
+            frame: 0,
+            lane: 0,
+            note: HELP.into(),
+            mouse: [0.; 2],
+            drag: None,
+            dirty: false,
+            smoke,
+            times: vec![],
+        })
+    }
+    fn size(&self) -> [f32; 2] {
+        let scale = self.window.scale_factor() as f32;
+        [
+            self.config.width as f32 / scale,
+            self.config.height as f32 / scale,
+        ]
+    }
+    fn prepare(&mut self, frame: u32) -> Result<()> {
+        if self.prepared != Some(frame) {
+            let count = self.video.prepare(&self.project, frame)?;
+            if self.smoke {
+                ensure!(count == self.project.tracks.len(), "Missing visible lane");
+            }
+            self.prepared = Some(frame);
+        }
+        Ok(())
+    }
+    fn present(&mut self) -> Result<Instant> {
+        self.prepare(self.frame)?;
+        let output = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+                self.surface.configure(&self.video.gpu.device, &self.config);
+                self.surface.get_current_texture()?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let view = output.texture.create_view(&Default::default());
+        let bar =
+            (panel::height(self.project.tracks.len()) * self.window.scale_factor() as f32) as u32;
+        self.video.draw(
+            &view,
+            [
+                self.config.width,
+                self.config.height.saturating_sub(bar).max(1),
+            ],
+            false,
+        )?;
+        self.panel.draw(
+            &self.video.gpu,
+            &view,
+            self.size(),
+            &self.project,
+            panel::Status {
+                lane: self.lane,
+                frame: self.frame,
+                playing: self.start.is_some(),
+                note: &self.note,
+            },
+        );
+        self.window.pre_present_notify();
+        output.present();
+        Ok(Instant::now())
+    }
+
+    fn pause(&mut self) {
+        self.start = None;
+        if let Some(audio) = &self.audio {
+            audio.pause();
+        }
+    }
+    fn toggle(&mut self) -> Result<()> {
+        if self.start.is_some() {
+            self.pause();
+            self.window.request_redraw();
+            return Ok(());
+        }
+        if self.frame + 1 >= self.project.info().frames {
+            self.frame = 0;
+        }
+        if self.audio.is_none() && (self.smoke || std::env::var("RVE_AUDIO").as_deref() != Ok("0"))
+        {
+            self.audio = TimelineOutput::open(&self.project, self.smoke)?;
+        }
+        ensure!(!self.smoke || self.audio.is_some(), "Smoke needs audio");
+        self.prepare(self.frame)?;
+        self.start = Some((self.frame, Instant::now()));
+        let t = self.present()?;
+        self.start = Some((self.frame, t));
+        if let Some(a) = &self.audio {
+            a.play(self.frame);
+        }
+        if self.smoke {
+            self.times.push((self.frame, t));
+        }
+        Ok(())
+    }
+    fn tick(&mut self, el: &ActiveEventLoop) -> Result<()> {
+        el.set_control_flow(ControlFlow::Wait);
+        let Some((first, epoch)) = self.start else {
+            return Ok(());
+        };
+        let info = self.project.info();
+        if self.frame + 1 >= info.frames {
+            ensure!(!self.smoke, "Playback ended before 150 intervals");
+            let end = self.audio.as_ref().and_then(|a| a.origin()).map_or_else(
+                || epoch + Duration::from_secs_f64(f64::from(info.frames - first) / info.fps()),
+                |origin| origin + Duration::from_secs_f64(f64::from(info.frames) / info.fps()),
+            );
+            if Instant::now() < end {
+                el.set_control_flow(ControlFlow::WaitUntil(end));
+                return Ok(());
+            }
+            self.pause();
+            self.window.request_redraw();
+            return Ok(());
+        }
+        let mut next = self.frame + 1;
+        if let Some(a) = &self.audio {
+            ensure!(!a.failed(), "Audio device failed");
+            if let Some(origin) = a.origin() {
+                let elapsed = Instant::now()
+                    .saturating_duration_since(origin)
+                    .as_secs_f64();
+                next = crate::player::next_picture(self.frame, elapsed, info.fps())
+                    .min(info.frames - 1);
+            } else if epoch.elapsed() > Duration::from_secs(1) {
+                bail!("No audio clock");
+            }
+        }
+        self.prepare(next)?;
+        let seconds = |f: u32| Duration::from_secs_f64(f64::from(f) / info.fps());
+        let due = match self.audio.as_ref() {
+            Some(a) => a
+                .origin()
+                .map(|origin| origin + seconds(next))
+                .unwrap_or_else(|| Instant::now() + Duration::from_millis(2)),
+            None => epoch + seconds(next - first),
+        };
+        if Instant::now() < due {
+            el.set_control_flow(ControlFlow::WaitUntil(due));
+            return Ok(());
+        }
+        self.frame = next;
+        let now = self.present()?;
+        if self.smoke {
+            self.times.push((self.frame, now));
+            if self.times.len() == 151 {
+                self.pause();
+                println!("step,frame,gap_ms,skipped");
+                for (i, pair) in self.times.windows(2).enumerate() {
+                    println!(
+                        "{},{},{:.6},{}",
+                        i + 1,
+                        pair[1].0,
+                        (pair[1].1 - pair[0].1).as_secs_f64() * 1000.,
+                        pair[1].0 - pair[0].0 - 1
+                    );
+                }
+                el.exit();
+                return Ok(());
+            }
+        }
+        el.set_control_flow(ControlFlow::Poll);
+        Ok(())
+    }
+
+    fn changed(&mut self) {
+        self.audio = None;
+        self.prepared = None;
+        self.dirty = true;
+        self.note = "UNSAVED   S SAVE   X SPLIT   J JOIN   I / O TRIM   DRAG TO MOVE".into();
+        self.frame = self.frame.min(self.project.info().frames - 1);
+        self.window
+            .set_title("Rust Video Engine | Timeline | Unsaved");
+    }
+    fn edit(&mut self, op: Edit) -> Result<()> {
+        self.project.edit(self.lane, self.frame, op)?;
+        self.changed();
+        Ok(())
+    }
+    fn action(&mut self, index: usize) -> Result<()> {
+        if index == 0 {
+            return self.toggle();
+        }
+        self.pause();
+        if index == 7 {
+            self.project.save(&self.path, true)?;
+            self.dirty = false;
+            self.window.set_title("Rust Video Engine | Timeline");
+            self.note = "SAVED    SPACE PLAY    X SPLIT    J JOIN    G GRID".into();
+            return Ok(());
+        }
+        let clip = self
+            .project
+            .active(self.lane, self.frame)
+            .context("No clip at playhead")?;
+        let skip = self.frame - clip.at;
+        let edit = match index {
+            1 => Edit::Split,
+            2 => Edit::Join,
+            3 => Edit::Trim {
+                skip,
+                length: clip.length - skip,
+            },
+            4 => Edit::Trim {
+                skip: 0,
+                length: skip + 1,
+            },
+            5 => Edit::ToggleMute,
+            6 => Edit::Remove,
+            _ => bail!("Unsupported edit"),
+        };
+        self.edit(edit)
+    }
+    fn pointer(&mut self, pressed: bool) -> Result<()> {
+        let [w, h] = self.size();
+        let top = h - panel::height(self.project.tracks.len());
+        let [x, y] = self.mouse;
+        let frame = (((x - panel::LEFT) / (w - panel::LEFT - panel::RIGHT)).clamp(0., 1.)
+            * self.project.info().frames as f32) as u32;
+        let frame = frame.min(self.project.info().frames - 1);
+        let lane = ((y - top - panel::TOOLS) / panel::ROW) as usize;
+        if pressed {
+            self.drag = None;
+        }
+        if !pressed {
+            if y < top + panel::TOOLS
+                || lane >= self.project.tracks.len()
+                || x < panel::LEFT
+                || x > w - panel::RIGHT
+            {
+                self.drag = None;
+                return Ok(());
+            }
+            if let Some((from, at, grab)) = self.drag.take()
+                && (frame != grab || lane != from)
+            {
+                let pos = frame.saturating_sub(grab - at);
+                let dest = lane.min(self.project.tracks.len() - 1);
+                self.project.edit(
+                    from,
+                    grab,
+                    Edit::Move {
+                        lane: dest,
+                        at: pos,
+                    },
+                )?;
+                self.lane = dest;
+                self.frame = pos;
+                self.changed();
+            }
+        } else if y < top {
+            return self.toggle();
+        } else if y < top + panel::TOOLS {
+            if x >= 12. && x < 12. + panel::BUTTON * panel::BUTTONS.len() as f32 {
+                self.action(((x - 12.) / panel::BUTTON) as usize)?;
+            }
+        } else if lane < self.project.tracks.len() {
+            self.pause();
+            self.lane = lane;
+            if x >= panel::LEFT {
+                self.frame = frame;
+                self.drag = self
+                    .project
+                    .active(lane, frame)
+                    .map(|c| (lane, c.at, frame));
+            }
+        }
+        Ok(())
+    }
+    fn key(&mut self, key: KeyCode) -> Result<()> {
+        use KeyCode::*;
+        if let Some(i) = [Space, KeyX, KeyJ, KeyI, KeyO, KeyM, Delete, KeyS]
+            .iter()
+            .position(|k| *k == key)
+        {
+            return self.action(i);
+        }
+        self.pause();
+        match key {
+            ArrowLeft => self.frame = self.frame.saturating_sub(1),
+            ArrowRight => self.frame = (self.frame + 1).min(self.project.info().frames - 1),
+            Home => self.frame = 0,
+            End => self.frame = self.project.info().frames - 1,
+            ArrowUp => self.lane = self.lane.saturating_sub(1),
+            ArrowDown => self.lane = (self.lane + 1).min(self.project.tracks.len() - 1),
+            Backspace => self.action(6)?,
+            KeyG => {
+                let n = self.project.tracks.len();
+                for (i, t) in self.project.tracks.iter_mut().enumerate() {
+                    for c in t.iter_mut().filter(|c| !c.audio_only) {
+                        c.rect = Project::grid_rect(n, i);
+                        c.opacity = 1.;
+                    }
+                }
+                self.changed();
+            }
+            Minus | Equal | BracketLeft | BracketRight => {
+                let c = self
+                    .project
+                    .active(self.lane, self.frame)
+                    .context("No clip at playhead")?;
+                let mut gain = c.gain;
+                let mut opacity = c.opacity;
+                match key {
+                    Minus => gain -= 0.05,
+                    Equal => gain += 0.05,
+                    BracketLeft => opacity -= 0.05,
+                    _ => opacity += 0.05,
+                }
+                self.edit(Edit::Levels {
+                    gain: gain.clamp(0., 1.),
+                    opacity: opacity.clamp(0., 1.),
+                })?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn drop_media(&mut self, path: &Path) -> Result<()> {
+        self.pause();
+        if path.extension().is_some_and(|e| e == "rvt") {
+            ensure!(!self.dirty, "Save current project before switching");
+            let project = Project::open(path)?;
+            self.video = Compositor::new(self.video.gpu.for_input(project.info()));
+            self.project = project;
+            self.path = path.to_owned();
+            self.frame = 0;
+            self.lane = 0;
+            self.prepared = None;
+            self.audio = None;
+            self.note = HELP.into();
+            return Ok(());
+        }
+        let mut clip = match Project::from_video(path) {
+            Ok(mut p) => p.tracks[0].remove(0),
+            Err(_)
+                if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "wav" | "mp3" | "m4a" | "flac" | "aac"
+                    )
+                }) =>
+            {
+                Clip {
+                    path: path.canonicalize()?,
+                    at: 0,
+                    source: 0,
+                    length: self.project.info().frames - self.frame,
+                    gain: 0.2,
+                    opacity: 0.,
+                    rect: [0., 0., 1., 1.],
+                    muted: false,
+                    audio_only: true,
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        clip.at = self.frame;
+        let lane = self.project.tracks.len();
+        let mut draft = self.project.clone();
+        draft.add(lane, clip)?;
+        rust_video_engine::audio::timeline::TimelineMix::open(&draft, 48000)?;
+        self.project = draft;
+        self.lane = lane;
+        self.changed();
+        Ok(())
+    }
+}
+
+struct App {
+    path: PathBuf,
+    editor: Option<Editor>,
+    failure: Option<anyhow::Error>,
+    smoke: bool,
+    confirming: bool,
+}
+impl App {
+    fn fail(&mut self, el: &ActiveEventLoop, error: anyhow::Error) {
+        self.failure = Some(error);
+        el.exit();
+    }
+}
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.editor.is_some() {
+            return;
+        }
+        match Editor::open(el, &self.path, self.smoke) {
+            Ok(mut e) => {
+                if self.smoke {
+                    if let Err(error) = e.toggle() {
+                        return self.fail(el, error);
+                    }
+                } else {
+                    e.window.request_redraw();
+                }
+                self.editor = Some(e);
+            }
+            Err(error) => self.fail(el, error),
+        }
+    }
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(e) = &mut self.editor else { return };
+        let result = match event {
+            WindowEvent::CloseRequested
+            | WindowEvent::KeyboardInput {
+                event:
+                    winit::event::KeyEvent {
+                        physical_key: PhysicalKey::Code(KeyCode::Escape),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } => {
+                if e.dirty && !self.confirming {
+                    e.pause();
+                    e.note = "UNSAVED CHANGES    S TO SAVE    CLOSE AGAIN TO DISCARD".into();
+                    self.confirming = true;
+                    e.window.request_redraw();
+                } else {
+                    el.exit();
+                }
+                return;
+            }
+            WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+                e.config.width = size.width;
+                e.config.height = size.height;
+                e.surface.configure(&e.video.gpu.device, &e.config);
+                e.window.request_redraw();
+                return;
+            }
+            WindowEvent::RedrawRequested if e.start.is_none() && !e.smoke => {
+                if let Err(err) = e.present() {
+                    self.fail(el, err);
+                }
+                return;
+            }
+            _ if self.smoke => return,
+            WindowEvent::CursorMoved { position, .. } => {
+                e.mouse = position.to_logical::<f32>(e.window.scale_factor()).into();
+                return;
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => e.pointer(state == ElementState::Pressed),
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let PhysicalKey::Code(key) = event.physical_key else {
+                    return;
+                };
+                if event.repeat
+                    && !matches!(
+                        key,
+                        KeyCode::ArrowLeft
+                            | KeyCode::ArrowRight
+                            | KeyCode::ArrowDown
+                            | KeyCode::ArrowUp
+                    )
+                {
+                    return;
+                }
+                e.key(key)
+            }
+            WindowEvent::DroppedFile(path) => e.drop_media(&path),
+            _ => return,
+        };
+        self.confirming = false;
+        if let Err(err) = result {
+            e.pause();
+            e.note = format!("{err}");
+        }
+        e.window.request_redraw();
+    }
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if let Some(e) = &mut self.editor
+            && let Err(err) = e.tick(el)
+        {
+            self.fail(el, err);
+        }
+    }
+}
+
+pub fn run(path: &Path, smoke: bool) -> Result<()> {
+    let mut app = App {
+        path: path.canonicalize()?,
+        editor: None,
+        failure: None,
+        smoke,
+        confirming: false,
+    };
+    EventLoop::new()?.run_app(&mut app)?;
+    if let Some(err) = app.failure {
+        return Err(err);
+    }
+    ensure!(
+        !smoke || app.editor.is_some_and(|e| e.times.len() == 151),
+        "Incomplete timeline smoke run"
+    );
+    Ok(())
+}
+
+pub fn poster(
+    video: &Compositor,
+    view: &wgpu::TextureView,
+    [width, height]: [u32; 2],
+    project: &Project,
+    frame: u32,
+) -> Result<()> {
+    let panel = panel::Panel::new(&video.gpu.device, video.gpu.format);
+    let image_height = height - panel::height(project.tracks.len()) as u32;
+    video.draw(view, [width, image_height], false)?;
+    panel.draw(
+        &video.gpu,
+        view,
+        [width as f32, height as f32],
+        project,
+        panel::Status {
+            frame,
+            lane: 0,
+            playing: false,
+            note: HELP,
+        },
+    );
+    Ok(())
+}

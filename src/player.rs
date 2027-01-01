@@ -38,7 +38,7 @@ fn defer_playback(r: Request, current: u32, playing: bool, pending: bool) -> boo
 
 // Recover small presentation stalls by submitting overdue frames in order.
 // Bound the recovery interval so sustained overload cannot grow an A/V backlog.
-fn next_picture(current: u32, seconds: f64, fps: f64) -> u32 {
+pub(crate) fn next_picture(current: u32, seconds: f64, fps: f64) -> u32 {
     let next = current.saturating_add(1);
     let audio = seconds * fps;
     let lag = audio - f64::from(current);

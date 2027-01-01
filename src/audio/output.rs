@@ -303,6 +303,9 @@ impl TimelineOutput {
             "Expected a stereo float output device"
         );
         let rate = config.sample_rate().0;
+        if silent {
+            eprintln!("Audio rate={rate}");
+        }
         let mix = super::timeline::TimelineMix::open(project, rate)?;
         if mix.is_silent() {
             return Ok(None);

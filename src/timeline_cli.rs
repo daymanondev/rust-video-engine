@@ -27,6 +27,7 @@ pub fn run(args: &[String]) -> Result<()> {
             return Project::demo(Path::new(input), count.parse()?, 300, layout == "grid")?
                 .save(path, false);
         }
+        ("preview" | "smoke", []) => return crate::editor::run(path, cmd == "smoke"),
         ("bench", []) => return benchmark(path),
         _ => {}
     }
@@ -37,7 +38,9 @@ pub fn run(args: &[String]) -> Result<()> {
             return Ok(());
         }
         ("wav", [out]) => return TimelineMix::open(&p, EXPORT_RATE)?.export(Path::new(out)),
-        ("frame", [frame, out]) => return snapshot(&p, frame.parse()?, Path::new(out)),
+        ("frame" | "poster", [frame, out]) => {
+            return snapshot(&p, frame.parse()?, Path::new(out), cmd == "poster");
+        }
         ("add" | "audio", [input, dest, at, source, length]) => {
             let audio_only = cmd == "audio";
             let lane = lane(dest)?;
@@ -59,6 +62,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     rect: [0., 0., 1., 1.],
                     opacity: if audio_only { 0. } else { 1. },
                     gain: 1.,
+                    muted: false,
                     audio_only,
                 },
             )?;
@@ -68,6 +72,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         (action, [track, frame, params @ ..]) => {
             let edit = match (action, params) {
+                ("mute", []) => Edit::ToggleMute,
                 ("split", []) => Edit::Split,
                 ("join", []) => Edit::Join,
                 ("remove", []) => Edit::Remove,
@@ -94,18 +99,24 @@ pub fn run(args: &[String]) -> Result<()> {
     p.save(path, true)
 }
 
-fn snapshot(p: &Project, frame: u32, path: &Path) -> Result<()> {
+fn snapshot(p: &Project, frame: u32, path: &Path, poster: bool) -> Result<()> {
     ensure!(
         path.extension().is_some_and(|s| s == "png"),
         "Expected a .png file"
     );
     let gpu = gpu::Gpu::new(&gpu::instance(), p.info(), None)?;
-    let target = gpu.target(0);
+    let size = if poster { [1000, 820] } else { p.size };
+    let target = gpu.target_size(size);
     let mut renderer = Compositor::new(gpu);
     renderer.prepare(p, frame)?;
-    renderer.draw(&target.create_view(&Default::default()), p.size, true)?;
+    let view = target.create_view(&Default::default());
+    if poster {
+        crate::editor::poster(&renderer, &view, size, p, frame)?;
+    } else {
+        renderer.draw(&view, p.size, true)?;
+    }
     let bytes = renderer.gpu.readback(&target)?;
-    let mut encoder = png::Encoder::new(std::fs::File::create_new(path)?, p.size[0], p.size[1]);
+    let mut encoder = png::Encoder::new(std::fs::File::create_new(path)?, size[0], size[1]);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header()?;

@@ -1,5 +1,6 @@
 mod bench;
 mod controls;
+mod editor;
 mod timeline_cli;
 use rust_video_engine::{decode, gpu};
 mod player;
@@ -25,6 +26,13 @@ fn main() -> Result<()> {
             Path::new(out),
             [voice.parse()?, music.parse()?],
         ),
+        [] if std::env::current_exe()?
+            .file_name()
+            .is_some_and(|n| n == "RustTimeline") =>
+        {
+            let path = std::env::current_exe()?.with_file_name("../../../demo.rvt");
+            editor::run(&path, false)
+        }
         [] => {
             let sample = std::env::current_exe()?.with_file_name("../Resources/sample.mp4");
             anyhow::ensure!(

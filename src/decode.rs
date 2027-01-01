@@ -152,12 +152,14 @@ impl Decoder {
 
     pub(crate) fn open_layer(path: &Path, lanes: usize) -> Result<Self> {
         let cpus = std::thread::available_parallelism().map_or(4, usize::from);
-        Self::open_impl(
+        let mut d = Self::open_impl(
             path,
             Backend::from_env()?,
             false,
             (cpus / lanes.max(1)).clamp(1, 4) as i32,
-        )
+        )?;
+        d.forward_window = 12;
+        Ok(d)
     }
 
     fn open_impl(path: &Path, backend: Backend, tune: bool, threads: i32) -> Result<Self> {

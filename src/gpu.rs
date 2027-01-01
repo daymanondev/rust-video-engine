@@ -261,7 +261,9 @@ impl Gpu {
         self.info.size(0)
     }
     pub fn target(&self, turn: u32) -> Texture {
-        let [w, h] = self.info.size(turn);
+        self.target_size(self.info.size(turn))
+    }
+    pub fn target_size(&self, [w, h]: [u32; 2]) -> Texture {
         texture(
             &self.device,
             w,
