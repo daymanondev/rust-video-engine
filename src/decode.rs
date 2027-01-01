@@ -76,7 +76,17 @@ unsafe extern "C" fn choose_vt(
     AV_PIX_FMT_NONE
 }
 
+// A frame-threaded decoder keeps extra decoded frames alive. Limit the
+// increase to the measured 1080p H.264 case and reserve two logical CPUs.
+fn interactive_threads(cpus: usize, width: i32, height: i32, h264: bool) -> i32 {
+    if !h264 || width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 1920 * 1080 {
+        return 4;
+    }
+    cpus.saturating_sub(2).clamp(4, 12) as i32
+}
+
 pub struct Decoder {
+    forward_window: u32,
     backend: Backend,
     mapped: *mut AVFrame,
     chroma: [Vec<u8>; 2],
@@ -127,9 +137,23 @@ impl Decoder {
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with(path, Backend::from_env()?)
     }
+    /// Software originals can use additional frame threads for random access.
+    /// Proxies, prepared copies and validation decoders keep the baseline policy.
+    pub fn open_interactive(path: &Path) -> Result<Self> {
+        let backend = Backend::from_env()?;
+        let tune =
+            backend == Backend::Software && std::env::var("RVE_FAST_SEEK").as_deref() != Ok("0");
+        Self::open_impl(path, backend, tune)
+    }
+
     pub fn open_with(path: &Path, backend: Backend) -> Result<Self> {
+        Self::open_impl(path, backend, false)
+    }
+
+    fn open_impl(path: &Path, backend: Backend, tune: bool) -> Result<Self> {
         let name = CString::new(path.canonicalize()?.as_os_str().as_encoded_bytes())?;
         let mut d = Self {
+            forward_window: 0,
             backend,
             mapped: null_mut(),
             chroma: Default::default(),
@@ -182,6 +206,20 @@ impl Decoder {
             ensure!(!d.codec.is_null(), "Cannot allocate decoder");
             check(avcodec_parameters_to_context(d.codec, (*s).codecpar))?;
             (*d.codec).thread_count = 4;
+            if tune {
+                let cpus = std::thread::available_parallelism().map_or(4, usize::from);
+                let h264 = (*d.codec).codec_id == AVCodecID::AV_CODEC_ID_H264;
+                (*d.codec).thread_count =
+                    interactive_threads(cpus, (*d.codec).width, (*d.codec).height, h264);
+                if h264 {
+                    d.forward_window = 12;
+                }
+                eprintln!(
+                    "Interactive decoder threads={} forward_window={}",
+                    (*d.codec).thread_count,
+                    d.forward_window
+                );
+            }
             if backend == Backend::VideoToolbox {
                 check(av_hwdevice_ctx_create(
                     &mut (*d.codec).hw_device_ctx,
@@ -338,7 +376,12 @@ impl Decoder {
                 AVRational { num: den, den: num },
                 self.time_base,
             );
-            if self.next != Some(index) {
+            // Drain a nearby forward target in presentation order, even
+            // across B-frame reordering. Never skip reconstruction or PTS checks.
+            if !self
+                .next
+                .is_some_and(|next| index >= next && index - next <= self.forward_window)
+            {
                 check(av_seek_frame(
                     self.format,
                     self.stream,
@@ -415,6 +458,41 @@ mod tests {
         assert_eq!(i.size(1), [1080, 1920]);
         assert_eq!(i.size(2), [1920, 1080]);
         assert!((i.fps() - 29.97003).abs() < 0.00001);
+    }
+
+    #[test]
+    fn original_threads_respect_codec_resolution_and_cpu_budget() {
+        assert_eq!(interactive_threads(14, 1080, 1920, true), 12);
+        assert_eq!(interactive_threads(8, 1920, 1080, true), 6);
+        assert_eq!(interactive_threads(2, 1080, 1920, true), 4);
+        assert_eq!(interactive_threads(24, 2160, 3840, true), 4);
+        assert_eq!(interactive_threads(24, 1920, 1080, false), 4);
+    }
+
+    #[test]
+    #[ignore = "set VIDEO_SAMPLE to the 3305-frame clip"]
+    fn forward_and_distant_seeks_match_every_visible_byte() -> Result<()> {
+        let path = std::env::var("VIDEO_SAMPLE")?;
+        let path = Path::new(&path);
+        let mut tuned = Decoder::open_impl(path, Backend::Software, true)?;
+        let mut reference = Decoder::open_with(path, Backend::Software)?;
+        for i in [
+            0, 3, 16, 30, 159, 168, 169, 180, 1985, 1986, 1988, 1985, 3300, 3304, 0, 3304,
+        ] {
+            let a = tuned.read(i)?;
+            let b = reference.read(i)?;
+            assert_eq!(a.pts, b.pts);
+            for (u, v) in a.planes.iter().zip(&b.planes) {
+                for (x, y) in u
+                    .bytes
+                    .chunks(u.stride as usize)
+                    .zip(v.bytes.chunks(v.stride as usize))
+                {
+                    assert!(x[..u.width as usize] == y[..v.width as usize], "frame {i}");
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

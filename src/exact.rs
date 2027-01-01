@@ -153,7 +153,7 @@ pub fn open_source(path: &Path) -> Result<(Decoder, bool)> {
             Err(e) => eprintln!("Using original after edit media check failed: {e}"),
         }
     }
-    Ok((Decoder::open(path)?, false))
+    Ok((Decoder::open_interactive(path)?, false))
 }
 
 #[cfg(test)]

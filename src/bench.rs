@@ -420,7 +420,7 @@ pub fn regions(path: &Path, dir: &Path, mode: &str) -> Result<()> {
             ensure!(used, "Expected verified all-intra media");
             dec
         }
-        "original" | "adaptive" => Decoder::open(path)?,
+        "original" | "adaptive" => Decoder::open_interactive(path)?,
         _ => anyhow::bail!("Expected original, adaptive or prepared"),
     };
     let open_ms = opened.elapsed().as_secs_f64() * 1000.;
