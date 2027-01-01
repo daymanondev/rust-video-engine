@@ -25,11 +25,13 @@ The [P5.2 report](p52.md) explains the timings and memory budgets. These opt-in 
 "$engine" timeline trace stack.rvt video 150
 "$engine" timeline stages stack.rvt
 "$engine" timeline soak stack.rvt 40
+"$engine" timeline resume stack.rvt 0 5
 ```
 
 - `trace` runs through the requested timeline index. It mixes audio with silent output and records presentation gaps. The `video` control omits panel drawing but preserves the viewport. Normal preview always draws the panel.
 - `stages` measures 100 offscreen pictures with GPU waits between upload, video and panel passes. It runs without audio.
 - `soak` expects one clip of at least 300 frames per lane starting at zero. It plays 90 intervals per cycle, samples process RSS, splits a clip, toggles mute twice and rejoins the pieces. It checks that the project is unchanged after each cycle and never saves the test edits.
+- `resume` takes a delay in milliseconds and a visit count. It times a settled seek to frame 170, the next Play action and 15 subsequent presentations. It requires the same project layout as `soak`. See [P5.3](p53.md) for the first-use and repeat timings, extra decoder memory and UHD60 results.
 
 ## Scrub a timeline
 
