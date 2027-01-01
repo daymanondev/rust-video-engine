@@ -1,6 +1,7 @@
 mod diagnostics;
 pub use diagnostics::stages;
 mod panel;
+mod replay;
 use diagnostics::{Mode, Trace};
 pub(crate) mod scrub;
 mod typeface;
@@ -37,6 +38,9 @@ struct Editor {
     start: Option<(u32, Instant)>,
     prepared: Option<u32>,
     paused_cost: Duration,
+    replay: Option<replay::Replay>,
+    replaying: bool,
+    restored: u32,
     frame: u32,
     lane: usize,
     note: String,
@@ -72,6 +76,13 @@ impl Editor {
             .get_default_config(&gpu.adapter, size.width, size.height)
             .context("Unsupported timeline surface")?;
         config.format = gpu.format;
+        if surface
+            .get_capabilities(&gpu.adapter)
+            .usages
+            .contains(replay::COPIES)
+        {
+            config.usage |= replay::COPIES;
+        }
         config.present_mode = wgpu::PresentMode::Fifo;
         surface.configure(&gpu.device, &config);
         if smoke {
@@ -99,6 +110,9 @@ impl Editor {
             start: None,
             prepared: None,
             paused_cost: Duration::ZERO,
+            replay: None,
+            replaying: false,
+            restored: 0,
             frame: 0,
             lane: 0,
             note: HELP.into(),
@@ -118,7 +132,24 @@ impl Editor {
             self.config.height as f32 / scale,
         ]
     }
+    fn viewport(&self) -> [u32; 2] {
+        let bar =
+            (panel::height(self.project.tracks.len()) * self.window.scale_factor() as f32) as u32;
+        [
+            self.config.width,
+            self.config.height.saturating_sub(bar).max(1),
+        ]
+    }
+
     fn prepare(&mut self, frame: u32) -> Result<()> {
+        if self.replaying
+            && self
+                .replay
+                .as_ref()
+                .is_some_and(|r| r.picture(frame).is_some())
+        {
+            return Ok(());
+        }
         if self.prepared != Some(frame) {
             let start = Instant::now();
             let count = if self.start.is_some() {
@@ -164,16 +195,22 @@ impl Editor {
         };
         let view = output.texture.create_view(&Default::default());
         let draw = self.video.measure.then(Instant::now);
-        let bar =
-            (panel::height(self.project.tracks.len()) * self.window.scale_factor() as f32) as u32;
-        video.draw(
-            &view,
-            [
-                self.config.width,
-                self.config.height.saturating_sub(bar).max(1),
-            ],
-            false,
-        )?;
+        let size = self.viewport();
+        let replay = self
+            .replay
+            .as_mut()
+            .filter(|_| self.replaying && self.scrub.is_none());
+        if replay
+            .as_ref()
+            .is_some_and(|r| r.restore(&video.gpu, &output.texture, shown))
+        {
+            self.restored += 1;
+        } else {
+            video.draw(&view, size, false)?;
+            if let Some(cache) = replay {
+                cache.record(&video.gpu, &output.texture, shown);
+            }
+        }
         let panel = self.video.measure.then(Instant::now);
         if self.mode.panel() {
             self.panel.draw(
@@ -200,6 +237,11 @@ impl Editor {
     }
 
     fn pause(&mut self) {
+        self.replaying = false;
+        if self.start.is_some() && matches!(self.mode, Mode::Resume { .. } | Mode::Soak(_)) {
+            eprintln!("Rendered replay frames={}", self.restored);
+        }
+        self.restored = 0;
         self.start = None;
         if let Some(audio) = &self.audio {
             audio.pause();
@@ -228,9 +270,26 @@ impl Editor {
         if let Some(a) = &self.audio {
             a.play(self.frame);
         }
-        // Keep the last costly start across cheap seeks and normal pauses.
-        if self.paused_cost >= Duration::from_secs_f64(1. / self.project.info().fps()) {
-            self.video.remember_start(&self.project, self.frame);
+        let viewport = self.viewport();
+        if let Some(saved) = &self.replay
+            && saved.matches(&self.project, viewport, self.frame)
+        {
+            self.replaying = true;
+            if saved.last() > self.frame {
+                self.video.catch_up(&self.project, saved.last())?;
+            }
+        } else if self.paused_cost >= Duration::from_secs_f64(1. / self.project.info().fps()) {
+            self.replay = self
+                .config
+                .usage
+                .contains(replay::COPIES)
+                .then(|| replay::Replay::new(&self.project, self.frame, viewport))
+                .flatten()
+                .filter(|_| self.video.use_rendered_replay());
+            self.replaying = self.replay.is_some();
+            if !self.replaying {
+                self.video.remember_start(&self.project, self.frame);
+            }
         }
         self.paused_cost = Duration::ZERO;
         if self.smoke {
@@ -545,6 +604,7 @@ impl Editor {
         if path.extension().is_some_and(|e| e == "rvt") {
             ensure!(!self.dirty, "Save current project before switching");
             let project = Project::open(path)?;
+            self.replay = None;
             self.video = Compositor::new(self.video.gpu.for_input(project.info()));
             self.project = project;
             self.path = path.to_owned();
@@ -649,11 +709,15 @@ impl ApplicationHandler for App {
                 return;
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                e.replaying = false;
+                e.replay = None;
                 e.panel.rescale(&e.video.gpu, scale_factor);
                 e.window.request_redraw();
                 return;
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+                e.replaying = false;
+                e.replay = None;
                 e.config.width = size.width;
                 e.config.height = size.height;
                 e.surface.configure(&e.video.gpu.device, &e.config);
