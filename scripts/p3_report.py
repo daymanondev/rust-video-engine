@@ -55,17 +55,17 @@ def table(head, rows):
 
 edit = []
 for mode, name in zip(("seek", "drag", "release", "direct", "cache"),
-                      ("P2 · Tua xa trên bản gốc", "P3 · Kéo bằng proxy", "P3 · Thả về bản gốc",
-                       "Tua gần · Tắt cache", "Tua gần · Bật cache")):
+                      ("P2 · Original seek", "P3 · Drag with proxy", "P3 · Release to original",
+                       "Local steps · Cache off", "Local steps · Cache on")):
     mid, high, late, hits = measure("base" if mode == "seek" else "interaction", mode)
     edit.append([name, f"{mid:.2f}", f"{high:.2f}", late, hits])
     print(name, mid, high, late, hits)
 
 bars = ""
-for title, a, b in [("Kéo xa", 0, 1), ("Tua qua lại", 3, 4)]:
+for title, a, b in [("Scrubbing", 0, 1), ("Repeated steps", 3, 4)]:
     old, new = float(edit[a][2]), float(edit[b][2])
     bars += f"<article><strong>{title}</strong><b>{old/new:.1f}×</b>"
-    for cls, label, v in [("old", "Trước", old), ("new", "Sau", new)]:
+    for cls, label, v in [("old", "Before", old), ("new", "After", new)]:
         bars += f'<div class="bar">{label}<i class="{cls}" style="width:{100*v/max(old,new)}%"></i>{v:.2f} ms</div>'
     bars += "</article>"
 
@@ -103,7 +103,7 @@ for g, size in [("gpu", "1080 × 1920"), ("gpu4k", "2160 × 3840")]:
     gpu.append(f"{size} · p50 {mid:.3f} ms · p95 {high:.3f} ms")
     print(gpu[-1])
 
-html = """<!doctype html><html lang="vi"><meta charset="utf-8">
+html = """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>P3 · Rust Video Engine</title>
 <style>
@@ -118,25 +118,19 @@ td,th{text-align:right;padding:9px;border-bottom:1px solid #ecf0f4}th{color:#537
 </style><header>RUST VIDEO ENGINE &nbsp; / &nbsp; P3</header>
 """
 html += f"""
-<h1>Kéo thanh thời gian và xem lại từng khung hình</h1>
-<p>H.264 · 1080 × 1920 · 30 fps · 3.305 khung hình. Trung vị của ba lượt đo tại máy.
-Mỗi thanh biểu diễn độ trễ p95. Trong 100 yêu cầu, 95 yêu cầu hoàn tất trong thời gian này hoặc nhanh hơn.</p>
+<h1>Scrubbing and frame stepping</h1>
+<p>H.264 · 1080 × 1920 · 30 fps · 3,305 frames. Each bar shows the median p95 latency from three runs. 95 of 100 requests finished within that time in the median run.</p>
 <section>{bars}</section>
-<h2>Phản hồi của engine · mili giây</h2>
-{table(["Thao tác","p50","p95","> 33,33 ms / 100","Lấy từ cache / 100"],edit)}
-<p>Đo từ lúc đọc đến khi Metal hoàn tất vẽ ở kích thước gốc, chưa tính hàng đợi giao diện và màn hình.
-Khi kéo dùng proxy 540 × 960 với tối đa 15 hình giữa các khung hình khóa. Khi thả, giải mã đúng hình gốc tại cùng vị trí.
-Tua gần gồm bốn lượt, mỗi lượt tiến 15 rồi lùi 10 hình, không đọc trước khi rảnh. Kiểm tra thời điểm và mẫu điểm ảnh trên cả ba kênh YUV.</p>
-<h2>Phát trong cửa sổ macOS</h2>
-{table(["Phiên bản","fps","p95 giữa hai lần gửi (ms)","> 50 ms / 450","CPU (s)","RSS đỉnh (MiB)"],players)}
-<p>Mỗi lượt phát 151 hình, xoay hai lần rồi tua đến hình 1985. Đếm tổng khoảng cách quá 50 ms trong ba lượt gửi hình.
-Số này không đo được số hình màn hình thực sự bỏ qua. Bộ nhớ gồm cả bộ giải mã và cache.</p>
-<h2>Giải mã trực tiếp · CPU và VideoToolbox (VT)</h2>
-{table(["Nguồn","Phát p50 (ms)","Phát p95 (ms)","> 33,33 ms","Tua p95 (ms)","CPU (s)","RSS đỉnh (MiB)"],decoders)}
-<p>HEVC 4K là 12 giây đầu phóng lớn và mã hóa lại. Mỗi lượt đo phát tuần tự còn 3.275 hình H.264 hoặc 330 hình HEVC sau khi làm nóng.
-CPU là tổng giây xử lý của tiến trình ở chế độ người dùng và hệ thống cho cả phát, xoay và tua. RSS là bộ nhớ thường trú tối đa của tiến trình.
-Đường VT vẫn chuyển dữ liệu qua CPU trước khi tải lên GPU.</p>
-<h2>Thời gian GPU vẽ riêng một khung hình</h2><p>{'<br>'.join(gpu)}</p>
-<p>Đo bằng dấu thời gian Metal trên khung hình đầu đã có trong bộ nhớ GPU. Mỗi lượt đo 100 lần sau 10 lần làm nóng. Không gồm giải mã, tải dữ liệu hay hiển thị.</p>
+<h2>Request latency in milliseconds</h2>
+{table(["Operation","p50","p95","> 33.33 ms / 100","Cache hits / 100"],edit)}
+<p>Timing ends at Metal completion on a full-size target. Dragging uses a 540 × 960 proxy with a 15-frame GOP. Release requests the original frame. Local steps repeat four cycles of 15 forward and 10 backward steps with idle prefetch disabled. Timestamps and sampled YUV pixels are checked separately.</p>
+<h2>Windowed playback on macOS</h2>
+{table(["Version","fps","Gap p95 (ms)","> 50 ms / 450","CPU (s)","Peak RSS (MiB)"],players)}
+<p>Each run presents 151 frames with two rotations and seeks to frame 1985. Long gaps count presentation intervals across three runs. Physical display drops are unknown.</p>
+<h2>Software and VideoToolbox (VT) decoding</h2>
+{table(["Input","Linear p50 (ms)","Linear p95 (ms)","> 33.33 ms","Seek p95 (ms)","CPU (s)","Peak RSS (MiB)"],decoders)}
+<p>The 4K HEVC input is an upscale of the first 12 seconds. Sequential tests cover 3,275 H.264 or 330 HEVC frames after warmup. CPU time includes user and system time for playback, rotation and seeking. P3 maps VT frames to the CPU before upload.</p>
+<h2>Isolated GPU render time</h2><p>{'<br>'.join(gpu)}</p>
+<p>Metal timestamps cover one preloaded frame drawn 100 times after 10 warmups. They exclude decoding, uploads and presentation.</p>
 </html>"""
 (root / "index.html").write_text(html, encoding="utf-8")

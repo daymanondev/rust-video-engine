@@ -4,7 +4,7 @@ from statistics import median
 from math import ceil
 import csv,json,re,sys
 out = Path(sys.argv[1] if len(sys.argv)>1 else "bench")
-def vi(x): return f"{x:.2f}".replace(".", ",")
+def fmt(x): return f"{x:.2f}"
 def p(rows,q):
     values=sorted(float(r["total_ms"]) for r in rows)
     return values[ceil(len(values)*q)-1]
@@ -31,10 +31,10 @@ assert all([a[0] for a in s]==[b[0] for b in series["source"][0]] for runs in se
 speed=stats["source"]["seek"][1]/stats["proxy"]["seek"][1]
 fps=re.search(r"fps=([0-9.]+)",(out/"bundle-check.txt").read_text())[1]
 table=""
-for k,title in [('linear','Đọc tuần tự'),('rotate90','Xoay 90°'),('seek','Tua xa')]:
-    table+="<tr><th>"+title+"</th>"+''.join(f'<td>{vi(v)}</td>' for s in stats.values() for v in s[k])+"</tr>"
-html="""<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Rust Video Engine · Đo trên Apple M4 Pro</title>
+for k,title in [('linear','Sequential read'),('rotate90','90° rotation'),('seek','Random seek')]:
+    table+="<tr><th>"+title+"</th>"+''.join(f'<td>{fmt(v)}</td>' for s in stats.values() for v in s[k])+"</tr>"
+html="""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rust Video Engine · Apple M4 Pro benchmark</title>
 <style>
 *{box-sizing:border-box}body{margin:auto;max-width:1060px;padding:32px 24px 55px;background:#101417;color:#f1f4f5;font:16px/1.52 -apple-system,BlinkMacSystemFont,Arial,sans-serif;font-variant-numeric:tabular-nums}
 header,.row,.legend{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}
@@ -45,34 +45,34 @@ select{color:white;border-radius:8px;border:1px solid #627479;background:#213036
 </style>
 <header><strong>RUST VIDEO ENGINE</strong><small>Apple M4 Pro · macOS 27.2 · FFmpeg 8.1.1 · wgpu / Metal</small></header>
 <div class="grid"><div>
-<h1>Proxy giảm độ trễ tua từ <span class="gold">@SRC ms</span> xuống <span class="teal">@PROXY ms</span></h1>
-<p>Độ trễ p95 giảm khoảng @SPEED lần. Bản gốc phát ở khoảng 30 hình/giây trong lần thử cửa sổ 5 giây. Dùng proxy khi kéo để tìm đoạn, dùng bản gốc để xem chi tiết.</p>
-<small>H.264 · 1080 × 1920 · 30 fps · 3.305 hình · 110,17 giây</small>
-</div><div><video controls muted playsinline preload="metadata" src="demo.mp4"></video><small>0–3 s bản gốc · 3–6 s xoay 90° · 6–9 s tua đến hình 1.985</small></div></div>
-<section><div class="row"><h2>Độ trễ tại 100 vị trí tua</h2><select id="run" aria-label="Chọn lượt đo"><option value="0">Lượt 1</option><option value="1">Lượt 2</option><option value="2">Lượt 3</option></select></div>
-<div class="legend"><span class="gold">● Gốc 1080 × 1920</span><span class="teal">● Proxy 540 × 960</span></div>
-<svg viewBox="0 0 900 225" id="chart" role="img" aria-label="Thời gian từng lượt tua tính bằng mili giây"></svg>
-<input type="range" min="0" max="99" value="0" aria-label="Thứ tự lần tua" id="seek"><output id="point"></output>
-<small>Kéo để xem từng lần đo. Khoảng 33,33 ms tương ứng thời lượng một khung hình ở 30 fps.</small></section>
-<section><h2>Độ trễ xử lý một hình (ms)</h2><table><thead><tr><th></th><th colspan="2" class="gold">Bản gốc</th><th colspan="2" class="teal">Proxy</th></tr><tr><th>Tác vụ</th><th>p50</th><th>p95</th><th>p50</th><th>p95</th></tr></thead><tbody>@TABLE</tbody></table>
-<p>p50 là trung vị. p95 là mốc mà 95% số đo không vượt quá. Mỗi ô lấy trung vị của ba lượt. Mỗi lượt đo 3.275 khung tuần tự cho mỗi góc sau 30 khung làm nóng, rồi 100 lần tua sau 5 lượt làm nóng.</p>
-<p>Đo từ khi yêu cầu hình đến khi GPU hoàn tất, gồm giải mã CPU 4 luồng, tải YUV lên GPU, chuyển màu BT.709 và vẽ. Không tính giao diện, đọc ngược từ GPU, âm thanh hoặc mã hóa. Mức bộ nhớ đỉnh do macOS ghi nhận, lấy trung vị ba lượt, là @M1 MiB cho gốc và @M2 MiB cho proxy.</p>
-<p>Cửa sổ macOS gọi present ở @FPS hình/giây qua 150 khoảng thời gian. Số đo này chưa xác nhận số khung màn hình thực sự hiển thị. Hai bản có độ phân giải, khoảng cách khung khóa, bitrate và luồng tiếng khác nhau.</p>
-<small>Kiểm tra PTS và mẫu pixel Y, U, V khớp với giải mã tuần tự ở cả 105 đích mỗi lượt. Kiểm tra xoay từng pixel tại 6 khung hình, mỗi khung ở 4 góc.</small>
+<h1>Proxy seek latency fell from <span class="gold">@SRC ms</span> to <span class="teal">@PROXY ms</span></h1>
+<p>The original took @SPEED times as long to seek at p95. Use the proxy while dragging and the original to inspect details.</p>
+<small>H.264 · 1080 × 1920 · 30 fps · 3,305 frames · 110.17 seconds</small>
+</div><div><video controls muted playsinline preload="metadata" src="demo.mp4"></video><small>0–3 s original · 3–6 s rotated 90° · 6–9 s from frame 1985</small></div></div>
+<section><div class="row"><h2>Latency across 100 seeks</h2><select id="run" aria-label="Select run"><option value="0">Run 1</option><option value="1">Run 2</option><option value="2">Run 3</option></select></div>
+<div class="legend"><span class="gold">● Source 1080 × 1920</span><span class="teal">● Proxy 540 × 960</span></div>
+<svg viewBox="0 0 900 225" id="chart" role="img" aria-label="Seek latency in milliseconds"></svg>
+<input type="range" min="0" max="99" value="0" aria-label="Seek number" id="seek"><output id="point"></output>
+<small>Drag to inspect each seek. One frame at 30 fps takes 33.33 ms.</small></section>
+<section><h2>Frame latency (ms)</h2><table><thead><tr><th></th><th colspan="2" class="gold">Source</th><th colspan="2" class="teal">Proxy</th></tr><tr><th>Operation</th><th>p50</th><th>p95</th><th>p50</th><th>p95</th></tr></thead><tbody>@TABLE</tbody></table>
+<p>Each cell shows the median of three per-run percentiles. Each run includes 3,275 sequential frames per orientation after 30 warmups and 100 seeks after five warmups.</p>
+<p>Timing includes four-thread CPU decoding, YUV uploads, BT.709 conversion and rendering through GPU completion. It excludes UI, readback, audio and encoding. Median peak memory footprint was @M1 MiB for the original and @M2 MiB for the proxy.</p>
+<p>The window submitted @FPS frames per second over 150 intervals. Display scan-out was not measured. The two files differ in resolution, keyframe interval, bitrate and audio.</p>
+<small>All 105 seeks per run matched timestamps and sampled YUV values from sequential decoding. Rotation checks cover six frames at four orientations.</small>
 </section>
-<footer>Dữ liệu gốc · @FILES <a href="bundle-check.txt">Cửa sổ</a></footer>
+<footer>Raw data · @FILES <a href="bundle-check.txt">Window log</a></footer>
 <script>
-const data=@JSON,el=id=>document.getElementById(id),fmt=n=>n.toFixed(2).replace('.',',');
+const data=@JSON,el=id=>document.getElementById(id),fmt=n=>n.toFixed(2);
 function render(){
  const run=+el('run').value,idx=+el('seek').value,src=data.source[run],proxy=data.proxy[run],X=i=>79+i*8.1,Y=ms=>201-ms*.59;
- let lines=[0,33.33,100,200,300].map(n=>'<path d="M79 '+Y(n)+'H881" stroke="'+(n==33.33?'#809397':'#384951')+'" stroke-dasharray="4 3"/><text x="69" y="'+(Y(n)+4)+'" text-anchor="end">'+(n==33.33?'33,33':n)+'</text>').join('');
+ let lines=[0,33.33,100,200,300].map(n=>'<path d="M79 '+Y(n)+'H881" stroke="'+(n==33.33?'#809397':'#384951')+'" stroke-dasharray="4 3"/><text x="69" y="'+(Y(n)+4)+'" text-anchor="end">'+(n==33.33?'33.33':n)+'</text>').join('');
  lines+='<text x="12" y="13">ms</text><path d="M'+X(idx)+' 15V201" stroke="#97a3a9"/>';
  for(const [arr,color] of [[src,'#ffca65'],[proxy,'#63e4cd']]){
  lines+='<polyline fill="none" stroke-width="2" stroke="'+color+'" points="'+arr.map((p,i)=>X(i)+','+Y(p[1])).join(' ')+'"/><circle cx="'+X(idx)+'" cy="'+Y(arr[idx][1])+'" r="5" fill="'+color+'"/>';}
- el('chart').innerHTML=lines;el('point').textContent='Lần '+(idx+1)+' · Hình '+src[idx][0]+' · Gốc '+fmt(src[idx][1])+' ms · Proxy '+fmt(proxy[idx][1])+' ms';
+ el('chart').innerHTML=lines;el('point').textContent='Seek '+(idx+1)+' · Frame '+src[idx][0]+' · Source '+fmt(src[idx][1])+' ms · Proxy '+fmt(proxy[idx][1])+' ms';
 }
 el('run').onchange=el('seek').oninput=render;render();
 </script></html>"""
-for k,v in {'SRC':vi(stats['source']['seek'][1]),'PROXY':vi(stats['proxy']['seek'][1]),'SPEED':f"{speed:.1f}".replace('.',','),'M1':stats['source']['memory'],'M2':stats['proxy']['memory'],'FPS':fps.replace('.',','),'TABLE':table,'FILES':' '.join(f'<a href="{s}-{i}/samples.csv">{label} {i}</a>' for s,label in [('source','Gốc'),('proxy','Proxy')] for i in range(1,4)),'JSON':json.dumps(series)}.items():
+for k,v in {'SRC':fmt(stats['source']['seek'][1]),'PROXY':fmt(stats['proxy']['seek'][1]),'SPEED':f"{speed:.1f}",'M1':stats['source']['memory'],'M2':stats['proxy']['memory'],'FPS':fps,'TABLE':table,'FILES':' '.join(f'<a href="{s}-{i}/samples.csv">{label} {i}</a>' for s,label in [('source','Source'),('proxy','Proxy')] for i in range(1,4)),'JSON':json.dumps(series)}.items():
     html=html.replace('@'+k,str(v))
 (out/'index.html').write_text(html)
