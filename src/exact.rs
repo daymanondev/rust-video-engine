@@ -64,6 +64,14 @@ fn validate(source: &Path, copy: &Path) -> Result<u32> {
 }
 
 pub fn prepare(path: &Path) -> Result<()> {
+    encode(path, "1")
+}
+
+pub fn prepare_compact(path: &Path) -> Result<()> {
+    encode(path, "8")
+}
+
+fn encode(path: &Path, gop: &str) -> Result<()> {
     let dir = directory(path);
     ensure!(!dir.try_exists()?, "Edit directory already exists");
     let tmp = dir.with_extension(format!("rve-{}.tmp", std::process::id()));
@@ -85,7 +93,7 @@ pub fn prepare(path: &Path) -> Result<()> {
                 "-qp",
                 "0",
                 "-g",
-                "8",
+                gop,
                 "-bf",
                 "0",
                 "-fps_mode",

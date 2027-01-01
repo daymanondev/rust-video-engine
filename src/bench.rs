@@ -243,7 +243,9 @@ pub fn interaction(path: &Path, dir: &Path) -> Result<()> {
         proxy,
     };
     std::fs::create_dir_all(dir)?;
+    let opened = Instant::now();
     let source = rust_video_engine::exact::open(path)?;
+    eprintln!("open_ms={:.3}", opened.elapsed().as_secs_f64() * 1000.);
     let info = source.info();
     ensure!(info.frames >= 60, "Expected at least 60 frames");
     let (sidecar, small) = proxy::probe(path, info)?.context("Run scripts/proxy.sh first")?;
