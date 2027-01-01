@@ -1,0 +1,72 @@
+# Rust Video Engine · macOS prototype
+
+A macOS video playback prototype by [Dung Pham](https://github.com/daymanondev). It uses FFmpeg directly for decoding and wgpu on Metal for drawing. The library and the player share the same renderer.
+
+[Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [Benchmark methodology](#measurement-boundaries) · [MIT](LICENSE)
+
+## Try a local clip
+
+Use an Apple Silicon Mac with Xcode command line tools, Rust, pkg-config and FFmpeg 8.1 development libraries. Start with a constant frame rate MP4 tagged as limited-range BT.709, 8-bit YUV420P, with zero start time and a known frame count.
+
+```sh
+cargo run --release --locked -- play /path/to/input.mp4
+```
+
+Click the video or press Space to play/pause. Drag the bottom bar to seek. Left/Right step one frame, Home/End jump to the beginning/end, R rotates clockwise and Escape exits. The player uses the selected input throughout. Proxy switching during scrubbing is not implemented.
+
+## Data flow
+
+1. Rust uses ffmpeg-sys-next directly with libavformat and libavcodec. One worker owns an open decoder with four software threads. Sequential reads drain the decoder. A discontinuity seeks to a keyframe, flushes stale data and decodes to the exact target timestamp. At most one pending target waits behind the active operation.
+2. Each plane is uploaded with its source stride to one reusable R8 texture. The WGSL shader converts limited-range BT.709 YUV420P to RGB, accounts for left chroma siting and rotates by quarter turns in one pass. wgpu uses Metal. The player also draws a transport strip.
+3. The library can draw to an offscreen target or to a window. Use readback only for validation and offline output. The window avoids CPU readback. This is CPU decoding followed by GPU upload, not zero-copy or hardware decoding.
+
+Tested on Apple M4 Pro, macOS 27.2, Rust 1.91.1, FFmpeg 8.1.1 and wgpu 26.0.1. Scope is one zero-based, constant-rate 8-bit SDR clip with even dimensions, known frame count and fixed format, plus its proxy. No audio, VFR, HDR, automatic orientation metadata, multi-track timeline, Windows or built-in encoder. FFmpeg CLI handles only proxy creation and demo packaging.
+
+## Initial measurements
+
+Median of three local runs on an Apple M4 Pro. The source was a 30 fps, 1080 × 1920 H.264 clip with 3,305 frames. The 540 × 960 proxy uses a shorter keyframe interval, different bitrate and no audio.
+
+| Operation | Source p50 | Source p95 | Proxy p50 | Proxy p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Sequential read and draw | 1.67 ms | 3.99 ms | 1.45 ms | 4.01 ms |
+| Read and rotate 90° | 1.69 ms | 4.43 ms | 1.44 ms | 3.96 ms |
+| Seek and draw | 82.21 ms | 173.22 ms | 5.45 ms | 8.37 ms |
+
+The largest difference was in seeking. The proxy also changes the encoding, so the difference cannot be attributed to resolution alone. The 105 seek targets in each run matched timestamp and sampled pixel checks. No media, application bundle or generated reports are included in this repository.
+
+## Local checks
+
+The scripts below use a private reference clip. To repeat the workflow with your own input, use a 3,305-frame clip matching the description above. The demo script assumes 1080 × 1920 at 30 fps. Results depend on the content. The report requires Python 3. The bundle script copies your input into an ad hoc signed app for this Mac, linked against local FFmpeg libraries.
+
+```sh
+SRC="/absolute/path/to/your-reference-clip.mp4"
+test -f "$SRC" || exit 1
+cargo fmt --check
+cargo clippy --release --locked --all-targets -- -D warnings
+VIDEO_SAMPLE="$SRC" cargo test --release --locked -- --include-ignored
+scripts/bundle.sh "$SRC"
+open "Rust Video Engine.app"
+```
+
+For a new timed run, close other workloads and use a fresh output directory. The following commands regenerate the reference results in bench and replace the generated local proxy, demo and report.
+
+```sh
+set -o pipefail
+scripts/measure.sh "$SRC"
+"Rust Video Engine.app/Contents/MacOS/RustVideoEngine" smoke-bundle 2>&1 | tee bench/bundle-check.txt
+scripts/demo.sh "$SRC"
+python3 scripts/report.py
+open bench/index.html
+```
+
+To try the smaller proxy directly, run `target/release/rust-video-engine play .local/proxy.mp4`. For the reference clip the verifier uses frames 0, 41, 70, 1985, 2014 and the final frame. The commands verify, bench, smoke and smoke-bundle target this fixture.
+
+## Measurement boundaries
+
+Three runs per input. Per run, read all 3,305 frames twice (normal and 90°), discard the first 30 timings from each pass, then perform 105 deterministic seeks with five warmups. Seek targets are (1217 × i + 173) modulo 3300. Validate exact PTS and compare sampled pixels from each YUV plane with a sequential pass. Separate pixel validation compares rotated readbacks with a CPU index permutation and sparse color samples with a CPU BT.709 calculation.
+
+Total latency includes the decoder call, upload, GPU draw and blocking wait for GPU completion. It excludes setup, verification, display and encoding. The upload/render column includes queue and synchronization overhead. It is not GPU-only execution time. Reported percentiles are medians of the three per-run nearest-rank percentiles. The window smoke test rotates twice during 151 consecutive presentations and seeks to frame 1985. It measures application present calls, not the display's scan-out.
+
+## License
+
+[MIT](LICENSE) for this project's code. FFmpeg and other dependencies have their own licenses.
