@@ -1,12 +1,11 @@
-//! Streaming playback and deterministic in-memory WAV export for short clips.
+//! Streaming playback and project-aligned WAV export.
 mod input;
+mod wav;
+pub use wav::export_wav;
 mod stream;
 use crate::decode::Info;
 use anyhow::{Result, ensure};
-use std::{
-    io::{BufWriter, Write},
-    path::Path,
-};
+use std::path::Path;
 
 type Stereo = [f32; 2];
 const MAX_FRAMES: usize = 32 * 1024 * 1024;
@@ -86,44 +85,11 @@ impl Mix {
 
     pub fn export(&self, path: &Path, gain: [f32; 2]) -> Result<()> {
         ensure!(self.has_audio(), "No audio to export");
-        ensure!(
-            gain.iter().all(|g| (0.0..=1.).contains(g)),
-            "Gains must be in [0,1]"
-        );
-        ensure!(
-            path.extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("wav")),
-            "Expected a .wav output"
-        );
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        {
-            let mut w = BufWriter::new(&mut tmp);
-            let bytes = self.frames as u32 * 4;
-            w.write_all(b"RIFF")?;
-            w.write_all(&(36 + bytes).to_le_bytes())?;
-            w.write_all(b"WAVEfmt ")?;
-            w.write_all(&16u32.to_le_bytes())?;
-            w.write_all(&1u16.to_le_bytes())?;
-            w.write_all(&2u16.to_le_bytes())?;
-            w.write_all(&self.rate.to_le_bytes())?;
-            w.write_all(&(self.rate * 4).to_le_bytes())?;
-            w.write_all(&4u16.to_le_bytes())?;
-            w.write_all(&16u16.to_le_bytes())?;
-            w.write_all(b"data")?;
-            w.write_all(&bytes.to_le_bytes())?;
-            for i in 0..self.frames {
-                for v in self.sample(i, gain) {
-                    w.write_all(&((v * 32768.).round() as i16).to_le_bytes())?;
-                }
-            }
-            w.flush()?;
+        let mut output = wav::Writer::new(path, self.rate, self.frames, gain)?;
+        for i in 0..self.frames {
+            output.write(self.sample(i, gain))?;
         }
-        tmp.persist_noclobber(path)?;
-        Ok(())
+        output.finish()
     }
 }
 

@@ -77,15 +77,9 @@ fn main() -> Result<()> {
 }
 
 fn export(path: &Path, bed: Option<&Path>, out: &Path, gain: [f32; 2]) -> Result<()> {
-    use rust_video_engine::audio::{EXPORT_RATE, Mix};
+    use rust_video_engine::audio::{EXPORT_RATE, export_wav};
     let info = decode::Decoder::open(path)?.info();
-    let mix = Mix::open(path, bed, info, EXPORT_RATE)?;
-    mix.export(out, gain)?;
-    println!(
-        "Stereo PCM rate={} frames={} source_frames={}",
-        mix.rate,
-        mix.frames,
-        mix.source_frames()
-    );
+    let (frames, source) = export_wav(path, bed, info, out, gain)?;
+    println!("Stereo PCM rate={EXPORT_RATE} frames={frames} source_frames={source}");
     Ok(())
 }
