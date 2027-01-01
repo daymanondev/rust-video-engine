@@ -192,12 +192,29 @@ impl Gpu {
             "Invalid rotation or viewport"
         );
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.encode(&mut encoder, view, size, turn, None);
+        let submitted = self.upload.queue.submit([encoder.finish()]);
+        if wait {
+            self.device
+                .poll(PollType::WaitForSubmissionIndex(submitted))?;
+        }
+        Ok(())
+    }
+    fn encode(
+        &self,
+        encoder: &mut CommandEncoder,
+        view: &TextureView,
+        size: [u32; 2],
+        turn: u32,
+        timestamp_writes: Option<RenderPassTimestampWrites<'_>>,
+    ) {
         let [vw, vh] = size.map(|v| v as f32);
         let [w, h] = self.info.size(turn).map(|v| v as f32);
         let scale = (vw / w).min(vh / h);
         let (dw, dh) = ((w * scale).min(vw), (h * scale).min(vh));
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                timestamp_writes,
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view,
                     resolve_target: None,
@@ -214,13 +231,85 @@ impl Gpu {
             pass.set_bind_group(0, &self.group, &[]);
             pass.draw(0..3, turn..turn + 1);
         }
-        let submitted = self.upload.queue.submit([encoder.finish()]);
-        if wait {
-            self.device
-                .poll(PollType::WaitForSubmissionIndex(submitted))?;
-        }
-        Ok(())
     }
+
+    /// Isolated steady-state pass timings. Keep timestamp features and query
+    /// readback off both the normal player and the wall-clock benchmark.
+    pub fn profile_render(&self, frame: &Frame<'_>) -> Result<Vec<f64>> {
+        ensure!(
+            self.adapter.features().contains(Features::TIMESTAMP_QUERY),
+            "GPU timestamps unavailable"
+        );
+        let (device, queue) = pollster::block_on(self.adapter.request_device(&DeviceDescriptor {
+            required_features: Features::TIMESTAMP_QUERY,
+            ..Default::default()
+        }))?;
+        let g = Self::on_device(device, queue, self.adapter.clone(), self.format, self.info);
+        let tex = g.target(0);
+        let view = tex.create_view(&Default::default());
+        g.upload.write(frame);
+        let set = g.device.create_query_set(&QuerySetDescriptor {
+            label: None,
+            ty: QueryType::Timestamp,
+            count: 2,
+        });
+        let buffer = |usage| {
+            g.device.create_buffer(&BufferDescriptor {
+                label: None,
+                size: 16,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let resolved = buffer(BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC);
+        let read = buffer(BufferUsages::MAP_READ | BufferUsages::COPY_DST);
+        let mut samples = Vec::new();
+        for i in 0..110 {
+            let mut encoder = g.device.create_command_encoder(&Default::default());
+            g.encode(
+                &mut encoder,
+                &view,
+                self.info.size(0),
+                0,
+                Some(RenderPassTimestampWrites {
+                    query_set: &set,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
+                }),
+            );
+            // Resolve in a second submission. Same-buffer resolves returned a
+            // zero end timestamp on the tested M4 Pro with wgpu 26.
+            let submitted = g.upload.queue.submit([encoder.finish()]);
+            g.device.poll(PollType::WaitForSubmissionIndex(submitted))?;
+            let mut encoder = g.device.create_command_encoder(&Default::default());
+            encoder.resolve_query_set(&set, 0..2, &resolved, 0);
+            encoder.copy_buffer_to_buffer(&resolved, 0, &read, 0, 16);
+            g.upload.queue.submit([encoder.finish()]);
+            let data = g.map(&read)?;
+            let start = u64::from_ne_bytes(data[..8].try_into()?);
+            let end = u64::from_ne_bytes(data[8..].try_into()?);
+            drop(data);
+            read.unmap();
+            ensure!(end > start, "Invalid timestamp range {start}..{end}");
+            if i >= 10 {
+                samples.push(
+                    (end - start) as f64 * f64::from(g.upload.queue.get_timestamp_period()) / 1e6,
+                );
+            }
+        }
+        Ok(samples)
+    }
+
+    fn map<'a>(&self, buf: &'a Buffer) -> Result<BufferView<'a>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        buf.slice(..).map_async(MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(PollType::Wait)?;
+        rx.recv()??;
+        Ok(buf.slice(..).get_mapped_range())
+    }
+
     pub fn readback(&self, target: &Texture) -> Result<Vec<u8>> {
         let row = target.width() * 4;
         let stride = row.next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -244,18 +333,8 @@ impl Gpu {
             target.size(),
         );
         self.upload.queue.submit([e.finish()]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        buf.slice(..).map_async(MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        self.device.poll(PollType::Wait)?;
-        rx.recv()??;
         let mut out = Vec::with_capacity((row * target.height()) as usize);
-        for line in buf
-            .slice(..)
-            .get_mapped_range()
-            .chunks_exact(stride as usize)
-        {
+        for line in self.map(&buf)?.chunks_exact(stride as usize) {
             out.extend_from_slice(&line[..row as usize]);
         }
         buf.unmap();

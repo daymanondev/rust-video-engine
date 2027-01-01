@@ -1,5 +1,5 @@
 use crate::{
-    decode::{Decoder, Frame},
+    decode::{self, Decoder, Frame},
     gpu::{self, Gpu},
 };
 use anyhow::{Context, Result, ensure};
@@ -232,5 +232,98 @@ pub fn stream(path: &Path, first: u32, count: u32, turn: u32) -> Result<()> {
         g.draw(&view, info.size(turn), turn, false)?;
         out.write_all(&g.readback(&target)?)?;
     }
+    Ok(())
+}
+
+/// Time each request to a completed full-size Metal target. No event loop or
+/// idle prefetch here: isolate the proxy and the cost/benefit of cached reads.
+pub fn interaction(path: &Path, dir: &Path) -> Result<()> {
+    use rust_video_engine::{
+        cache::{CachedDecoder, PROXY_BYTES, SOURCE_BYTES},
+        proxy,
+    };
+    std::fs::create_dir_all(dir)?;
+    let source = Decoder::open(path)?;
+    let info = source.info();
+    ensure!(info.frames >= 60, "Expected at least 60 frames");
+    let (sidecar, small) = proxy::probe(path, info)?.context("Run scripts/proxy.sh first")?;
+    let g = Gpu::new(&gpu::instance(), info, None)?;
+    let pg = g.for_input(small);
+    let tex = g.target(0);
+    let view = tex.create_view(&Default::default());
+    let mut out = BufWriter::new(File::create(dir.join("samples.csv"))?);
+    writeln!(
+        out,
+        "mode,frame,pts,decode_ms,upload_render_wait_ms,total_ms,hit"
+    )?;
+    let mut measure =
+        |mode: &str, dec: &mut CachedDecoder, gpu: &Gpu, idx: u32, record: bool| -> Result<_> {
+            let before = dec.hits;
+            let start = Instant::now();
+            let frame = dec.read(idx)?;
+            let decoded = start.elapsed().as_secs_f64() * 1000.;
+            gpu.upload.write(&frame);
+            gpu.draw(&view, info.size(0), 0, true)?;
+            let total = start.elapsed().as_secs_f64() * 1000.;
+            let reference = (frame.pts, fingerprint(&frame));
+            if record {
+                writeln!(
+                    out,
+                    "{mode},{idx},{},{decoded:.6},{:.6},{total:.6},{}",
+                    reference.0,
+                    total - decoded,
+                    dec.hits - before
+                )?;
+            }
+            Ok(reference)
+        };
+    let mut full = CachedDecoder::new(source, SOURCE_BYTES);
+    let mut preview = CachedDecoder::new(
+        Decoder::open_with(&sidecar, decode::Backend::Software)?,
+        PROXY_BYTES,
+    );
+    let mut refs = BTreeMap::new();
+    for i in 0..105 {
+        let idx = seek_idx(i, info.frames);
+        let p = measure("drag", &mut preview, &pg, idx, i >= 5)?;
+        let f = measure("release", &mut full, &g, idx, i >= 5)?;
+        refs.insert(idx, (p, f));
+    }
+    drop((preview, full));
+    let mut expected = Vec::new();
+    for (mode, limit) in [("direct", 0), ("cache", SOURCE_BYTES)] {
+        let mut reader = CachedDecoder::new(Decoder::open(path)?, limit);
+        let start = 1985.min(info.frames - 31);
+        let warm = start - 5..start;
+        // Each cycle advances 15 frames, steps back 10 and resumes forward.
+        let edit = (0..4).flat_map(|i| {
+            let a = start + i * 5;
+            (a..a + 15).chain((a + 4..a + 14).rev())
+        });
+        for (i, idx) in warm.chain(edit).enumerate() {
+            let result = measure(mode, &mut reader, &g, idx, i >= 5)?;
+            if limit == 0 {
+                expected.push(result);
+            } else {
+                ensure!(result == expected[i], "cache mismatch at {idx}");
+            }
+        }
+        ensure!(reader.resident_bytes() <= limit);
+    }
+    out.flush()?;
+    // Outside timed sections, verify each seek against its own linear stream.
+    let mut original = Decoder::open(path)?;
+    let mut proxy = Decoder::open_with(&sidecar, decode::Backend::Software)?;
+    for i in 0..=*refs.last_key_value().unwrap().0 {
+        let f = original.read(i)?;
+        let p = proxy.read(i)?;
+        if let Some((small, big)) = refs.get(&i) {
+            ensure!(
+                small == &(p.pts, fingerprint(&p)) && big == &(f.pts, fingerprint(&f)),
+                "seek mismatch at {i}"
+            );
+        }
+    }
+    println!("Source, proxy and cached reads matched their references");
     Ok(())
 }
