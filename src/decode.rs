@@ -294,8 +294,11 @@ impl Decoder {
     }
 
     pub fn read(&mut self, index: u32) -> Result<Frame<'_>> {
-        let pts = match self.primed.take() {
-            Some((target, pts)) if target == index => pts,
+        let pts = match self.primed {
+            Some((target, pts)) if target == index => {
+                self.primed = None;
+                pts
+            }
             _ => self.decode_to(index)?,
         };
         // SAFETY: decode_to leaves the requested frame alive until the next
@@ -416,7 +419,7 @@ impl Decoder {
         continuing: bool,
         mut busy: impl FnMut() -> bool,
     ) -> Result<Option<i64>> {
-        self.primed = None;
+        let primed = self.primed.take();
         ensure!(index < self.info.frames, "Frame {index} out of bounds");
         let [num, den] = self.info.rate;
         // SAFETY: self has exclusive access. Drain decoded frames before feeding
@@ -430,13 +433,30 @@ impl Decoder {
                 AVRational { num: den, den: num },
                 self.time_base,
             );
-            // Drain a nearby forward target in presentation order, even
-            // across B-frame reordering. Never skip reconstruction or PTS checks.
-            if !continuing
-                && !self
-                    .next
-                    .is_some_and(|next| index >= next && index - next <= self.forward_window)
-            {
+            // On a playback correction, restarting an earlier GOP can cost
+            // more than the time left until the next audio deadline. Continue
+            // forward if the indexed keyframe predates our retained picture.
+            // Bound sparse-index work to one second. Keep the ordinary seek
+            // path for missing indexes, backward jumps and new keyframes.
+            let forward = self.next.is_some_and(|next| {
+                let Some(gap) = index.checked_sub(next) else {
+                    return false;
+                };
+                if gap <= self.forward_window {
+                    return true;
+                }
+                let Some((_, pts)) = primed else { return false };
+                if gap > self.info.fps().ceil() as u32 {
+                    return false;
+                }
+                // The video stream was selected at open. The index entry is
+                // borrowed only until the next FFmpeg operation on this input.
+                let stream = *(*self.format).streams.add(self.stream as usize);
+                let key =
+                    avformat_index_get_entry_from_timestamp(stream, target, AVSEEK_FLAG_BACKWARD);
+                !key.is_null() && (*key).timestamp != AV_NOPTS_VALUE && (*key).timestamp <= pts
+            });
+            if !continuing && !forward {
                 check(av_seek_frame(
                     self.format,
                     self.stream,
@@ -533,7 +553,9 @@ mod tests {
         let mut fast = Decoder::open_layer(path, 8)?;
         let mut reference = Decoder::open(path)?;
         let end = fast.info.frames - 1;
-        for index in [0, 1, 2, 10, 11, 13, 1, 2, 170, 171, 171, end, 41, 42] {
+        for index in [
+            0, 1, 2, 10, 11, 13, 1, 2, 59, 96, 144, 170, 171, 171, end, 41, 42,
+        ] {
             let actual = fast.read(index)?;
             let expected = reference.read(index)?;
             assert_eq!(actual.pts, expected.pts);
