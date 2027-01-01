@@ -4,10 +4,14 @@ cd "$(dirname "$0")/.."
 src="${1:?Expected absolute path to a local sample}"
 test -f "$src"
 cargo build --release --locked
+mkdir -p .local
 app="Rust Video Engine.app"
 mkdir -p "$app/Contents/"{MacOS,Resources}
 cp target/release/rust-video-engine "$app/Contents/MacOS/RustVideoEngine"
 cp "$src" "$app/Contents/Resources/sample.mp4"
+sidecar="$app/Contents/Resources/sample.mp4.proxy.mp4"
+if [ -f "$sidecar" ]; then mv "$sidecar" "$(mktemp .local/previous-proxy.XXXXXX)"; fi
+scripts/proxy.sh "$app/Contents/Resources/sample.mp4"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

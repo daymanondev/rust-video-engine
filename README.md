@@ -12,7 +12,7 @@ Use an Apple Silicon Mac with Xcode command line tools, Rust, pkg-config and FFm
 cargo run --release --locked -- play /path/to/input.mp4
 ```
 
-Click the video or press Space to play/pause. Drag the bottom bar to seek. Left/Right step one frame, Home/End jump to the beginning/end, R rotates clockwise and Escape exits. The player uses the selected input throughout. Proxy switching during scrubbing is not implemented.
+Click the video or press Space to play/pause. Drag the bottom bar to seek. Left/Right step one frame, Home/End jump to the beginning/end, R rotates clockwise and Escape exits. During a drag, a compatible proxy supplies previews. Releasing the pointer requests the exact source frame. Playback, frame stepping and the raw frame stream use the original.
 
 ## Data flow
 
@@ -74,3 +74,9 @@ Total latency includes the decoder call, upload, GPU draw and blocking wait for 
 ## VideoToolbox decoder
 
 The software decoder is the default. Set `RVE_DECODER=vt` for a strict VideoToolbox run, or `RVE_DECODER=cpu` for software. For example, run `RVE_DECODER=vt cargo run --release --locked -- play /path/to/clip.mp4`. The native decoder requests VideoToolbox frames, skips GOP preroll before mapping the target buffer, and splits interleaved NV12 chroma for the existing shader. This path still uploads planes to Metal. An unavailable backend or unsupported format fails explicitly, so measurements never silently switch decoders.
+
+## Scrub previews
+
+Run `scripts/proxy.sh /absolute/path/to/clip.mp4` once to create `clip.mp4.proxy.mp4` alongside a local source. The local bundle script generates the same companion file for its own copy. Use files made for that exact source. The player checks modification time, aspect ratio, frame count, rate and the first frame. It falls back to the original when the proxy is missing or fails. These checks cannot identify an unrelated file with the same metadata.
+
+The proxy uses half-size H.264 with a 15-frame GOP. Its decoder and textures stay independent of playback. The window title shows **Proxy** while previewing. Release can take longer than a drag update because the source decoder may need to traverse a long GOP.

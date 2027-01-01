@@ -18,7 +18,12 @@ use winit::{
     window::{Window, WindowId},
 };
 
-type Ready = Result<u32>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Request {
+    index: u32,
+    proxy: bool,
+}
+type Ready = Result<Request>;
 struct App {
     path: PathBuf,
     events: EventLoopProxy<Ready>,
@@ -32,14 +37,16 @@ struct Player {
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
     controls: Controls,
-    tx: mpsc::Sender<u32>,
+    tx: mpsc::Sender<Request>,
+    proxy_gpu: Option<Gpu>,
+    showing_proxy: bool,
     info: Info,
     playing: bool,
     due: Instant,
     frame: u32,
     turn: u32,
     busy: bool,
-    pending: Option<u32>,
+    pending: Option<Request>,
     mouse: [f64; 2],
     dragging: bool,
     started: Option<Instant>,
@@ -68,7 +75,13 @@ impl Player {
         config.present_mode = wgpu::PresentMode::Fifo;
         surface.configure(&gpu.device, &config);
         let controls = Controls::new(&gpu.device, gpu.format);
-        let (tx, rx) = mpsc::channel();
+        let proxy = rust_video_engine::proxy::probe(path, info).unwrap_or_else(|e| {
+            eprintln!("Ignoring proxy: {e}");
+            None
+        });
+        let proxy_gpu = proxy.as_ref().map(|(_, info)| gpu.for_input(*info));
+        let proxy_upload = proxy_gpu.as_ref().map(|g| g.upload.clone());
+        let (tx, rx) = mpsc::channel::<Request>();
         let path = path.to_owned();
         let upload = gpu.upload.clone();
         // At most one decode is in flight. The next target is coalesced in
@@ -76,9 +89,32 @@ impl Player {
         std::thread::spawn(move || {
             let run = || -> Result<()> {
                 let mut decoder = Decoder::open(&path)?;
-                while let Ok(idx) = rx.recv() {
-                    upload.write(&decoder.read(idx)?);
-                    if events.send_event(Ok(idx)).is_err() {
+                let mut preview = proxy
+                    .and_then(|(p, _)| {
+                        Decoder::open_with(&p, crate::decode::Backend::Software).ok()
+                    })
+                    .zip(proxy_upload);
+                while let Ok(mut request) = rx.recv() {
+                    if request.proxy
+                        && let Some((d, u)) = preview.as_mut()
+                    {
+                        match d.read(request.index) {
+                            Ok(f) => {
+                                u.write(&f);
+                                if events.send_event(Ok(request)).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Err(e) => {
+                                eprintln!("Proxy disabled: {e}");
+                                preview = None;
+                            }
+                        }
+                    }
+                    request.proxy = false;
+                    upload.write(&decoder.read(request.index)?);
+                    if events.send_event(Ok(request)).is_err() {
                         break;
                     }
                 }
@@ -95,6 +131,8 @@ impl Player {
             gpu,
             controls,
             tx,
+            proxy_gpu,
+            showing_proxy: false,
             info,
             playing: true,
             due: Instant::now(),
@@ -110,7 +148,10 @@ impl Player {
         })
     }
     fn request(&mut self, index: u32) {
-        let i = index.min(self.info.frames - 1);
+        let i = Request {
+            index: index.min(self.info.frames - 1),
+            proxy: self.dragging && self.proxy_gpu.is_some(),
+        };
         if self.busy {
             self.pending = Some(i);
             return;
@@ -149,7 +190,12 @@ impl Player {
             Err(e) => bail!("Surface error: {e}"),
         };
         let view = output.texture.create_view(&Default::default());
-        self.gpu.draw(&view, [w, h - bar], self.turn, false)?;
+        let display = if self.showing_proxy {
+            self.proxy_gpu.as_ref().context("No proxy renderer")?
+        } else {
+            &self.gpu
+        };
+        display.draw(&view, [w, h - bar], self.turn, false)?;
         self.controls.draw(
             &self.gpu.device,
             &self.gpu.upload.queue,
@@ -167,7 +213,8 @@ impl Player {
         if !self.playing || self.frame.is_multiple_of(10) {
             let secs = (self.frame as f64 / self.info.fps()) as u32;
             self.window.set_title(&format!(
-                "Rust Video Engine   ·   {:02}:{:02}   ·   #{}   ·   {}°",
+                "Rust Video Engine{}   ·   {:02}:{:02}   ·   #{}   ·   {}°",
+                if self.showing_proxy { " · Proxy" } else { "" },
                 secs / 60,
                 secs % 60,
                 self.frame,
@@ -235,7 +282,10 @@ impl Player {
             } => {
                 let scale = self.window.scale_factor();
                 if state == ElementState::Released {
-                    self.dragging = false;
+                    if self.dragging {
+                        self.dragging = false;
+                        self.scrub();
+                    }
                 } else if self.mouse[1] < self.config.height as f64 / scale - 48.
                     || self.mouse[0] < 44.
                 {
@@ -251,14 +301,19 @@ impl Player {
         }
         Ok(())
     }
-    fn ready(&mut self, el: &ActiveEventLoop, frame: u32, smoke: bool) -> Result<()> {
+    fn ready(&mut self, el: &ActiveEventLoop, request: Request, smoke: bool) -> Result<()> {
         self.busy = false;
-        if let Some(next) = self.pending.take()
-            && next != frame
+        let frame = request.index;
+        let pending = self.pending.take().filter(|next| *next != request);
+        // While dragging, present completed proxy frames even if a newer
+        // pointer position arrived. Never show a stale source on release.
+        if let Some(next) = pending
+            && !(self.dragging && request.proxy)
         {
-            self.request(next);
+            self.request(next.index);
             return Ok(());
         }
+        self.showing_proxy = request.proxy;
         let period = Duration::from_secs_f64(1. / self.info.fps());
         let now = Instant::now();
         if !self.loaded || now > self.due + period {
@@ -292,15 +347,34 @@ impl Player {
                         gaps.iter().filter(|&&g| g > 50.).count()
                     );
                     self.playing = false;
+                    self.dragging = self.proxy_gpu.is_some();
                     self.request(1985);
                 }
                 152 => {
-                    anyhow::ensure!(frame == 1985, "Smoke seek failed");
+                    anyhow::ensure!(frame == 1985.min(self.info.frames - 1), "Smoke seek failed");
+                    if self.dragging {
+                        anyhow::ensure!(self.showing_proxy, "Expected proxy");
+                        println!("proxy {frame} presented");
+                        self.dragging = false;
+                        self.request(frame);
+                        return Ok(());
+                    }
                     println!("seek to {frame} presented");
+                    el.exit();
+                }
+                153 => {
+                    anyhow::ensure!(
+                        !self.showing_proxy && frame == 1985.min(self.info.frames - 1),
+                        "Expected exact source"
+                    );
+                    println!("source {frame} restored");
                     el.exit();
                 }
                 _ => {}
             }
+        }
+        if let Some(next) = pending {
+            self.request(next.index);
         }
         Ok(())
     }
@@ -364,7 +438,11 @@ pub fn run(path: &Path, smoke: bool) -> Result<()> {
     if let Some(err) = app.failure {
         return Err(err);
     }
-    if smoke && app.player.is_none_or(|p| p.times.len() != 152) {
+    if smoke
+        && app
+            .player
+            .is_none_or(|p| p.times.len() != 152 + usize::from(p.proxy_gpu.is_some()))
+    {
         bail!("Incomplete window test");
     }
     Ok(())

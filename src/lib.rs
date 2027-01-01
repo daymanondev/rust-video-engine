@@ -16,3 +16,4 @@
 //! ```
 pub mod decode;
 pub mod gpu;
+pub mod proxy;

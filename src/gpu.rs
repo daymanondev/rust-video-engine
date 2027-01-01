@@ -85,6 +85,25 @@ impl Gpu {
         eprintln!("{} / {:?} / {:?}", id.name, id.backend, format);
         let (device, queue) =
             pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+        Ok(Self::on_device(device, queue, adapter, format, info))
+    }
+    /// Independent YUV planes on the same adapter and presentation queue.
+    pub fn for_input(&self, info: Info) -> Self {
+        Self::on_device(
+            self.device.clone(),
+            self.upload.queue.clone(),
+            self.adapter.clone(),
+            self.format,
+            info,
+        )
+    }
+    fn on_device(
+        device: Device,
+        queue: Queue,
+        adapter: Adapter,
+        format: TextureFormat,
+        info: Info,
+    ) -> Self {
         let planes = std::array::from_fn(|i| {
             let shift = usize::from(i > 0);
             texture(
@@ -147,7 +166,7 @@ impl Gpu {
                 },
             ],
         });
-        Ok(Self {
+        Self {
             device,
             adapter,
             upload: Upload { queue, planes },
@@ -155,7 +174,7 @@ impl Gpu {
             group,
             info,
             format,
-        })
+        }
     }
     pub fn target(&self, turn: u32) -> Texture {
         let [w, h] = self.info.size(turn);
