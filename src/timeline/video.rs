@@ -118,6 +118,17 @@ impl Compositor {
     /// Decode every visible layer, even when two clips use the same file.
     pub fn prepare(&mut self, p: &Project, frame: u32) -> Result<usize> {
         ensure!(frame < p.info().frames, "Frame outside timeline");
+        if let Err(e) = self.dispatch(p, frame) {
+            // No pending reply from a partially initialized frame may be reused.
+            self.layers.clear();
+            self.visible.clear();
+            self.lanes = 0;
+            return Err(e);
+        }
+        self.finish()
+    }
+
+    fn dispatch(&mut self, p: &Project, frame: u32) -> Result<()> {
         self.visible.clear();
         let n = p.tracks.len();
         if self.lanes != n {
@@ -136,16 +147,16 @@ impl Compositor {
             if slot.as_ref().is_none_or(|l| l.path != clip.path) {
                 *slot = Some(Layer::open(&self.gpu, &clip.path, n, self.cancel.clone())?);
             }
-            self.visible.push((lane, clip.rect, clip.opacity));
-        }
-        for &(lane, _, _) in &self.visible {
-            let clip = p.active(lane, frame).unwrap();
-            self.layers[lane]
-                .as_ref()
+            // Earlier lanes can start preroll while later inputs are opening.
+            slot.as_ref()
                 .unwrap()
                 .request
                 .send(clip.source_frame(frame))?;
+            self.visible.push((lane, clip.rect, clip.opacity));
         }
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<usize> {
         let mut result = Ok(());
         self.stats = Stats::default();
         for &(lane, _, _) in &self.visible {
