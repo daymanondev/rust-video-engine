@@ -16,3 +16,6 @@
 .env*
 __pycache__/
 *.proxy.mp4.*
+
+*.rve/
+*.rve-*.tmp/

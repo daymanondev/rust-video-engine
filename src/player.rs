@@ -89,7 +89,8 @@ impl Player {
         // the UI, so a slow keyframe seek cannot queue hundreds of stale jobs.
         std::thread::spawn(move || {
             let run = || -> Result<()> {
-                let mut decoder = CachedDecoder::new(Decoder::open(&path)?, SOURCE_BYTES);
+                let mut decoder =
+                    CachedDecoder::new(rust_video_engine::exact::open(&path)?, SOURCE_BYTES);
                 let mut preview = proxy
                     .and_then(|(p, _)| {
                         Decoder::open_with(&p, crate::decode::Backend::Software).ok()

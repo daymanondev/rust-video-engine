@@ -12,6 +12,12 @@ cp "$src" "$app/Contents/Resources/sample.mp4"
 sidecar="$app/Contents/Resources/sample.mp4.proxy.mp4"
 if [ -f "$sidecar" ]; then mv "$sidecar" "$(mktemp .local/previous-proxy.XXXXXX)"; fi
 scripts/proxy.sh "$app/Contents/Resources/sample.mp4"
+edit="$app/Contents/Resources/sample.mp4.rve"
+if [ -d "$edit" ]; then mv "$edit" "$(mktemp -d .local/previous-edit.XXXXXX)/"; fi
+if [ -d "$src.rve" ]; then
+  mkdir "$edit"
+  cp "$src.rve/edit.mp4" "$src.rve/manifest" "$edit/"
+fi
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

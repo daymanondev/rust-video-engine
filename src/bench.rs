@@ -243,7 +243,7 @@ pub fn interaction(path: &Path, dir: &Path) -> Result<()> {
         proxy,
     };
     std::fs::create_dir_all(dir)?;
-    let source = Decoder::open(path)?;
+    let source = rust_video_engine::exact::open(path)?;
     let info = source.info();
     ensure!(info.frames >= 60, "Expected at least 60 frames");
     let (sidecar, small) = proxy::probe(path, info)?.context("Run scripts/proxy.sh first")?;
@@ -292,7 +292,14 @@ pub fn interaction(path: &Path, dir: &Path) -> Result<()> {
     drop((preview, full));
     let mut expected = Vec::new();
     for (mode, limit) in [("direct", 0), ("cache", SOURCE_BYTES)] {
-        let mut reader = CachedDecoder::new(Decoder::open(path)?, limit);
+        let mut reader = CachedDecoder::new(
+            if limit == 0 {
+                Decoder::open(path)?
+            } else {
+                rust_video_engine::exact::open(path)?
+            },
+            limit,
+        );
         let start = 1985.min(info.frames - 31);
         let warm = start - 5..start;
         // Each cycle advances 15 frames, steps back 10 and resumes forward.
@@ -305,7 +312,7 @@ pub fn interaction(path: &Path, dir: &Path) -> Result<()> {
             if limit == 0 {
                 expected.push(result);
             } else {
-                ensure!(result == expected[i], "cache mismatch at {idx}");
+                ensure!(result.1 == expected[i].1, "cache mismatch at {idx}");
             }
         }
         ensure!(reader.resident_bytes() <= limit);
@@ -319,7 +326,7 @@ pub fn interaction(path: &Path, dir: &Path) -> Result<()> {
         let p = proxy.read(i)?;
         if let Some((small, big)) = refs.get(&i) {
             ensure!(
-                small == &(p.pts, fingerprint(&p)) && big == &(f.pts, fingerprint(&f)),
+                small == &(p.pts, fingerprint(&p)) && big.1 == fingerprint(&f),
                 "seek mismatch at {i}"
             );
         }

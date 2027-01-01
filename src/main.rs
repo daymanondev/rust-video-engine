@@ -23,6 +23,7 @@ fn main() -> Result<()> {
         [cmd, file] if cmd == "play" || cmd == "smoke" => {
             player::run(Path::new(file), cmd == "smoke")
         }
+        [cmd, file] if cmd == "prepare" => rust_video_engine::exact::prepare(Path::new(file)),
         [cmd, file] if cmd == "gpu" => {
             let mut decoder = decode::Decoder::open(Path::new(file))?;
             let g = gpu::Gpu::new(&gpu::instance(), decoder.info(), None)?;
@@ -42,7 +43,7 @@ fn main() -> Result<()> {
             bench::stream(Path::new(file), first.parse()?, n.parse()?, turn.parse()?)
         }
         _ => bail!(
-            "Usage: rust-video-engine play|smoke|gpu INPUT  or  bench|verify|interaction INPUT OUT_DIR  or  stream INPUT FIRST COUNT QUARTER_TURNS"
+            "Usage: rust-video-engine play|smoke|gpu|prepare INPUT  or  bench|verify|interaction INPUT OUT_DIR  or  stream INPUT FIRST COUNT QUARTER_TURNS"
         ),
     }
 }
