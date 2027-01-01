@@ -1,0 +1,17 @@
+/target/
+/.local/
+.DS_Store
+*.mp4
+*.mov
+*.rgba
+*.app/
+
+/bench/
+*.pcm
+*.wav
+*.raw
+*.mkv
+*.png
+*.log
+.env*
+__pycache__/

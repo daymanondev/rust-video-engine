@@ -1,0 +1,17 @@
+[package]
+name = "rust-video-engine"
+version = "0.1.0"
+edition = "2024"
+publish = false
+authors = ["Dung Pham"]
+license = "MIT"
+repository = "https://github.com/daymanondev/rust-video-engine"
+description = "A Rust video engine prototype for macOS with FFmpeg decoding and Metal rendering"
+
+[dependencies]
+anyhow = "1"
+ffmpeg-sys-next = { version = "=8.1.0", default-features = false, features = ["avformat", "avcodec"] }
+wgpu = { version = "26", default-features = false, features = ["std", "metal", "wgsl"] }
+winit = "0.30"
+pollster = "0.4"
+png = "0.17"
