@@ -41,7 +41,45 @@ pub struct Frame<'a> {
     pub planes: [Plane<'a>; 3],
 }
 
+/// A forced backend never silently changes decoder during a benchmark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Software,
+    VideoToolbox,
+}
+
+impl Backend {
+    pub fn from_env() -> Result<Self> {
+        match std::env::var("RVE_DECODER").as_deref() {
+            Ok("vt") => Ok(Self::VideoToolbox),
+            Ok("cpu") | Err(std::env::VarError::NotPresent) => Ok(Self::Software),
+            _ => bail!("RVE_DECODER must be cpu or vt"),
+        }
+    }
+}
+
+// SAFETY: FFmpeg passes a list terminated with AV_PIX_FMT_NONE. Only return
+// an advertised hardware format. Refuse a silent fallback on this path.
+unsafe extern "C" fn choose_vt(
+    _: *mut AVCodecContext,
+    mut fmt: *const AVPixelFormat,
+) -> AVPixelFormat {
+    use AVPixelFormat::*;
+    unsafe {
+        while *fmt != AV_PIX_FMT_NONE {
+            if *fmt == AV_PIX_FMT_VIDEOTOOLBOX {
+                return *fmt;
+            }
+            fmt = fmt.add(1);
+        }
+    }
+    AV_PIX_FMT_NONE
+}
+
 pub struct Decoder {
+    backend: Backend,
+    mapped: *mut AVFrame,
+    chroma: [Vec<u8>; 2],
     format: *mut AVFormatContext,
     codec: *mut AVCodecContext,
     packet: *mut AVPacket,
@@ -73,6 +111,7 @@ impl Drop for Decoder {
         // SAFETY: each pointer is either null or owned by this decoder, including
         // partially initialized instances when opening a stream fails.
         unsafe {
+            av_frame_free(&mut self.mapped);
             av_frame_free(&mut self.frame);
             av_packet_free(&mut self.packet);
             avcodec_free_context(&mut self.codec);
@@ -86,8 +125,14 @@ impl Decoder {
         self.info
     }
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, Backend::from_env()?)
+    }
+    pub fn open_with(path: &Path, backend: Backend) -> Result<Self> {
         let name = CString::new(path.canonicalize()?.as_os_str().as_encoded_bytes())?;
         let mut d = Self {
+            backend,
+            mapped: null_mut(),
+            chroma: Default::default(),
             format: null_mut(),
             codec: null_mut(),
             packet: null_mut(),
@@ -137,6 +182,19 @@ impl Decoder {
             ensure!(!d.codec.is_null(), "Cannot allocate decoder");
             check(avcodec_parameters_to_context(d.codec, (*s).codecpar))?;
             (*d.codec).thread_count = 4;
+            if backend == Backend::VideoToolbox {
+                check(av_hwdevice_ctx_create(
+                    &mut (*d.codec).hw_device_ctx,
+                    AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+                    null(),
+                    null_mut(),
+                    0,
+                ))?;
+                (*d.codec).get_format = Some(choose_vt);
+                (*d.codec).thread_count = 1;
+                d.mapped = av_frame_alloc();
+                ensure!(!d.mapped.is_null(), "Cannot allocate video mapping");
+            }
             check(avcodec_open2(d.codec, decoder, null_mut()))?;
             let (w, h) = ((*d.codec).width, (*d.codec).height);
             ensure!(
@@ -165,6 +223,9 @@ impl Decoder {
         // SAFETY: self has exclusive access. Drain decoded frames before feeding
         // packets, unref each packet, and send EOF once to release delayed frames.
         unsafe {
+            if !self.mapped.is_null() {
+                av_frame_unref(self.mapped);
+            }
             let target = av_rescale_q(
                 index as i64,
                 AVRational { num: den, den: num },
@@ -212,15 +273,82 @@ impl Decoder {
                     continue;
                 }
                 ensure!(
-                    f.format == AVPixelFormat::AV_PIX_FMT_YUV420P as i32
-                        && f.width == self.info.width as i32
-                        && f.height == self.info.height as i32,
+                    f.width == self.info.width as i32 && f.height == self.info.height as i32,
                     "Expected fixed-size planar YUV420P 8-bit"
                 );
                 ensure!(
                     f.colorspace == AVColorSpace::AVCOL_SPC_BT709
                         && f.color_range == AVColorRange::AVCOL_RANGE_MPEG,
                     "Expected BT.709 limited-range input"
+                );
+                self.next = Some(index + 1);
+                if self.backend == Backend::VideoToolbox {
+                    ensure!(
+                        f.format == AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX as i32,
+                        "Decoder did not produce a VideoToolbox frame"
+                    );
+                    // Map only the requested frame, never the GOP preroll.
+                    // mapped holds the CVPixelBuffer lock until the next mutable call.
+                    check(av_hwframe_map(
+                        self.mapped,
+                        self.frame,
+                        AV_HWFRAME_MAP_READ as i32,
+                    ))?;
+                    let map = &*self.mapped;
+                    ensure!(
+                        map.format == AVPixelFormat::AV_PIX_FMT_NV12 as i32
+                            && map.width == f.width
+                            && map.height == f.height,
+                        "Expected NV12 mapping, got format {}",
+                        map.format
+                    );
+                    let w = self.info.width;
+                    let h = self.info.height;
+                    let rows = |i: usize, height: u32| -> Result<Plane<'_>> {
+                        ensure!(
+                            !map.data[i].is_null() && map.linesize[i] >= w as i32,
+                            "Invalid NV12 stride"
+                        );
+                        let stride = map.linesize[i] as u32;
+                        let len = stride as usize * (height - 1) as usize + w as usize;
+                        Ok(Plane {
+                            width: w,
+                            height,
+                            stride,
+                            bytes: std::slice::from_raw_parts(map.data[i], len),
+                        })
+                    };
+                    let y = rows(0, h)?;
+                    let uv = rows(1, h / 2)?;
+                    let [u, v] = &mut self.chroma;
+                    u.resize((w * h / 4) as usize, 0);
+                    v.resize(u.len(), 0);
+                    let half = (w / 2) as usize;
+                    for ((line, a), b) in uv
+                        .bytes
+                        .chunks(uv.stride as usize)
+                        .zip(u.chunks_exact_mut(half))
+                        .zip(v.chunks_exact_mut(half))
+                    {
+                        for ((pair, x), z) in line[..w as usize].chunks_exact(2).zip(a).zip(b) {
+                            *x = pair[0];
+                            *z = pair[1];
+                        }
+                    }
+                    let [u, v] = self.chroma.each_ref().map(|bytes| Plane {
+                        bytes,
+                        width: w / 2,
+                        height: h / 2,
+                        stride: w / 2,
+                    });
+                    return Ok(Frame {
+                        pts,
+                        planes: [y, u, v],
+                    });
+                }
+                ensure!(
+                    f.format == AVPixelFormat::AV_PIX_FMT_YUV420P as i32,
+                    "Expected software YUV420P"
                 );
                 let plane = |i: usize| -> Result<Plane<'_>> {
                     let width = self.info.width >> usize::from(i != 0);
@@ -240,7 +368,7 @@ impl Decoder {
                         height,
                     })
                 };
-                self.next = Some(index + 1);
+
                 return Ok(Frame {
                     pts,
                     planes: [plane(0)?, plane(1)?, plane(2)?],
@@ -281,6 +409,32 @@ mod tests {
         assert_eq!(d.read(0)?.pts, 0);
         let pts = d.read(1985)?.pts;
         assert_eq!(d.read(1985)?.pts, pts);
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires VideoToolbox and VIDEO_SAMPLE"]
+    fn hardware_matches_cpu_after_seeks() -> Result<()> {
+        let path = std::env::var("VIDEO_SAMPLE")?;
+        let mut sw = Decoder::open_with(Path::new(&path), Backend::Software)?;
+        let mut vt = Decoder::open_with(Path::new(&path), Backend::VideoToolbox)?;
+        let n = sw.info().frames;
+        for idx in [0, 1, 41, 1985 % n, 70, n - 1, 0] {
+            let a = sw.read(idx)?;
+            let b = vt.read(idx)?;
+            assert_eq!(a.pts, b.pts);
+            for (a, b) in a.planes.iter().zip(b.planes.iter()) {
+                for (x, y) in a
+                    .bytes
+                    .chunks(a.stride as usize)
+                    .zip(b.bytes.chunks(b.stride as usize))
+                {
+                    assert!(
+                        x[..a.width as usize] == y[..b.width as usize],
+                        "mismatch at frame {idx}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -18,7 +18,7 @@ Click the video or press Space to play/pause. Drag the bottom bar to seek. Left/
 
 1. Rust uses ffmpeg-sys-next directly with libavformat and libavcodec. One worker owns an open decoder with four software threads. Sequential reads drain the decoder. A discontinuity seeks to a keyframe, flushes stale data and decodes to the exact target timestamp. At most one pending target waits behind the active operation.
 2. Each plane is uploaded with its source stride to one reusable R8 texture. The WGSL shader converts limited-range BT.709 YUV420P to RGB, accounts for left chroma siting and rotates by quarter turns in one pass. wgpu uses Metal. The player also draws a transport strip.
-3. The library can draw to an offscreen target or to a window. Use readback only for validation and offline output. The window avoids CPU readback. This is CPU decoding followed by GPU upload, not zero-copy or hardware decoding.
+3. The library can draw to an offscreen target or to a window. Use readback only for validation and offline output. The window avoids CPU readback. Both decoder paths upload planes to the GPU.
 
 Tested on Apple M4 Pro, macOS 27.2, Rust 1.91.1, FFmpeg 8.1.1 and wgpu 26.0.1. Scope is one zero-based, constant-rate 8-bit SDR clip with even dimensions, known frame count and fixed format, plus its proxy. No audio, VFR, HDR, automatic orientation metadata, multi-track timeline, Windows or built-in encoder. FFmpeg CLI handles only proxy creation and demo packaging.
 
@@ -70,3 +70,7 @@ Total latency includes the decoder call, upload, GPU draw and blocking wait for 
 ## License
 
 [MIT](LICENSE) for this project's code. FFmpeg and other dependencies have their own licenses.
+
+## VideoToolbox decoder
+
+The software decoder is the default. Set `RVE_DECODER=vt` for a strict VideoToolbox run, or `RVE_DECODER=cpu` for software. For example, run `RVE_DECODER=vt cargo run --release --locked -- play /path/to/clip.mp4`. The native decoder requests VideoToolbox frames, skips GOP preroll before mapping the target buffer, and splits interleaved NV12 chroma for the existing shader. This path still uploads planes to Metal. An unavailable backend or unsupported format fails explicitly, so measurements never silently switch decoders.

@@ -42,6 +42,7 @@ pub fn bench(path: &Path, dir: &Path) -> Result<()> {
     let mut refs = BTreeMap::new();
     let targets: Vec<_> = (0..105).map(|i| seek_idx(i, info.frames)).collect();
     let mut summary = File::create(dir.join("summary.txt"))?;
+    writeln!(summary, "decoder={:?}", crate::decode::Backend::from_env()?)?;
     writeln!(
         summary,
         "{} | Metal | {}x{} | {} frames | {:.4} fps",
@@ -173,7 +174,7 @@ pub fn verify(path: &Path, dir: &Path) -> Result<()> {
     let g = Gpu::new(&gpu::instance(), info, None)?;
     let mut worst = 0;
     let mut color = 0;
-    for idx in [0, 41, 70, 1985, 2014, info.frames - 1] {
+    for idx in [0, 41, 70, 1985, 2014, info.frames - 1].map(|i| i % info.frames) {
         let frame = decoder.read(idx)?;
         g.upload.write(&frame);
         let mut base = vec![];
