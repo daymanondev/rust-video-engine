@@ -1,0 +1,172 @@
+use crate::gpu;
+use anyhow::{Context, Result, bail, ensure};
+use rust_video_engine::{
+    audio::{EXPORT_RATE, sample_at, timeline::TimelineMix},
+    timeline::{Clip, Edit, Project, video::Compositor},
+};
+use std::{path::Path, time::Instant};
+
+fn lane(text: &str) -> Result<usize> {
+    text.parse::<usize>()?
+        .checked_sub(1)
+        .context("Lanes start at 1")
+}
+
+pub fn run(args: &[String]) -> Result<()> {
+    let [cmd, file, rest @ ..] = args else {
+        bail!("Expected timeline COMMAND PROJECT.rvt [arguments]")
+    };
+    let path = Path::new(file);
+    match (cmd.as_str(), rest) {
+        ("new", [input]) => return Project::from_video(Path::new(input))?.save(path, false),
+        ("demo", [input, count, layout]) => {
+            ensure!(
+                layout == "grid" || layout == "stack",
+                "Choose grid or stack"
+            );
+            return Project::demo(Path::new(input), count.parse()?, 300, layout == "grid")?
+                .save(path, false);
+        }
+        ("bench", []) => return benchmark(path),
+        _ => {}
+    }
+    let mut p = Project::open(path)?;
+    match (cmd.as_str(), rest) {
+        ("show", []) => {
+            println!("{}", std::fs::read_to_string(path)?);
+            return Ok(());
+        }
+        ("wav", [out]) => return TimelineMix::open(&p, EXPORT_RATE)?.export(Path::new(out)),
+        ("frame", [frame, out]) => return snapshot(&p, frame.parse()?, Path::new(out)),
+        ("add" | "audio", [input, dest, at, source, length]) => {
+            let audio_only = cmd == "audio";
+            let lane = lane(dest)?;
+            let at = if at == "end" {
+                p.tracks
+                    .get(lane)
+                    .and_then(|t| t.last())
+                    .map_or(0, Clip::end)
+            } else {
+                at.parse()?
+            };
+            p.add(
+                lane,
+                Clip {
+                    path: Path::new(input).canonicalize()?,
+                    at,
+                    source: source.parse()?,
+                    length: length.parse()?,
+                    rect: [0., 0., 1., 1.],
+                    opacity: if audio_only { 0. } else { 1. },
+                    gain: 1.,
+                    audio_only,
+                },
+            )?;
+            if audio_only {
+                TimelineMix::open(&p, EXPORT_RATE)?;
+            }
+        }
+        (action, [track, frame, params @ ..]) => {
+            let edit = match (action, params) {
+                ("split", []) => Edit::Split,
+                ("join", []) => Edit::Join,
+                ("remove", []) => Edit::Remove,
+                ("move", [dest, at]) => Edit::Move {
+                    lane: lane(dest)?,
+                    at: at.parse()?,
+                },
+                ("trim", [skip, len]) => Edit::Trim {
+                    skip: skip.parse()?,
+                    length: len.parse()?,
+                },
+                ("levels", [opacity, gain]) => Edit::Levels {
+                    opacity: opacity.parse()?,
+                    gain: gain.parse()?,
+                },
+                _ => bail!("Invalid timeline edit or arguments"),
+            };
+            p.edit(lane(track)?, frame.parse()?, edit)?;
+        }
+        _ => bail!(
+            "Expected new, demo, add, audio, split, join, remove, trim, move, levels, frame, wav, show or bench"
+        ),
+    }
+    p.save(path, true)
+}
+
+fn snapshot(p: &Project, frame: u32, path: &Path) -> Result<()> {
+    ensure!(
+        path.extension().is_some_and(|s| s == "png"),
+        "Expected a .png file"
+    );
+    let gpu = gpu::Gpu::new(&gpu::instance(), p.info(), None)?;
+    let target = gpu.target(0);
+    let mut renderer = Compositor::new(gpu);
+    renderer.prepare(p, frame)?;
+    renderer.draw(&target.create_view(&Default::default()), p.size, true)?;
+    let bytes = renderer.gpu.readback(&target)?;
+    let mut encoder = png::Encoder::new(std::fs::File::create_new(path)?, p.size[0], p.size[1]);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&bytes)?;
+    writer.finish()?;
+    Ok(())
+}
+
+fn benchmark(path: &Path) -> Result<()> {
+    let launch = Instant::now();
+    let p = Project::open(path)?;
+    let info = p.info();
+    ensure!(info.frames >= 300, "Benchmark needs 300 frames");
+    let mix = TimelineMix::open(&p, EXPORT_RATE)?;
+    let gpu = gpu::Gpu::new(&gpu::instance(), info, None)?;
+    let target = gpu.target(0);
+    let view = target.create_view(&Default::default());
+    let mut renderer = Compositor::new(gpu);
+    let mut pcm = vec![0.; 2 * (sample_at(1, info, EXPORT_RATE) + 1)];
+    let mut rows = Vec::with_capacity(210);
+    let targets = [233, 41, 260, 10, 183, 63];
+    let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f64() * 1000.;
+    for (step, frame) in (0..195).chain(targets).chain(targets).enumerate() {
+        let phase = match step {
+            0 => "first",
+            1..=14 => "warmup",
+            15..=194 => "play",
+            195..=200 => "seek",
+            _ => "repeat",
+        };
+        let start = Instant::now();
+        let layers = renderer.prepare(&p, frame)?;
+        let ready = Instant::now();
+        let from = sample_at(frame, info, EXPORT_RATE);
+        let n = sample_at(frame + 1, info, EXPORT_RATE) - from;
+        let voices = mix.render(from, &mut pcm[..n * 2]);
+        std::hint::black_box(&pcm[..n * 2]);
+        let mixed = Instant::now();
+        renderer.draw(&view, p.size, true)?;
+        let done = Instant::now();
+        ensure!(
+            layers == p.tracks.len() && voices == layers,
+            "Benchmark requires active video and audio on every lane"
+        );
+        rows.push((
+            phase,
+            frame,
+            layers,
+            voices,
+            ms(start, ready),
+            ms(ready, mixed),
+            ms(mixed, done),
+            ms(start, done),
+        ));
+        if step == 0 {
+            eprintln!("First composite ms={:.6}", ms(launch, done));
+        }
+    }
+    println!("phase,frame,layers,voices,decode_upload_ms,mix_ms,submit_wait_ms,total_ms");
+    for (phase, frame, layers, voices, decode, mix, draw, total) in rows {
+        println!("{phase},{frame},{layers},{voices},{decode:.6},{mix:.6},{draw:.6},{total:.6}");
+    }
+    Ok(())
+}
