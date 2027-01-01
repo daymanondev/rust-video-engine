@@ -1,8 +1,22 @@
+use rust_video_engine::audio::BINS;
 use wgpu::*;
+
+pub const HEIGHT: f32 = 80.;
+
+pub fn slider(width: f64, x: f64, two: bool, bed: bool) -> u8 {
+    let start = if bed { width / 2. + 8. } else { 52. };
+    let end = if two && !bed {
+        width / 2. - 8.
+    } else {
+        width - 20.
+    };
+    (100. * ((x - start) / (end - start).max(1.)).clamp(0., 1.)).round() as u8
+}
 
 pub struct Controls {
     pipeline: RenderPipeline,
     buffer: Buffer,
+    peaks: Buffer,
     group: BindGroup,
 }
 impl Controls {
@@ -31,23 +45,45 @@ impl Controls {
         });
         let buffer = device.create_buffer(&BufferDescriptor {
             label: None,
-            size: 16,
+            size: 32,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let peaks = device.create_buffer(&BufferDescriptor {
+            label: Some("Track peaks"),
+            size: (BINS * 8) as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let group = device.create_bind_group(&BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: peaks.as_entire_binding(),
+                },
+            ],
         });
         Self {
             pipeline,
             buffer,
+            peaks,
             group,
         }
+    }
+    pub fn set_peaks(&self, queue: &Queue, peaks: &[[f32; 2]]) {
+        assert_eq!(peaks.len(), BINS);
+        let bytes: Vec<u8> = peaks
+            .as_flattened()
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect();
+        queue.write_buffer(&self.peaks, 0, &bytes);
     }
     pub fn draw(
         &self,
@@ -55,7 +91,7 @@ impl Controls {
         queue: &Queue,
         view: &TextureView,
         size: [u32; 2],
-        state: [f32; 4],
+        state: [f32; 8],
     ) {
         let bytes = state.map(f32::to_ne_bytes);
         queue.write_buffer(&self.buffer, 0, bytes.as_flattened());
@@ -73,12 +109,66 @@ impl Controls {
                 })],
                 ..Default::default()
             });
-            let h = 48. * state[1];
+            let h = HEIGHT * state[1];
             p.set_viewport(0., size[1] as f32 - h, size[0] as f32, h, 0., 1.);
             p.set_pipeline(&self.pipeline);
             p.set_bind_group(0, &self.group, &[]);
             p.draw(0..3, 0..1);
         }
         queue.submit([e.finish()]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gain_tracks_clamp_drag_outside_their_own_lane() {
+        assert_eq!(slider(452., 242., false, false), 50);
+        assert_eq!(slider(452., 135., true, false), 50);
+        assert_eq!(slider(452., 333., true, true), 50);
+        assert_eq!(slider(452., 600., true, false), 100);
+        assert_eq!(slider(452., 5., true, true), 0);
+    }
+    #[test]
+    #[ignore = "Requires a Metal adapter"]
+    fn render_two_tracks_and_mute() -> anyhow::Result<()> {
+        let info = crate::decode::Info {
+            width: 904,
+            height: 160,
+            frames: 30,
+            rate: [30, 1],
+        };
+        let gpu = crate::gpu::Gpu::new(&crate::gpu::instance(), info, None)?;
+        let ui = Controls::new(&gpu.device, gpu.format);
+        let queue = &gpu.upload.queue;
+        let peaks: Vec<_> = (0..BINS)
+            .map(|i| [(i % 71) as f32 / 71., (i % 113) as f32 / 113.])
+            .collect();
+        ui.set_peaks(queue, &peaks);
+        let target = gpu.target(0);
+        let view = target.create_view(&Default::default());
+        for muted in [false, true] {
+            ui.draw(
+                &gpu.device,
+                queue,
+                &view,
+                [904, 160],
+                [452., 2., 0.4, 1., 0.8, 0.2, muted as u8 as f32, 2.],
+            );
+            let pixels = gpu.readback(&target)?;
+            let pixel = |x: usize, y: usize| &pixels[4 * (y * 904 + x)..][..3];
+            for (x, y) in [(200, 28), (200, 128), (200, 68), (488, 128)] {
+                let c = pixel(x, y);
+                if muted {
+                    assert!(c[0].abs_diff(c[1]) < 5);
+                } else if y == 68 || x == 488 {
+                    assert!(c[1] > c[0]);
+                } else {
+                    assert!(c[0] > c[1]);
+                }
+            }
+        }
+        Ok(())
     }
 }

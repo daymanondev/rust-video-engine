@@ -1,5 +1,5 @@
 use crate::{
-    controls::Controls,
+    controls::{self, Controls},
     decode::{Decoder, Info},
     gpu::{self, Gpu},
 };
@@ -80,6 +80,7 @@ struct Player {
     pending: Option<Request>,
     mouse: [f64; 2],
     dragging: bool,
+    gain_drag: Option<bool>,
     started: Option<Instant>,
     times: Vec<f64>,
     loaded: bool,
@@ -233,6 +234,7 @@ impl Player {
             pending: None,
             mouse: [0.; 2],
             dragging: false,
+            gain_drag: None,
             started: None,
             times: vec![],
             loaded: false,
@@ -267,7 +269,7 @@ impl Player {
             return Ok(None);
         }
         let scale = self.window.scale_factor() as f32;
-        let bar = (48. * scale) as u32;
+        let bar = (controls::HEIGHT * scale) as u32;
         let (w, h) = (self.config.width, self.config.height);
         if h <= bar || w == 0 {
             return Ok(None);
@@ -295,6 +297,14 @@ impl Player {
         } else {
             display.draw(&view, [w, h - bar], self.turn, false)?;
         }
+        let levels = self.audio.as_ref().map_or([0.; 4], |a| {
+            [
+                f32::from(a.volume) / 100.,
+                f32::from(a.background) / 100.,
+                a.muted as u8 as f32,
+                if a.bed { 2. } else { 1. },
+            ]
+        });
         self.controls.draw(
             &self.gpu.device,
             &self.gpu.upload.queue,
@@ -305,6 +315,10 @@ impl Player {
                 scale,
                 self.frame as f32 / (self.info.frames - 1).max(1) as f32,
                 self.playing as u8 as f32,
+                levels[0],
+                levels[1],
+                levels[2],
+                levels[3],
             ],
         );
         self.window.pre_present_notify();
@@ -312,8 +326,18 @@ impl Player {
         let submitted = Instant::now();
         if !self.playing || self.frame.is_multiple_of(10) {
             let secs = (self.frame as f64 / self.info.fps()) as u32;
+            let sound = self.audio.as_ref().map_or_else(String::new, |a| {
+                let mut text = format!(" · Audio {}%", a.volume);
+                if a.bed {
+                    text.push_str(&format!(" · Bed {}%", a.background));
+                }
+                if a.muted {
+                    text.push_str(" · Muted");
+                }
+                text
+            });
             self.window.set_title(&format!(
-                "Rust Video Engine{}   ·   {:02}:{:02}   ·   #{}   ·   {}°",
+                "Rust Video Engine{}   ·   {:02}:{:02}   ·   #{}   ·   {}°{sound}",
                 if self.showing_proxy { " · Proxy" } else { "" },
                 secs / 60,
                 secs % 60,
@@ -322,6 +346,34 @@ impl Player {
             ));
         }
         Ok(Some(submitted))
+    }
+    fn set_audio(&mut self, audio: Option<Output>) {
+        if let Some(a) = &audio {
+            self.controls.set_peaks(&self.gpu.upload.queue, &a.peaks);
+        }
+        self.audio = audio;
+        self.gain_drag = None;
+        self.start_audio = true;
+    }
+    fn replace_bed(&mut self, path: &Path, bed: Option<&Path>) {
+        if self.playing {
+            self.toggle();
+        }
+        match Output::open(path, bed, self.info, false) {
+            Ok(mut next) => {
+                if self.audio.as_ref().is_some_and(|a| a.muted)
+                    && let Some(a) = &mut next
+                {
+                    a.mute();
+                }
+                self.set_audio(next);
+                self.window.request_redraw();
+            }
+            Err(e) => {
+                eprintln!("Cannot load background track: {e}");
+                self.window.set_title("Cannot load background track");
+            }
+        }
     }
     fn pause_audio(&mut self) {
         if let Some(audio) = &self.audio {
@@ -360,6 +412,15 @@ impl Player {
         self.pause_audio();
         self.request((pos * (self.info.frames - 1) as f64).round() as u32);
     }
+    fn drag_gain(&mut self, bed: bool) {
+        if let Some(a) = &mut self.audio {
+            let width = self.config.width as f64 / self.window.scale_factor();
+            let target = controls::slider(width, self.mouse[0], a.bed, bed);
+            let current = if bed { a.background } else { a.volume };
+            a.adjust(bed, target as i8 - current as i8);
+            self.window.request_redraw();
+        }
+    }
     fn rotate(&mut self) {
         self.turn = (self.turn + 1) % 4;
         self.window.request_redraw();
@@ -377,6 +438,23 @@ impl Player {
                         KeyCode::Escape => el.exit(),
                         KeyCode::Space if !event.repeat => self.toggle(),
                         KeyCode::KeyR if !event.repeat => self.rotate(),
+                        KeyCode::KeyM
+                        | KeyCode::ArrowUp
+                        | KeyCode::ArrowDown
+                        | KeyCode::BracketLeft
+                        | KeyCode::BracketRight => {
+                            if let Some(a) = &mut self.audio {
+                                match code {
+                                    KeyCode::KeyM if !event.repeat => a.mute(),
+                                    KeyCode::ArrowUp => a.adjust(false, 5),
+                                    KeyCode::ArrowDown => a.adjust(false, -5),
+                                    KeyCode::BracketLeft if a.bed => a.adjust(true, -5),
+                                    KeyCode::BracketRight if a.bed => a.adjust(true, 5),
+                                    _ => {}
+                                }
+                                self.window.request_redraw();
+                            }
+                        }
                         KeyCode::ArrowRight | KeyCode::ArrowLeft | KeyCode::Home | KeyCode::End => {
                             self.playing = false;
                             self.pause_audio();
@@ -395,6 +473,9 @@ impl Player {
             WindowEvent::CursorMoved { position, .. } => {
                 let p = position.to_logical::<f64>(self.window.scale_factor());
                 self.mouse = [p.x, p.y];
+                if let Some(bed) = self.gain_drag {
+                    self.drag_gain(bed);
+                }
                 if self.dragging {
                     self.scrub();
                 }
@@ -406,11 +487,25 @@ impl Player {
             } => {
                 let scale = self.window.scale_factor();
                 if state == ElementState::Released {
+                    self.gain_drag = None;
                     if self.dragging {
                         self.dragging = false;
                         self.scrub();
                     }
-                } else if self.mouse[1] < self.config.height as f64 / scale - 48.
+                } else if self.mouse[1] >= self.config.height as f64 / scale - 32. {
+                    if let Some(a) = &mut self.audio {
+                        if self.mouse[0] < 44. {
+                            a.mute();
+                            self.window.request_redraw();
+                        } else {
+                            let bed =
+                                a.bed && self.mouse[0] >= self.config.width as f64 / scale / 2.;
+                            self.gain_drag = Some(bed);
+                            self.drag_gain(bed);
+                        }
+                    }
+                } else if self.mouse[1]
+                    < self.config.height as f64 / scale - f64::from(controls::HEIGHT)
                     || self.mouse[0] < 44.
                 {
                     self.toggle();
@@ -598,7 +693,7 @@ impl ApplicationHandler<Ready> for App {
                         p.info,
                         self.smoke || self.sync,
                     ) {
-                        Ok(audio) => p.audio = audio,
+                        Ok(audio) => p.set_audio(audio),
                         Err(e) if self.bed.is_none() && !self.sync => {
                             eprintln!("Audio disabled: {e}")
                         }
@@ -655,6 +750,29 @@ impl ApplicationHandler<Ready> for App {
         }
     }
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if !self.smoke
+            && !self.sync
+            && !self.trace
+            && std::env::var("RVE_AUDIO").as_deref() != Ok("0")
+            && let Some(p) = self.player.as_mut()
+        {
+            match &event {
+                WindowEvent::DroppedFile(bed) => {
+                    p.replace_bed(&self.path, Some(bed));
+                    return;
+                }
+                WindowEvent::KeyboardInput { event, .. }
+                    if event.physical_key == PhysicalKey::Code(KeyCode::Backspace)
+                        && event.state.is_pressed()
+                        && !event.repeat
+                        && p.audio.as_ref().is_some_and(|a| a.bed) =>
+                {
+                    p.replace_bed(&self.path, None);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some(p) = self.player.as_mut()
             && let Err(e) = p.event(el, event)
         {
