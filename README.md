@@ -80,3 +80,9 @@ The software decoder is the default. Set `RVE_DECODER=vt` for a strict VideoTool
 Run `scripts/proxy.sh /absolute/path/to/clip.mp4` once to create `clip.mp4.proxy.mp4` alongside a local source. The local bundle script generates the same companion file for its own copy. Use files made for that exact source. The player checks modification time, aspect ratio, frame count, rate and the first frame. It falls back to the original when the proxy is missing or fails. These checks cannot identify an unrelated file with the same metadata.
 
 The proxy uses half-size H.264 with a 15-frame GOP. Its decoder and textures stay independent of playback. The window title shows **Proxy** while previewing. Release can take longer than a drag update because the source decoder may need to traverse a long GOP.
+
+## Frame cache
+
+Playback keeps visible YUV rows in a per-source LRU. The original has a 96 MiB pixel budget and the proxy has 16 MiB, with at most 128 entries each. These limits exclude decoder, driver and application memory. A frame larger than its budget bypasses the cache. Small backwards misses rebuild a short run of earlier frames. The worker uses idle time to decode up to five upcoming source frames, checking for new requests between frames. It does not prefetch during proxy scrubbing.
+
+The raw `Decoder` and `bench` paths remain available for comparisons without the cache.

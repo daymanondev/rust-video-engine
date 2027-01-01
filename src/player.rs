@@ -4,6 +4,7 @@ use crate::{
     gpu::{self, Gpu},
 };
 use anyhow::{Context, Result, bail};
+use rust_video_engine::cache::{CachedDecoder, PROXY_BYTES, SOURCE_BYTES};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
@@ -88,13 +89,32 @@ impl Player {
         // the UI, so a slow keyframe seek cannot queue hundreds of stale jobs.
         std::thread::spawn(move || {
             let run = || -> Result<()> {
-                let mut decoder = Decoder::open(&path)?;
+                let mut decoder = CachedDecoder::new(Decoder::open(&path)?, SOURCE_BYTES);
                 let mut preview = proxy
                     .and_then(|(p, _)| {
                         Decoder::open_with(&p, crate::decode::Backend::Software).ok()
                     })
+                    .map(|d| CachedDecoder::new(d, PROXY_BYTES))
                     .zip(proxy_upload);
-                while let Ok(mut request) = rx.recv() {
+                let mut source_active = true;
+                loop {
+                    let mut request = if source_active && decoder.has_prefetch() {
+                        match rx.recv_timeout(Duration::from_millis(3)) {
+                            Ok(r) => r,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if let Err(e) = decoder.prefetch_one() {
+                                    eprintln!("Prefetch stopped: {e}");
+                                }
+                                continue;
+                            }
+                        }
+                    } else if let Ok(r) = rx.recv() {
+                        r
+                    } else {
+                        break;
+                    };
+                    source_active = !request.proxy;
                     if request.proxy
                         && let Some((d, u)) = preview.as_mut()
                     {
