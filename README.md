@@ -2,7 +2,7 @@
 
 A macOS video playback prototype by [Dung Pham](https://github.com/daymanondev). It uses FFmpeg directly for decoding and resampling, wgpu on Metal for drawing and CPAL on Core Audio for sound. The library and the player share the same renderer.
 
-[Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P4.1 startup and memory](docs/p41.md) · [P4 audio and A/V sync](docs/p4.md) · [P3.3 seeking and playback](docs/p33.md) · [P3.2 adaptive cache](docs/p32.md) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
+[Library example](src/lib.rs) · [Decoder](src/decode.rs) · [Color and rotation shader](src/video.wgsl) · [P4.2 audio performance](docs/p42.md) · [P4.1 startup and memory](docs/p41.md) · [P4 audio and A/V sync](docs/p4.md) · [P3.3 seeking and playback](docs/p33.md) · [P3.2 adaptive cache](docs/p32.md) · [P3.1 benchmarks and raw data](docs/p31.md) · [P3 measurements](docs/p3.md) · [Initial methodology](#measurement-boundaries) · [MIT](LICENSE)
 
 ## Try a local clip
 
@@ -30,11 +30,15 @@ engine=target/release/rust-video-engine
 
 Both export commands write a new stereo 48 kHz PCM16 WAV matching the video length. Short tracks end in silence and long ones are trimmed. The two optional linear gains range from 0 to 1 and default to 0.8 and 0.2. The mixer clamps peaks, so reduce levels if the sum clips. Exports refuse to overwrite existing files.
 
+The CLI and [audio::export_wav](src/audio/wav.rs) process 8,192 stereo frames per block. They write one project-length WAV and refuse projects beyond the classic RIFF size limit (about 6 hours 13 minutes at 48 kHz). The older `Mix::open` library API still holds the entire mix in memory and is limited to about 11 minutes 39 seconds at 48 kHz.
+
 ### Preview memory and startup
 
 The [P4.1 benchmark](docs/p41.md) compares launch time and peak resident memory with P4. Preview starts after the first 8,192 stereo frames per track are ready. The waveform appears when background decoding finishes. Seeking beyond the decoded region can delay audio while the worker catches up.
 
-Each track keeps eight pages of audio in RAM (512 KiB of PCM plus a 64 KiB transfer buffer). To preserve exact seeks, the worker writes float stereo samples to a private temporary file. The file can use about 22 MiB per minute at 48 kHz. Closing the track releases it. Preview accepts projects up to 268,435,456 stereo frames, about 93 minutes at 48 kHz, with a 2 GiB scratch limit per track. Have enough free temporary space for both tracks. WAV export still uses the in-memory mixer and its 33,554,432-frame limit, about 11 minutes 39 seconds at 48 kHz.
+Each track keeps eight pages of stereo float audio in RAM (512 KiB of PCM), worker buffers and a page index. For exact seeks, the worker stores decoded audio in a private temporary file. Blocks of 128 frames with identical left and right values store one channel. All-zero blocks need no sample data. Other blocks retain both channels. Closing the track releases the file.
+
+The scratch file can use up to 22 MiB per minute at 48 kHz. The preview limit is 268,435,456 stereo frames, about 93 minutes at 48 kHz, and up to 2 GiB of scratch space per track. Allow enough free space for both tracks. See [P4.2 measurements and limitations](docs/p42.md) for CPU time, temporary storage and WAV export memory.
 
 Set `RVE_AUDIO=0` to play video only. The player can fall back to video alone if the default output is unavailable or the original track cannot load. Explicit background loading reports errors. See [P4 audio measurements](docs/p4.md) for the original mixer and sync methodology.
 
@@ -42,7 +46,7 @@ Set `RVE_AUDIO=0` to play video only. The player can fall back to video alone if
 
 The [P3.3 comparison](docs/p33.md) measured first-visit p95 of **75.37 ms** on an Apple M4 Pro, down from 165.06 ms in a fresh P3.2 run. The seek benchmark used 57.45 MiB more peak resident memory. See the [individual runs and timing data](docs/p33/measurements.md) for the playback results and outliers.
 
-The software player scales H.264 decoder threads from 4 to 12 for sources up to 2,073,600 pixels. Nearby forward H.264 requests can reuse decoder state. Set `RVE_FAST_SEEK=0` for the old four-thread seek policy. Playback prepares one frame ahead and waits for its deadline. Set `RVE_EARLY_FRAME=0` to request the next frame at the deadline. Run `target/release/rust-video-engine pace /path/to/input.mp4` to record 900 video-only presentation intervals as CSV on a clip with at least 901 frames.
+The software player scales H.264 decoder threads from 4 to 12 for sources up to 2,073,600 pixels. Nearby forward H.264 requests can reuse decoder state. Set `RVE_FAST_SEEK=0` for the old four-thread seek policy. Playback prepares one frame ahead and waits for its deadline. When audio is ahead by less than three frames and less than 100 ms, the player requests consecutive pictures to recover. Longer stalls can still cause frame skips to preserve sync. Set `RVE_EARLY_FRAME=0` to request the next frame at the deadline. Run `target/release/rust-video-engine pace /path/to/input.mp4` to record 900 video-only presentation intervals as CSV on a clip with at least 901 frames.
 
 ## Adaptive caching for repeated edits
 
