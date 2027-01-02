@@ -50,6 +50,9 @@ pub fn run(args: &[String]) -> Result<()> {
             println!("{}", std::fs::read_to_string(path)?);
             return Ok(());
         }
+        ("mp4", [out]) => {
+            return rust_video_engine::timeline::mp4::export(&p, Path::new(out), |_| Ok(()));
+        }
         ("wav", [out]) => return TimelineMix::open(&p, EXPORT_RATE)?.export(Path::new(out)),
         ("frame" | "poster", [frame, out]) => {
             return snapshot(&p, frame.parse()?, Path::new(out), cmd == "poster");
@@ -106,7 +109,7 @@ pub fn run(args: &[String]) -> Result<()> {
             p.edit(lane(track)?, frame.parse()?, edit)?;
         }
         _ => bail!(
-            "Expected new, demo, add, audio, split, join, remove, trim, move, levels, frame, wav, show or bench"
+            "Expected new, demo, add, audio, split, join, remove, trim, move, levels, frame, wav, mp4, show or bench"
         ),
     }
     p.save(path, true)

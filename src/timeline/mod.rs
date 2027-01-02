@@ -458,4 +458,5 @@ mod tests {
         Ok(())
     }
 }
+pub mod mp4;
 pub mod video;
