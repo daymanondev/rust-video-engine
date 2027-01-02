@@ -158,10 +158,14 @@ impl Decoder {
     }
 
     pub(crate) fn open_layer(path: &Path, lanes: usize) -> Result<Self> {
+        Self::open_layer_with(path, lanes, Backend::from_env()?)
+    }
+
+    pub(crate) fn open_layer_with(path: &Path, lanes: usize, backend: Backend) -> Result<Self> {
         let cpus = std::thread::available_parallelism().map_or(4, usize::from);
         let mut d = Self::open_impl(
             path,
-            Backend::from_env()?,
+            backend,
             false,
             if cpus / lanes.max(1) < 2 {
                 1
@@ -287,20 +291,31 @@ impl Decoder {
     /// Borrow FFmpeg's current frame until the next request. On a miss or
     /// failed speculation the ordinary checked read remains authoritative.
     pub(crate) fn prime(&mut self, index: u32) {
-        if self.backend == Backend::Software && self.next == Some(index) && index < self.info.frames
-        {
+        if self.backend == Backend::Software {
+            self.prime_next(index);
+        }
+    }
+
+    // The native timeline also speculates one frame. Only the requested
+    // picture is retained for Metal, ahead frames stay owned by FFmpeg.
+    pub(crate) fn prime_next(&mut self, index: u32) {
+        if self.next == Some(index) && index < self.info.frames {
             self.primed = self.decode_to(index).ok().map(|pts| (index, pts));
         }
     }
 
-    pub fn read(&mut self, index: u32) -> Result<Frame<'_>> {
-        let pts = match self.primed {
+    fn select_frame(&mut self, index: u32) -> Result<i64> {
+        match self.primed {
             Some((target, pts)) if target == index => {
                 self.primed = None;
-                pts
+                Ok(pts)
             }
-            _ => self.decode_to(index)?,
-        };
+            _ => self.decode_to(index),
+        }
+    }
+
+    pub fn read(&mut self, index: u32) -> Result<Frame<'_>> {
+        let pts = self.select_frame(index)?;
         // SAFETY: decode_to leaves the requested frame alive until the next
         // mutable decoder call. The returned slices borrow this decoder.
         unsafe {
@@ -400,7 +415,7 @@ impl Decoder {
             self.backend == Backend::VideoToolbox,
             "Native surfaces require VideoToolbox"
         );
-        self.decode_to(index)?;
+        self.select_frame(index)?;
         // SAFETY: AV_PIX_FMT_VIDEOTOOLBOX puts a CVPixelBufferRef in data[3].
         // Retain it before FFmpeg can unref the current frame.
         unsafe { crate::surface::PixelBuffer::retain((*self.frame).data[3].cast()) }
