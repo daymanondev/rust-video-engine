@@ -12,9 +12,13 @@ from p56_report import comparison, process
 from p56_run import fingerprint
 
 
-def report(folder):
-    dest = folder / 'report'
-    dest.mkdir(exist_ok=True)
+def in_cut_window(row):
+    # Include an interval that jumps across the cut on a clock correction.
+    end = int(row['frame'])
+    return end >= 718 and end - int(row['skipped']) <= 722
+
+
+def collect(folder):
     runs, intervals, changes = [], [], []
     reference = None
     for n in (1, 2, 3):
@@ -31,7 +35,7 @@ def report(folder):
             stats, rows = process(path, f'quick-{build}-8', 8, 900, 4)
             gaps = values(rows, 'gap_ms')
             cut = next(row for row in rows if int(row['frame']) >= 720)
-            window = [row for row in rows if 718 <= int(row['frame']) <= 722]
+            window = [row for row in rows if in_cut_window(row)]
             check(window, 'Missing cut window')
             runs.append(dict(pair=n, **stats, max_after_start_ms=max(gaps[1:]),
                              first_prepare_ms=float(rows[0]['prepare_ms']),
@@ -42,6 +46,13 @@ def report(folder):
             intervals.extend(dict(pair=n, build=build, **row) for row in rows)
         changes.append(dict(pair=n, **comparison(*runs[-2:])))
     check(len({r['audio_hz'] for r in runs}) == 1, 'Output rate changed across pairs')
+    return runs, intervals, changes
+
+
+def report(folder):
+    dest = folder / 'report'
+    dest.mkdir(exist_ok=True)
+    runs, intervals, changes = collect(folder)
     write_csv(dest / 'runs.csv', runs)
     write_csv(dest / 'frames.csv', intervals)
     write_csv(dest / 'changes.csv', changes)
