@@ -95,6 +95,8 @@ Click a clip to select its track and set the playhead. Drag the center of the cl
 | Command+= / Command+- / Command+0 | Zoom in, zoom out or fit the full timeline |
 | Horizontal swipe, Shift+Scroll or scrollbar | Pan horizontally when zoomed in. Click the zoom readout to fit |
 | N or Snap | Toggle magnetic snapping for trim and move drags |
+| C or CC | Show or hide the captions sidebar |
+| B | Toggle burned-in caption visibility |
 | Hold Option (Alt) while dragging | Temporarily bypass snapping |
 | Delete / Backspace | Remove the selected clip, leaving a gap |
 | Ripple or Shift+Delete / Shift+Backspace | Remove the selected clip and move later clips on its track earlier by its duration |
@@ -102,7 +104,7 @@ Click a clip to select its track and set the playhead. Drag the center of the cl
 | E or Export | Export the current timeline to MP4. Press Escape to cancel |
 | Escape or close | Exit. When there are unsaved edits, close again to discard them |
 
-Drop a supported video to add it at the playhead on a new track. A new video initially covers the canvas. Adjust opacity or press G to see earlier tracks. Dropping a standalone WAV, MP3, M4A, FLAC or AAC adds an audio-only clip through the end of the timeline with 20% gain. Save before dropping another project. Opening a different project starts a new history.
+Drop a supported video to add it at the playhead on a new track. A new video initially covers the canvas. Adjust opacity or press G to see earlier tracks. Dropping a standalone WAV, MP3, M4A, FLAC or AAC adds an audio-only clip through the end of the timeline with 20% gain. Dropping a `.srt` subtitle file imports its cues (as one undo step) and opens the captions sidebar. Save before dropping another project. Opening a different project starts a new history.
 
 ## Trim and ripple delete
 
@@ -144,6 +146,15 @@ The inspector strip directly below the toolbar acts on the clip selected at the 
 
 - **Autosave and crash recovery.** While the editor has unsaved changes, it writes an atomic recovery sidecar at `<project>.rvt.autosave` about 1.5 seconds after the last edit (and immediately when prompted before closing). Saving (**S**), undoing back to the saved state, or confirming discard (pressing **Escape** or closing twice) removes the sidecar. Reopening after an unexpected exit automatically loads the recovered timeline as unsaved edits with the saved file preserved underneath, so **Command+Z** reverts directly to the saved version, **S** saves the recovered edits, or closing twice discards them. Run `timeline recover PROJECT.rvt` from the CLI to apply a matching autosave directly to the project file.
 - **Missing media and relinking.** If a referenced file is moved or missing when opening the editor, the project still opens with missing clips highlighted in crimson (`MISSING <filename>`). Playback skips missing clips and export is blocked until every clip is online. Drop a replacement file onto the window to relink it (matched by filename, or automatically when only one file is missing), restore the original file and refocus the window to reconnect automatically, or run `timeline relink PROJECT.rvt TARGET NEW_FILE` (`--all-missing` matches all offline clips). Non-ASCII and macOS NFD filenames remain intact in UTF-8 on disk and in `.rvt` files while folding cleanly to ASCII inside the timeline UI.
+
+## Captions and SRT burn-in
+
+Projects store optional UTF-8 caption cues (`[at, at + length)` half-open frame intervals) and a `hide_captions` flag in `.rvt` JSON. Projects without captions serialize identically to earlier versions.
+
+- **Sidebar and in-place editing.** Press **C** or click the **CC** pill beside **Snap** to toggle the captions sidebar (it opens automatically when opening a project that already contains captions or dropping a `.srt` file). Click any cue card to seek to its start and edit the text in place with live video burn-in preview. Press **Enter** to apply, **Shift+Enter** for a new line, **Escape** to cancel, or **Command+V** to paste. macOS input methods (IME) are supported while editing, and clearing a cue's text removes it on commit.
+- **Controls and markers.** Use **+ Add** to insert a cue at the playhead, **Burn: On / Off** (**B**) to toggle burned-in rendering, **Save SRT** to write a non-clobbering `<project>-captions.srt` file beside the project, and **Del** on the active card to remove a cue. Caption ranges appear as thin bars directly below the seek ruler (gold for the active cue, teal when burn-in is enabled, muted when hidden), and clip moves and trims snap magnetically to caption edges.
+- **Shared Unicode burn-in.** Live preview, ruler scrubbing, `timeline frame`, `timeline poster` and `timeline mp4` all render captions through the same CoreText + CoreGraphics + Metal overlay with automatic font fallback (including Vietnamese NFC/NFD diacritics, CJK and emoji), word/character wrapping, rounded translucent pills and outlined glyphs sized proportionally to the video canvas.
+- **SRT import and export.** Importing `.srt` handles UTF-8 BOM, CRLF/LF line endings, comma or dot millisecond separators, optional trailing position tags, multi-line cues, exact rational frame conversion and deterministic overlap resolution (same-start cues merge; staggered overlaps hand off cleanly). Deleting caption text never alters video clips; cutting video remains a separate command.
 
 ## Undo and redo
 
@@ -198,6 +209,13 @@ Run `timeline COMMAND PROJECT.rvt` followed by the arguments below. Tracks start
 | `move` | `TRACK FRAME DEST START` | Set the destination track and new start |
 | `trim` | `TRACK FRAME SKIP LENGTH` | Drop SKIP frames at the beginning and keep LENGTH. The start advances by SKIP |
 | `levels` | `TRACK FRAME OPACITY GAIN` | Set both values in the range 0–1 |
+| `srt-import` | `INPUT.srt` | Import UTF-8 SRT cues into the project and enable burn-in |
+| `srt-export` | `OUTPUT.srt` | Write captions to a new UTF-8 SRT file |
+| `caption-add` | `AT LENGTH TEXT` | Insert a caption cue spanning `[AT, AT + LENGTH)` frames |
+| `caption-edit` | `FRAME TEXT` | Replace the text of the caption cue active at FRAME |
+| `caption-retime` | `FRAME NEW_AT NEW_LENGTH` | Move or resize the caption cue active at FRAME |
+| `caption-remove` | `FRAME` or `--all` | Remove the caption cue active at FRAME or clear all cues |
+| `captions` | `on` or `off` | Show or hide burned-in captions in preview and export |
 | `recover` | None | Apply a matching `.rvt.autosave` recovery file and save |
 | `relink` | `TARGET NEW_FILE` | Relink matching clips (exact path, filename or `--all-missing`) |
 | `proxy` | None | Build or verify cached half-size proxies for all video clips |
