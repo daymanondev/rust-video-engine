@@ -8,7 +8,9 @@ pub(super) fn targets(
     playhead: u32,
     exclude: Option<(usize, usize)>,
 ) -> Vec<u32> {
-    let mut out = Vec::with_capacity(project.tracks.iter().map(Vec::len).sum::<usize>() * 2 + 3);
+    let mut out = Vec::with_capacity(
+        project.tracks.iter().map(Vec::len).sum::<usize>() * 2 + project.captions.len() * 2 + 3,
+    );
     out.push(0);
     out.push(playhead);
     out.push(project.info().frames);
@@ -20,6 +22,10 @@ pub(super) fn targets(
             out.push(clip.at);
             out.push(clip.end());
         }
+    }
+    for cap in &project.captions {
+        out.push(cap.at);
+        out.push(cap.end());
     }
     out.sort_unstable();
     out.dedup();

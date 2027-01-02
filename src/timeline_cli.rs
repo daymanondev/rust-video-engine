@@ -95,6 +95,36 @@ pub fn run(args: &[String]) -> Result<()> {
         ("mp4", [out]) => {
             return rust_video_engine::timeline::mp4::export(&p, Path::new(out), |_| Ok(()));
         }
+        ("srt-export", [out]) => {
+            let count = p.export_srt(Path::new(out), false)?;
+            println!("Exported {count} caption(s) to {out}");
+            return Ok(());
+        }
+        ("srt-import", [input]) => {
+            let count = p.import_srt(Path::new(input))?;
+            println!("Imported {count} caption(s) from {input}");
+        }
+        ("caption-add", [at, length, text]) => {
+            p.add_caption(at.parse()?, length.parse()?, text)?;
+        }
+        ("caption-edit", [frame, text]) => {
+            p.edit_caption_at(frame.parse()?, text)?;
+        }
+        ("caption-retime", [frame, new_at, new_length]) => {
+            p.retime_caption_at(frame.parse()?, new_at.parse()?, new_length.parse()?)?;
+        }
+        ("caption-remove", [target]) => {
+            if target == "--all" {
+                p.clear_captions();
+            } else {
+                p.remove_caption_at(target.parse()?)?;
+            }
+        }
+        ("captions", [state]) => match state.as_str() {
+            "on" => p.hide_captions = false,
+            "off" => p.hide_captions = true,
+            _ => bail!("Expected on or off"),
+        },
         ("wav", [out]) => return TimelineMix::open(&p, EXPORT_RATE)?.export(Path::new(out)),
         ("frame" | "poster", [frame, out]) => {
             return snapshot(&p, frame.parse()?, Path::new(out), cmd == "poster");
@@ -157,7 +187,7 @@ pub fn run(args: &[String]) -> Result<()> {
             p.edit(lane(track)?, frame.parse()?, edit)?;
         }
         _ => bail!(
-            "Expected new, demo, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, levels, recover, relink, proxy, clear-proxies, frame, poster, wav, mp4, show, scrub or bench"
+            "Expected new, demo, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, levels, srt-import, srt-export, caption-add, caption-edit, caption-retime, caption-remove, captions, recover, relink, proxy, clear-proxies, frame, poster, wav, mp4, show, scrub or bench"
         ),
     }
     p.save(path, true)

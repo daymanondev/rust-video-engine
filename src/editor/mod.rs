@@ -1,3 +1,4 @@
+mod captions;
 mod diagnostics;
 mod export;
 mod history;
@@ -250,6 +251,10 @@ struct Editor {
     proxies: Option<proxy_cache::ProxyCache>,
     autosave_due: Option<Instant>,
     missing: HashSet<PathBuf>,
+    captions_open: bool,
+    captions_scroll: f32,
+    caption_edit: Option<captions::CaptionEdit>,
+    captions_panel: captions::CaptionsPanel,
     export: Option<export::Job>,
     history: History,
     modifiers: ModifiersState,
@@ -357,6 +362,8 @@ impl Editor {
             );
         }
         let panel = panel::Panel::new(&gpu, window.scale_factor());
+        let captions_panel = captions::CaptionsPanel::new(&gpu);
+        let captions_open = !smoke && !project.captions.is_empty();
         let mut video = timeline_video(gpu)?;
         video.measure = matches!(mode, Mode::Trace { .. });
         let (waveforms, proxies) = if mode == Mode::Preview {
@@ -406,6 +413,10 @@ impl Editor {
             proxies,
             autosave_due: None,
             missing,
+            captions_open,
+            captions_scroll: 0.0,
+            caption_edit: None,
+            captions_panel,
             export: None,
             modifiers: ModifiersState::empty(),
             smoke,
@@ -426,10 +437,15 @@ impl Editor {
         self.snap_enabled && !self.modifiers.alt_key()
     }
     fn viewport(&self) -> [u32; 2] {
-        let bar =
-            (panel::height(self.project.tracks.len()) * self.window.scale_factor() as f32) as u32;
+        let scale = self.window.scale_factor() as f32;
+        let bar = (panel::height(self.project.tracks.len()) * scale) as u32;
+        let sidebar = if self.captions_open && !self.smoke {
+            (captions::sidebar_width(self.size()[0]) * scale).round() as u32
+        } else {
+            0
+        };
         [
-            self.config.width,
+            self.config.width.saturating_sub(sidebar).max(1),
             self.config.height.saturating_sub(bar).max(1),
         ]
     }
@@ -569,18 +585,54 @@ impl Editor {
             .replay
             .as_mut()
             .filter(|_| self.replaying && self.scrub.is_none());
+        let live_caption_storage = self.caption_edit.as_ref().and_then(|ed| {
+            if self.project.hide_captions {
+                return None;
+            }
+            let (at, len) = ed.range;
+            if shown >= at && shown < at.saturating_add(len) {
+                let (display, _) = ed.display_text();
+                Some(display)
+            } else {
+                None
+            }
+        });
+        let caption_override = live_caption_storage
+            .as_deref()
+            .map(|text| (!text.trim().is_empty()).then_some(text));
         if replay
             .as_ref()
             .is_some_and(|r| r.restore(&video.gpu, &output.texture, shown))
         {
             self.restored += 1;
         } else {
-            video.draw(&view, size, false)?;
+            video.draw_with_caption(&view, size, false, caption_override)?;
             if let Some(cache) = replay {
                 cache.record(&video.gpu, &output.texture, shown);
             }
         }
         let panel = self.video.measure.then(Instant::now);
+        if self.captions_open && self.mode.panel() && !self.smoke {
+            let [win_w, win_h] = self.size();
+            let sw = captions::sidebar_width(win_w);
+            let sh = (win_h - panel::height(self.project.tracks.len())).max(1.0);
+            let max_sc = captions::max_scroll(&self.project, self.caption_edit.as_ref(), sw, sh);
+            self.captions_scroll = self.captions_scroll.clamp(0.0, max_sc);
+            let px_x = size[0] as f32;
+            let px_w = self.config.width.saturating_sub(size[0]) as f32;
+            let px_h = size[1] as f32;
+            self.captions_panel.draw(
+                &self.video.gpu,
+                &view,
+                [px_x, 0.0, px_w, px_h],
+                [sw, sh],
+                self.window.scale_factor(),
+                self.captions_scroll,
+                shown,
+                &self.project,
+                self.caption_edit.as_ref(),
+            );
+        }
         if self.mode.panel() {
             self.panel.draw(
                 &self.video.gpu,
@@ -599,6 +651,7 @@ impl Editor {
                     playing: self.start.is_some(),
                     history: Some(&self.history),
                     snap_enabled: self.snap_enabled,
+                    captions_open: self.captions_open,
                     snap_guide,
                     move_ghost: move_ghost.as_ref().map(|(g, _, _)| *g),
                     waveforms: self.waveforms.as_ref().map(panel::Waveforms::Cache),
@@ -955,6 +1008,8 @@ impl Editor {
         self.move_drag = None;
         self.scroll_drag = None;
         self.level_drag = None;
+        self.caption_edit = None;
+        self.window.set_ime_allowed(false);
         self.lane = position.lane;
         self.frame = position.frame;
         let total = self.project.info().frames;
@@ -1201,12 +1256,204 @@ impl Editor {
         self.window.request_redraw();
     }
 
+    fn cancel_caption_edit(&mut self) -> bool {
+        if self.caption_edit.take().is_none() {
+            return false;
+        }
+        self.window.set_ime_allowed(false);
+        self.prepared = None;
+        self.note = "Canceled caption edit".into();
+        self.window.request_redraw();
+        true
+    }
+
+    fn commit_caption_edit(&mut self) -> Result<bool> {
+        let Some(ed) = self.caption_edit.take() else {
+            return Ok(false);
+        };
+        self.window.set_ime_allowed(false);
+        let text = rust_video_engine::timeline::srt::normalize_text(&ed.draft);
+        let pos = Position {
+            lane: self.lane,
+            frame: self.frame,
+        };
+        if let Some(idx) = ed.index {
+            if idx >= self.project.captions.len() {
+                return Ok(false);
+            }
+            let mut draft = self.project.clone();
+            let action = if text.is_empty() {
+                draft.remove_caption_index(idx)?;
+                "Deleted caption"
+            } else {
+                draft.set_caption_text(idx, &text)?;
+                "Edited caption"
+            };
+            if let Some(next) = self.history.record(&mut self.project, pos, pos, draft) {
+                self.changed(next, action);
+                return Ok(true);
+            }
+        } else if !text.is_empty() {
+            let mut draft = self.project.clone();
+            draft.add_caption(ed.range.0, ed.range.1, &text)?;
+            let after = Position {
+                lane: self.lane,
+                frame: ed.range.0.min(draft.info().frames.saturating_sub(1)),
+            };
+            if let Some(next) = self.history.record(&mut self.project, pos, after, draft) {
+                self.changed(next, "Added caption");
+                return Ok(true);
+            }
+        }
+        self.prepared = None;
+        Ok(false)
+    }
+
+    fn toggle_captions_sidebar(&mut self) -> Result<()> {
+        if self.captions_open {
+            self.commit_caption_edit()?;
+            self.captions_open = false;
+            self.note = "Captions hidden     |     C  Show captions sidebar".into();
+        } else {
+            self.captions_open = true;
+            self.note =
+                "Captions     |     Click a cue to edit     |     B  Toggle burn-in     |     Drop .srt to import"
+                    .into();
+        }
+        self.replay = None;
+        self.window.request_redraw();
+        Ok(())
+    }
+
+    fn toggle_burn_captions(&mut self) -> Result<()> {
+        self.pause();
+        self.commit_caption_edit()?;
+        let mut draft = self.project.clone();
+        draft.hide_captions = !draft.hide_captions;
+        let pos = Position {
+            lane: self.lane,
+            frame: self.frame,
+        };
+        let label = if draft.hide_captions {
+            "Caption burn-in off"
+        } else {
+            "Caption burn-in on"
+        };
+        if let Some(next) = self.history.record(&mut self.project, pos, pos, draft) {
+            self.changed(next, label);
+        }
+        Ok(())
+    }
+
+    fn begin_add_caption(&mut self) -> Result<()> {
+        self.pause();
+        self.commit_caption_edit()?;
+        self.captions_open = true;
+        self.replay = None;
+        if let Some((idx, cue)) = self.project.active_caption(self.frame) {
+            self.frame = cue.at;
+            self.caption_edit = Some(captions::CaptionEdit::existing(idx, cue));
+            self.window.set_ime_allowed(true);
+            self.note = "Editing caption     |     Enter  Apply     |     Shift+Enter  New line     |     Esc  Cancel".into();
+            return Ok(());
+        }
+        let Some((at, len)) = self.project.next_caption_slot(self.frame) else {
+            anyhow::bail!("No room to add a caption at playhead");
+        };
+        self.caption_edit = Some(captions::CaptionEdit::new_cue(at, len));
+        self.window.set_ime_allowed(true);
+        self.note =
+            "New caption     |     Enter  Apply     |     Shift+Enter  New line     |     Esc  Cancel"
+                .into();
+        Ok(())
+    }
+
+    fn export_project_srt(&mut self) -> Result<()> {
+        self.commit_caption_edit()?;
+        ensure!(!self.project.captions.is_empty(), "No captions to export");
+        let dest = captions::srt_destination(&self.path)?;
+        self.project.export_srt(&dest, false)?;
+        let name = dest
+            .file_name()
+            .map(|s| typeface::ascii_label(&s.to_string_lossy()))
+            .unwrap_or_else(|| "captions.srt".into());
+        self.note = format!("Saved captions to project folder     |     {name}");
+        Ok(())
+    }
+
+    fn delete_caption_index(&mut self, index: usize) -> Result<()> {
+        self.pause();
+        self.caption_edit = None;
+        self.window.set_ime_allowed(false);
+        let mut draft = self.project.clone();
+        draft.remove_caption_index(index)?;
+        let pos = Position {
+            lane: self.lane,
+            frame: self.frame,
+        };
+        if let Some(next) = self.history.record(&mut self.project, pos, pos, draft) {
+            self.changed(next, "Deleted caption");
+        }
+        Ok(())
+    }
+
+    fn sidebar_click(&mut self, sx: f32, sy: f32) -> Result<()> {
+        let [win_w, win_h] = self.size();
+        let sw = captions::sidebar_width(win_w);
+        let sh = (win_h - panel::height(self.project.tracks.len())).max(1.0);
+        let hit = captions::hit_test(
+            [sx, sy],
+            [sw, sh],
+            self.captions_scroll,
+            self.frame,
+            &self.project,
+            self.caption_edit.as_ref(),
+        );
+        match hit {
+            captions::SidebarHit::Close => self.toggle_captions_sidebar()?,
+            captions::SidebarHit::Add => self.begin_add_caption()?,
+            captions::SidebarHit::ToggleBurn => self.toggle_burn_captions()?,
+            captions::SidebarHit::ExportSrt => self.export_project_srt()?,
+            captions::SidebarHit::DeleteCue(idx) => self.delete_caption_index(idx)?,
+            captions::SidebarHit::Cue(idx) => {
+                if self.caption_edit.as_ref().and_then(|e| e.index) == Some(idx) {
+                    return Ok(());
+                }
+                self.pause();
+                self.commit_caption_edit()?;
+                if let Some(cue) = self.project.captions.get(idx) {
+                    let target_frame = cue.at.min(self.project.info().frames.saturating_sub(1));
+                    self.frame = target_frame;
+                    self.view
+                        .ensure_visible(self.frame, self.project.info().frames);
+                    self.prepared = None;
+                    self.caption_edit = Some(captions::CaptionEdit::existing(idx, cue));
+                    self.window.set_ime_allowed(true);
+                    self.note = "Editing caption     |     Enter  Apply     |     Shift+Enter  New line     |     Esc  Cancel".into();
+                }
+            }
+            captions::SidebarHit::Body => {
+                self.commit_caption_edit()?;
+            }
+        }
+        Ok(())
+    }
+
     fn pointer(&mut self, pressed: bool) -> Result<()> {
         let [w, h] = self.size();
         let top = h - panel::height(self.project.tracks.len());
         let bar_y = panel::scrollbar_y(h, self.project.tracks.len());
         let [x, y] = self.mouse;
         let frame = self.cursor_frame();
+        if pressed && self.captions_open && !self.smoke && y < top {
+            let sw = captions::sidebar_width(w);
+            if x >= w - sw {
+                return self.sidebar_click(x - (w - sw), y);
+            }
+        }
+        if pressed && self.caption_edit.is_some() {
+            self.commit_caption_edit()?;
+        }
         if !pressed && self.scroll_drag.take().is_some() {
             self.window.set_cursor(CursorIcon::Default);
             return Ok(());
@@ -1271,6 +1518,14 @@ impl Editor {
                     return Err(err);
                 }
             }
+            return Ok(());
+        }
+        if pressed
+            && self
+                .panel
+                .over_captions_pill(x, y, [w, h], self.project.info().frames)
+        {
+            self.toggle_captions_sidebar()?;
             return Ok(());
         }
         if pressed
@@ -1429,6 +1684,20 @@ impl Editor {
         {
             return self.detach_audio();
         }
+        if key == KeyC
+            && !self.modifiers.super_key()
+            && !self.modifiers.control_key()
+            && !self.modifiers.alt_key()
+        {
+            return self.toggle_captions_sidebar();
+        }
+        if key == KeyB
+            && !self.modifiers.super_key()
+            && !self.modifiers.control_key()
+            && !self.modifiers.alt_key()
+        {
+            return self.toggle_burn_captions();
+        }
         if matches!(
             key,
             SuperLeft
@@ -1488,6 +1757,27 @@ impl Editor {
     }
     fn drop_media(&mut self, path: &Path) -> Result<()> {
         self.pause();
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
+        {
+            self.commit_caption_edit()?;
+            let mut draft = self.project.clone();
+            let count = draft.import_srt(path)?;
+            let pos = Position {
+                lane: self.lane,
+                frame: self.frame,
+            };
+            self.captions_open = true;
+            self.captions_scroll = 0.0;
+            if let Some(next) = self.history.record(&mut self.project, pos, pos, draft) {
+                self.changed(next, &format!("Imported {count} caption(s)"));
+            } else {
+                self.replay = None;
+                self.note = format!("Imported {count} caption(s)");
+            }
+            return Ok(());
+        }
         if path.extension().is_some_and(|e| e == "rvt") {
             ensure!(
                 !self.history.dirty(&self.project),
@@ -1533,6 +1823,10 @@ impl Editor {
             self.view.ensure_visible(frame, project.info().frames);
             self.project = project;
             self.missing = missing;
+            self.captions_open = !self.smoke && !self.project.captions.is_empty();
+            self.captions_scroll = 0.0;
+            self.caption_edit = None;
+            self.window.set_ime_allowed(false);
             self.autosave_due = None;
             if let Some(wf) = &mut self.waveforms {
                 wf.reset(&self.project);
@@ -1661,6 +1955,9 @@ impl ApplicationHandler for App {
                 if e.cancel_drags() {
                     return;
                 }
+                if e.cancel_caption_edit() {
+                    return;
+                }
                 if let Some(job) = &e.export {
                     job.cancel();
                     e.note = job.status();
@@ -1754,6 +2051,31 @@ impl ApplicationHandler for App {
                 return;
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                let [win_w, win_h] = e.size();
+                let top = win_h - panel::height(e.project.tracks.len());
+                if e.captions_open
+                    && !e.smoke
+                    && e.mouse[1] < top
+                    && e.mouse[0] >= win_w - captions::sidebar_width(win_w)
+                {
+                    let scale_factor = e.window.scale_factor() as f32;
+                    let dy = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y * 28.0,
+                        MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / scale_factor,
+                    };
+                    if dy != 0.0 {
+                        let sw = captions::sidebar_width(win_w);
+                        let max_sc = captions::max_scroll(
+                            &e.project,
+                            e.caption_edit.as_ref(),
+                            sw,
+                            top.max(1.0),
+                        );
+                        e.captions_scroll = (e.captions_scroll - dy).clamp(0.0, max_sc);
+                        e.window.request_redraw();
+                    }
+                    return;
+                }
                 if e.trim.is_none()
                     && e.level_drag.is_none()
                     && e.move_drag.is_none()
@@ -1862,8 +2184,38 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } => e.pointer(state == ElementState::Pressed),
+            WindowEvent::Ime(ime) if e.caption_edit.is_some() => {
+                if let Some(ed) = &mut e.caption_edit
+                    && ed.handle_ime(ime)
+                {
+                    e.window.request_redraw();
+                }
+                return;
+            }
             WindowEvent::KeyboardInput { .. } if e.trim.is_some() || e.level_drag.is_some() => {
                 return;
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if e.caption_edit.is_some() && event.state == ElementState::Pressed =>
+            {
+                let outcome = e
+                    .caption_edit
+                    .as_mut()
+                    .map_or(captions::EditOutcome::Noop, |ed| {
+                        ed.handle_key(&event, e.modifiers)
+                    });
+                match outcome {
+                    captions::EditOutcome::Continue => {
+                        e.window.request_redraw();
+                        return;
+                    }
+                    captions::EditOutcome::Noop => return,
+                    captions::EditOutcome::Cancel => {
+                        e.cancel_caption_edit();
+                        return;
+                    }
+                    captions::EditOutcome::Commit => e.commit_caption_edit().map(|_| ()),
+                }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let PhysicalKey::Code(key) = event.physical_key else {
@@ -1992,6 +2344,7 @@ pub fn poster(
             playing: false,
             history: None,
             snap_enabled: true,
+            captions_open: false,
             snap_guide: None,
             move_ghost: None,
             waveforms: Some(panel::Waveforms::Map(&waveforms)),
@@ -2144,6 +2497,7 @@ mod tests {
                     playing: false,
                     history: Some(&history),
                     snap_enabled: true,
+                    captions_open: false,
                     snap_guide: Some(240),
                     move_ghost: Some(panel::MoveGhost {
                         lane: 1,
@@ -2338,6 +2692,7 @@ mod tests {
                 playing: false,
                 history: None,
                 snap_enabled: true,
+                captions_open: false,
                 snap_guide: None,
                 move_ghost: None,
                 waveforms: Some(panel::Waveforms::Map(&map)),
@@ -2580,6 +2935,93 @@ mod tests {
             .is_some()
         );
         assert!(rust_video_engine::proxy::clear_cache_in(&proxy_dir)? >= 1);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires VIDEO_SAMPLE with at least 90 frames, Metal and FFmpeg"]
+    fn p76_captions_srt_unicode_burn_in_and_mp4_round_trip() -> Result<()> {
+        let source = PathBuf::from(std::env::var_os("VIDEO_SAMPLE").unwrap());
+        let dir = tempfile::tempdir()?;
+        let srt_in = dir.path().join("vietnamese.srt");
+        std::fs::write(
+            &srt_in,
+            "\u{FEFF}1\r\n00:00:00,000 --> 00:00:01,500\r\nXin chào! Đây là phụ đề tiếng Việt.\r\n\r\n2\r\n00:00:01,500 --> 00:00:03,000\r\n日本語テスト 🐝\r\n",
+        )?;
+
+        let mut p = Project::demo(&source, 1, 90, false)?;
+        assert_eq!(p.import_srt(&srt_in)?, 2);
+        assert_eq!(p.captions[0].at, 0);
+        assert_eq!(p.captions[0].length, 45);
+        assert_eq!(p.captions[1].at, 45);
+        assert_eq!(p.captions[1].length, 45);
+
+        // Save/reopen preserves UTF-8 captions and SRT export round-trips cleanly.
+        let rvt = dir.path().join("captions.rvt");
+        p.save(&rvt, false)?;
+        assert_eq!(Project::open(&rvt)?, p);
+        let srt_out = dir.path().join("out.srt");
+        assert_eq!(p.export_srt(&srt_out, false)?, 2);
+        let mut reloaded = Project::open(&rvt)?;
+        reloaded.import_srt(&srt_out)?;
+        assert_eq!(reloaded.captions, p.captions);
+
+        // Compare compositor output with captions enabled vs hidden on frame 10.
+        let gpu = gpu::Gpu::new(&gpu::instance(), p.info(), None)?;
+        let target = gpu.target_size(p.size);
+        let view_tex = target.create_view(&Default::default());
+        let mut comp = Compositor::new(gpu);
+        comp.prepare(&p, 10)?;
+        comp.draw(&view_tex, p.size, true)?;
+        let burned = comp.gpu.readback(&target)?;
+
+        let mut hidden = p.clone();
+        hidden.hide_captions = true;
+        comp.prepare(&hidden, 10)?;
+        comp.draw(&view_tex, p.size, true)?;
+        let clean = comp.gpu.readback(&target)?;
+
+        // Bottom caption band must differ strongly; top region must stay byte-identical.
+        let w = p.size[0] as usize;
+        let h = p.size[1] as usize;
+        let top_bytes = w * (h / 4) * 4;
+        assert_eq!(&burned[..top_bytes], &clean[..top_bytes]);
+        let bot_start = w * (h * 3 / 4) * 4;
+        let changed = burned[bot_start..]
+            .chunks_exact(4)
+            .zip(clean[bot_start..].chunks_exact(4))
+            .filter(|(a, b)| a[0].abs_diff(b[0]) > 20 || a[1].abs_diff(b[1]) > 20)
+            .count();
+        assert!(
+            changed > 500,
+            "expected visible burned-in subtitle pixels, got {changed}"
+        );
+
+        // Export MP4 with burned-in captions and verify decoded frame differs from clean export.
+        let mp4_burned = dir.path().join("burned.mp4");
+        let mp4_clean = dir.path().join("clean.mp4");
+        mp4::export(&p, &mp4_burned, |_| Ok(()))?;
+        mp4::export(&hidden, &mp4_clean, |_| Ok(()))?;
+        let mut d_burned = Decoder::open(&mp4_burned)?;
+        let mut d_clean = Decoder::open(&mp4_clean)?;
+        let fb = d_burned.read(10)?;
+        let fc = d_clean.read(10)?;
+        let mut y_diff = 0usize;
+        for row in (h * 3 / 4)..h {
+            let a = &fb.planes[0];
+            let b = &fc.planes[0];
+            for col in 0..w {
+                let va = a.bytes[row * a.stride as usize + col];
+                let vb = b.bytes[row * b.stride as usize + col];
+                if va.abs_diff(vb) > 25 {
+                    y_diff += 1;
+                }
+            }
+        }
+        assert!(
+            y_diff > 500,
+            "expected burned-in subtitle in MP4 output, got {y_diff}"
+        );
         Ok(())
     }
 }

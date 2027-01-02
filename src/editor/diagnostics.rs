@@ -302,6 +302,7 @@ pub fn stages(path: &std::path::Path) -> Result<()> {
                 playing: true,
                 history: None,
                 snap_enabled: true,
+                captions_open: false,
                 snap_guide: None,
                 move_ghost: None,
                 waveforms: None,

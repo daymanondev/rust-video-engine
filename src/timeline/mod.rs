@@ -85,6 +85,10 @@ pub struct Project {
     pub size: [u32; 2],
     pub rate: [i32; 2],
     pub tracks: Vec<Vec<Clip>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captions: Vec<Caption>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_captions: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +157,8 @@ impl Project {
             size: info.size(0),
             rate: info.rate,
             tracks: vec![vec![clip]],
+            captions: Vec::new(),
+            hide_captions: false,
         })
     }
     fn grid(count: usize) -> (usize, usize) {
@@ -253,7 +259,152 @@ impl Project {
                 );
             }
         }
+        let mut next_caption = 0u32;
+        for cap in &self.captions {
+            ensure!(
+                cap.length > 0 && cap.at.checked_add(cap.length).is_some(),
+                "Invalid caption frame range"
+            );
+            ensure!(
+                cap.at >= next_caption,
+                "Captions overlap or are out of order"
+            );
+            srt::validate_text(&cap.text)?;
+            next_caption = cap.end();
+        }
         Ok(())
+    }
+
+    pub fn active_caption(&self, frame: u32) -> Option<(usize, &Caption)> {
+        let past = self.captions.partition_point(|c| c.at <= frame);
+        let index = past.checked_sub(1)?;
+        let cap = self.captions.get(index)?;
+        cap.contains(frame).then_some((index, cap))
+    }
+
+    pub fn visible_caption(&self, frame: u32) -> Option<&str> {
+        if self.hide_captions {
+            return None;
+        }
+        self.active_caption(frame).map(|(_, cap)| cap.text.as_str())
+    }
+
+    pub fn next_caption_slot(&self, frame: u32) -> Option<(u32, u32)> {
+        if self.active_caption(frame).is_some() {
+            return None;
+        }
+        let default_len = (2.0 * self.info().fps()).round().max(1.0) as u32;
+        let next_start = self.captions.iter().find(|c| c.at > frame).map(|c| c.at);
+        let max_by_next = next_start.map(|s| s.saturating_sub(frame));
+        let total = self.info().frames;
+        let max_by_end = (frame < total).then(|| total - frame);
+        let len = match (max_by_next, max_by_end) {
+            (Some(n), Some(e)) => default_len.min(n).min(e),
+            (Some(n), None) => default_len.min(n),
+            (None, Some(e)) => default_len.min(e),
+            (None, None) => default_len,
+        };
+        (len > 0 && frame.checked_add(len).is_some()).then_some((frame, len))
+    }
+
+    pub fn add_caption(&mut self, at: u32, length: u32, text: &str) -> Result<usize> {
+        let normalized = srt::normalize_text(text);
+        srt::validate_text(&normalized)?;
+        ensure!(
+            length > 0 && at.checked_add(length).is_some(),
+            "Invalid caption frame range"
+        );
+        let mut draft = self.clone();
+        let index = draft.captions.partition_point(|c| c.at < at);
+        draft.captions.insert(
+            index,
+            Caption {
+                at,
+                length,
+                text: normalized,
+            },
+        );
+        draft.validate()?;
+        *self = draft;
+        Ok(index)
+    }
+
+    pub fn edit_caption_at(&mut self, frame: u32, text: &str) -> Result<usize> {
+        let (index, _) = self
+            .active_caption(frame)
+            .context("No caption at playhead")?;
+        self.set_caption_text(index, text)?;
+        Ok(index)
+    }
+
+    pub fn set_caption_text(&mut self, index: usize, text: &str) -> Result<()> {
+        let normalized = srt::normalize_text(text);
+        srt::validate_text(&normalized)?;
+        let mut draft = self.clone();
+        let cap = draft
+            .captions
+            .get_mut(index)
+            .context("Caption index out of range")?;
+        cap.text = normalized;
+        draft.validate()?;
+        *self = draft;
+        Ok(())
+    }
+
+    pub fn retime_caption_at(&mut self, frame: u32, new_at: u32, new_length: u32) -> Result<usize> {
+        let (index, _) = self
+            .active_caption(frame)
+            .context("No caption at playhead")?;
+        ensure!(
+            new_length > 0 && new_at.checked_add(new_length).is_some(),
+            "Invalid caption frame range"
+        );
+        let mut draft = self.clone();
+        let mut cap = draft.captions.remove(index);
+        cap.at = new_at;
+        cap.length = new_length;
+        let dest = draft.captions.partition_point(|c| c.at < cap.at);
+        draft.captions.insert(dest, cap);
+        draft.validate()?;
+        *self = draft;
+        Ok(dest)
+    }
+
+    pub fn remove_caption_index(&mut self, index: usize) -> Result<Caption> {
+        ensure!(index < self.captions.len(), "Caption index out of range");
+        let mut draft = self.clone();
+        let removed = draft.captions.remove(index);
+        draft.validate()?;
+        *self = draft;
+        Ok(removed)
+    }
+
+    pub fn remove_caption_at(&mut self, frame: u32) -> Result<Caption> {
+        let (index, _) = self
+            .active_caption(frame)
+            .context("No caption at playhead")?;
+        self.remove_caption_index(index)
+    }
+
+    pub fn clear_captions(&mut self) {
+        self.captions.clear();
+    }
+
+    pub fn import_srt(&mut self, path: &Path) -> Result<usize> {
+        let imported = srt::read_srt(path, self.rate)?;
+        let count = imported.len();
+        let mut draft = self.clone();
+        draft.captions = imported;
+        draft.hide_captions = false;
+        draft.validate()?;
+        *self = draft;
+        Ok(count)
+    }
+
+    pub fn export_srt(&self, path: &Path, replace: bool) -> Result<usize> {
+        ensure!(!self.captions.is_empty(), "No captions to export");
+        srt::write_srt(path, &self.captions, self.rate, replace)?;
+        Ok(self.captions.len())
     }
 
     pub fn check_media(&self) -> Result<()> {
@@ -347,6 +498,8 @@ impl Project {
                     gain: 1.,
                     ..clip.clone()
                 }]],
+                captions: Vec::new(),
+                hide_captions: false,
             };
             crate::audio::timeline::TimelineMix::open(&probe, crate::audio::EXPORT_RATE)?;
         }
@@ -494,6 +647,8 @@ impl Project {
                 gain: 1.,
                 ..detached.clone()
             }]],
+            captions: Vec::new(),
+            hide_captions: false,
         };
         crate::audio::timeline::TimelineMix::open(&probe, crate::audio::EXPORT_RATE)?;
         crate::audio::timeline::TimelineMix::open(&draft, crate::audio::EXPORT_RATE)?;
@@ -752,6 +907,8 @@ mod tests {
                 muted: false,
                 audio_only: false,
             }]],
+            captions: Vec::new(),
+            hide_captions: false,
         }
     }
     #[test]
@@ -1024,6 +1181,54 @@ mod tests {
         assert!(missing[0].ends_with("moved/clip thử.mp4"));
         Ok(())
     }
+
+    #[test]
+    fn captions_are_backward_compatible_and_transactional() -> Result<()> {
+        let base = project();
+        let json = serde_json::to_value(&base)?;
+        assert!(json.get("captions").is_none());
+        assert!(json.get("hide_captions").is_none());
+
+        let legacy: Project = serde_json::from_str(
+            r#"{
+            "version":1,"size":[640,360],"rate":[30,1],
+            "tracks":[[{"path":"a.mp4","at":10,"source":7,"length":20,
+                "gain":1.0,"opacity":1.0,"rect":[0,0,1,1],"audio_only":false}]]
+        }"#,
+        )?;
+        assert_eq!(legacy, base);
+
+        let mut p = base.clone();
+        assert_eq!(p.add_caption(0, 15, "  Xin chào!  ")?, 0);
+        assert_eq!(p.add_caption(20, 15, "Dòng hai")?, 1);
+        assert_eq!(p.visible_caption(0), Some("Xin chào!"));
+        assert_eq!(p.visible_caption(14), Some("Xin chào!"));
+        assert_eq!(p.visible_caption(15), None);
+        assert_eq!(p.next_caption_slot(15), Some((15, 5)));
+        assert!(p.next_caption_slot(5).is_none());
+        // Overlapping edit is rejected without mutating project.
+        let snapshot = p.clone();
+        assert!(p.add_caption(10, 10, "Overlap").is_err());
+        assert_eq!(p, snapshot);
+        assert!(p.retime_caption_at(0, 0, 21).is_err());
+        assert_eq!(p, snapshot);
+        // Edit, retime, hide, and remove.
+        assert_eq!(p.edit_caption_at(5, "Chào Việt Nam!")?, 0);
+        assert_eq!(p.retime_caption_at(5, 0, 20)?, 0);
+        p.hide_captions = true;
+        assert_eq!(p.visible_caption(5), None);
+        p.hide_captions = false;
+        assert_eq!(p.visible_caption(5), Some("Chào Việt Nam!"));
+        assert_eq!(p.remove_caption_at(5)?.text, "Chào Việt Nam!");
+        assert_eq!(p.captions.len(), 1);
+        // Captions past end of video remain valid after clip trimming.
+        p.captions[0].at = 100;
+        p.validate()?;
+        Ok(())
+    }
 }
+pub mod caption_overlay;
 pub mod mp4;
+pub mod srt;
+pub use srt::Caption;
 pub mod video;

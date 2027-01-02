@@ -1,6 +1,6 @@
 //! Concurrent per-lane FFmpeg decoders. A frame barrier keeps uploads
 //! aligned to one timeline position before the shared Metal pass.
-use super::Project;
+use super::{Project, caption_overlay::CaptionOverlay};
 use crate::{
     cache::CachedDecoder,
     decode::{Backend, Decoder},
@@ -454,6 +454,8 @@ pub struct Compositor {
     native_lanes: usize,
     layers: Vec<Option<Layer>>,
     visible: Vec<(usize, [f32; 4], f32, u32)>,
+    caption: Option<String>,
+    captions: CaptionOverlay,
     lanes: usize,
     pub stats: Stats,
     pub measure: bool,
@@ -467,12 +469,15 @@ fn replay_eligible(w: u32, h: u32, lanes: usize) -> bool {
 
 impl Compositor {
     pub fn new(gpu: Gpu) -> Self {
+        let captions = CaptionOverlay::new(&gpu);
         Self {
             gpu,
             transfer: None,
             native_lanes: 0,
             layers: vec![],
             visible: vec![],
+            caption: None,
+            captions,
             lanes: 0,
             stats: Stats::default(),
             measure: false,
@@ -582,6 +587,11 @@ impl Compositor {
     /// at the playhead are offline in preview mode).
     pub fn clear(&mut self) {
         self.visible.clear();
+        self.caption = None;
+    }
+
+    pub fn set_caption(&mut self, text: Option<String>) {
+        self.caption = text;
     }
 
     /// Decode every visible layer, even when two clips use the same file.
@@ -601,9 +611,11 @@ impl Compositor {
             // No pending reply from a partially initialized frame may be reused.
             self.layers.clear();
             self.visible.clear();
+            self.caption = None;
             self.lanes = 0;
             return Err(e);
         }
+        self.caption = p.visible_caption(frame).map(str::to_owned);
         Ok(self.visible.len())
     }
 
@@ -765,12 +777,24 @@ impl Compositor {
     }
 
     pub fn draw(&self, target: &TextureView, size: [u32; 2], wait: bool) -> Result<()> {
+        self.draw_with_caption(target, size, wait, None)
+    }
+
+    pub fn draw_with_caption(
+        &self,
+        target: &TextureView,
+        size: [u32; 2],
+        wait: bool,
+        caption_override: Option<Option<&str>>,
+    ) -> Result<()> {
         let mut retained = Vec::new();
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let [w, h] = size.map(|n| n as f32);
         let [cw, ch] = self.gpu.source_size().map(|n| n as f32);
         let scale = (w / cw).min(h / ch);
         let (dw, dh) = (cw * scale, ch * scale);
+        let canvas_x = (w - dw) * 0.5;
+        let canvas_y = (h - dh) * 0.5;
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 color_attachments: &[Some(RenderPassColorAttachment {
@@ -792,14 +816,19 @@ impl Compositor {
                     b: a,
                     a: 1.,
                 });
-                let x = (w - dw) * 0.5 + left * dw;
-                let y = (h - dh) * 0.5 + top * dh;
+                let x = canvas_x + left * dw;
+                let y = canvas_y + top * dh;
                 let rect = [x, y, (width * dw).min(w - x), (height * dh).min(h - y)];
                 let layer = self.layers[lane].as_ref().unwrap();
                 if let Some(native) = &layer.native {
                     retained.push(native.retain()?);
                 }
                 layer.gpu.draw_rect(&mut pass, rect, turn);
+            }
+            let effective = caption_override.unwrap_or(self.caption.as_deref());
+            if let Some(text) = effective.filter(|t| !t.trim().is_empty()) {
+                self.captions
+                    .draw(&self.gpu, &mut pass, text, [canvas_x, canvas_y, dw, dh]);
             }
         }
         let submission = self.gpu.upload.queue.submit([encoder.finish()]);
@@ -851,6 +880,8 @@ mod tests {
                     ..clip
                 },
             ]],
+            captions: Vec::new(),
+            hide_captions: false,
         };
         assert_eq!(playback_target(&project, 0, 8, false), Some(13));
         assert_eq!(playback_target(&project, 0, 9, false), None);

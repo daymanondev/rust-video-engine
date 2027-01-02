@@ -39,6 +39,8 @@ pub const TOOLS: f32 = 79.;
 pub const SCROLLBAR: f32 = 14.;
 const SNAP_PILL_W: f32 = 46.;
 const SNAP_PILL_H: f32 = 17.;
+const CC_PILL_W: f32 = 34.;
+const PILL_GAP: f32 = 6.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SliderKind {
@@ -204,6 +206,11 @@ fn snap_pill_rect(font: &Typeface, width: f32, total_height: f32, frames: u32) -
     ]
 }
 
+fn cc_pill_rect(font: &Typeface, width: f32, total_height: f32, frames: u32) -> [f32; 4] {
+    let [sx, sy, _, sh] = snap_pill_rect(font, width, total_height, frames);
+    [sx - PILL_GAP - CC_PILL_W, sy, CC_PILL_W, sh]
+}
+
 struct Canvas<'a> {
     font: &'a Typeface,
     rects: Vec<[f32; 12]>,
@@ -287,6 +294,7 @@ pub struct Status<'a> {
     pub playing: bool,
     pub history: Option<&'a History>,
     pub snap_enabled: bool,
+    pub captions_open: bool,
     pub snap_guide: Option<u32>,
     pub move_ghost: Option<MoveGhost>,
     pub waveforms: Option<Waveforms<'a>>,
@@ -340,6 +348,16 @@ impl Panel {
         let [px, py, pw, ph] = snap_pill_rect(&self.font, width, h, frames.max(1));
         (px..px + pw).contains(&x) && (py..py + ph).contains(&y)
     }
+    pub(super) fn over_captions_pill(
+        &self,
+        x: f32,
+        y: f32,
+        [width, h]: [f32; 2],
+        frames: u32,
+    ) -> bool {
+        let [px, py, pw, ph] = cc_pill_rect(&self.font, width, h, frames.max(1));
+        (px..px + pw).contains(&x) && (py..py + ph).contains(&y)
+    }
     pub fn draw(
         &self,
         gpu: &crate::gpu::Gpu,
@@ -356,6 +374,7 @@ impl Panel {
             playing,
             history,
             snap_enabled,
+            captions_open,
             snap_guide,
             move_ghost,
             waveforms,
@@ -566,6 +585,28 @@ impl Panel {
         if playhead_visible {
             let kx = playhead_x.clamp(track_left, track_right);
             c.rect(kx - 4., ruler + 2., 8., 10., gold);
+        }
+        // Caption range markers directly beneath the seek ruler ticks.
+        if !p.captions.is_empty() {
+            let active_cap = p.active_caption(frame).map(|(i, _)| i);
+            for (ci, cap) in p.captions.iter().enumerate() {
+                if f64::from(cap.end()) <= scale.start || f64::from(cap.at) >= scale.end() {
+                    continue;
+                }
+                let vis_left = x(cap.at).max(track_left);
+                let vis_right = (x(cap.end()) - 1.).min(track_right);
+                let w = (vis_right - vis_left).max(2.).min(track_right - vis_left);
+                if w > 0. {
+                    let color = if active_cap == Some(ci) {
+                        gold
+                    } else if p.hide_captions {
+                        0x4d5b70
+                    } else {
+                        0x56e0d8
+                    };
+                    c.rect(vis_left, top + 73., w, 2., color);
+                }
+            }
         }
         for (index, track) in p.tracks.iter().enumerate() {
             let y = top + TOOLS + index as f32 * row_h;
@@ -853,7 +894,28 @@ impl Panel {
             "Snap",
             if snap_enabled { white } else { 0x8995a6 },
         );
-        let note_end = pill_x - 12.;
+        let [cc_x, cc_y, cc_w, cc_h] = cc_pill_rect(&self.font, width, h, frames);
+        let cc_lit = captions_open || (!p.captions.is_empty() && !p.hide_captions);
+        c.rect(
+            cc_x,
+            cc_y,
+            cc_w,
+            cc_h,
+            if captions_open {
+                0x31547c
+            } else if cc_lit {
+                0x276456
+            } else {
+                0x1b222d
+            },
+        );
+        c.centered(
+            Hint,
+            [cc_x + cc_w / 2., cc_y + cc_h / 2.],
+            "CC",
+            if cc_lit { white } else { 0x8995a6 },
+        );
+        let note_end = cc_x - 12.;
         c.text(Hint, 15., h - 12., note, dim, note_end);
         let buffer = gpu.device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("Timeline rectangles"),
@@ -938,6 +1000,7 @@ mod tests {
                         playing: false,
                         history: Some(&history),
                         snap_enabled: true,
+                        captions_open: false,
                         snap_guide: None,
                         move_ghost: None,
                         waveforms: None,
@@ -982,6 +1045,7 @@ mod tests {
                 playing: false,
                 history: None,
                 snap_enabled: true,
+                captions_open: false,
                 snap_guide: Some(25),
                 move_ghost: None,
                 waveforms: None,
@@ -1037,6 +1101,7 @@ mod tests {
                 playing: false,
                 history: None,
                 snap_enabled: true,
+                captions_open: false,
                 snap_guide: None,
                 move_ghost: None,
                 waveforms: None,
@@ -1076,6 +1141,7 @@ mod tests {
                 playing: false,
                 history: None,
                 snap_enabled: true,
+                captions_open: false,
                 snap_guide: None,
                 move_ghost: None,
                 waveforms: None,
@@ -1149,6 +1215,7 @@ mod tests {
                 playing: false,
                 history: None,
                 snap_enabled: true,
+                captions_open: false,
                 snap_guide: None,
                 move_ghost: None,
                 waveforms: Some(Waveforms::Map(&map)),
@@ -1208,6 +1275,7 @@ mod tests {
                 playing: false,
                 history: None,
                 snap_enabled: true,
+                captions_open: false,
                 snap_guide: None,
                 move_ghost: None,
                 waveforms: Some(Waveforms::Map(&map)),
@@ -1304,6 +1372,7 @@ mod tests {
                     playing: false,
                     history: None,
                     snap_enabled: true,
+                    captions_open: false,
                     snap_guide: None,
                     move_ghost: None,
                     waveforms: None,
