@@ -57,7 +57,7 @@ The [P5.2 report](p52.md) explains the timings and memory budgets. These opt-in 
 
 ## Scrub a timeline
 
-Drag the gold **SEEK** ruler above the clips. The editor pauses and requests a preview at the pointer. Dragging on a clip still moves it. Release the ruler to restore the exact source frame. The preview label identifies the use of a proxy. Projects and exports continue to reference the original.
+Drag the gold **SEEK** ruler above the clips. The editor pauses and requests a preview at the pointer. Drag the center of a clip to move it or either edge to trim it. Release the ruler to restore the exact source frame. The preview label identifies the use of a proxy. Projects and exports continue to reference the original.
 
 To enable half-size previews for your own source, run the following command before dragging.
 
@@ -71,7 +71,7 @@ A drag uses a separate worker group. One request can be in flight while the newe
 
 ## Edit in the window
 
-Click a clip to select its track and set the playhead. Drag the clip horizontally or onto another existing track to move it. A rejected edit leaves the project unchanged. A gold outline marks the selected clip.
+Click a clip to select its track and set the playhead. Drag the center of the clip horizontally or onto another existing track to move it. A rejected edit leaves the project unchanged. A gold outline marks the selected clip.
 
 | Control | Action |
 | --- | --- |
@@ -88,12 +88,24 @@ Click a clip to select its track and set the playhead. Drag the clip horizontall
 | Minus / Equals | Decrease or increase clip gain by five percentage points |
 | Left / Right bracket | Decrease or increase opacity by five percentage points |
 | G | Arrange video clips by track in a grid on the existing canvas and reset opacity to 100% |
+| Drag a clip edge | Preview the first or last retained frame. Release to trim or press Escape to cancel |
 | Delete / Backspace | Remove the selected clip, leaving a gap |
+| Ripple or Shift+Delete / Shift+Backspace | Remove the selected clip and move later clips on its track earlier by its duration |
 | S | Save the current project |
 | E or Export | Export the current timeline to MP4. Press Escape to cancel |
 | Escape or close | Exit. When there are unsaved edits, close again to discard them |
 
 Drop a supported video to add it at the playhead on a new track. A new video initially covers the canvas. Adjust opacity or press G to see earlier tracks. Dropping a standalone WAV, MP3, M4A, FLAC or AAC adds an audio-only clip through the end of the timeline with 20% gain. Save before dropping another project. Opening a different project starts a new history.
+
+## Trim and ripple delete
+
+**Trim a clip.** Drag the vertical grip at either end. The viewer shows the first or last frame you will keep. The status line shows the source range and the new length in frames. Drag inward to shorten a clip or outward to recover available footage. At least one frame remains. The edge stops at a neighboring clip or the source boundary. An audio-only clip can extend to the project end, with silence past its available samples. Trimming leaves the other clips in place. For very short clips, use the arrow keys with **I** or **O** for precise cuts.
+
+**Remove a section.** Press **X** at each end of the section, click inside the middle clip and choose **Ripple**. For example, deleting the middle of three adjacent three-second clips produces six seconds of continuous video on a single track. The last clip keeps its original source frames and attached audio. Existing gaps keep their length. At least one clip must remain in the project.
+
+Ripple affects only the selected track. Music and overlays on other tracks keep their timeline positions and can outlast the edited video. Check their timing before export. Choose **Delete** to leave the removed clip's time empty instead.
+
+Each completed drag or ripple deletion takes one undo step. Cancel a drag with **Escape** to leave the project and redo history unchanged. Resizing the window or switching away also cancels a drag.
 
 ## Undo and redo
 
@@ -144,6 +156,7 @@ Run `timeline COMMAND PROJECT.rvt` followed by the arguments below. Tracks start
 | `preview`, `show` | None | Open the editor or print the saved JSON |
 | `add`, `audio` | `FILE TRACK AT SOURCE LENGTH` | Insert video with its sound or audio alone. Use `end` for AT to append to the chosen track |
 | `split`, `join`, `mute`, `remove` | `TRACK FRAME` | Select a clip by position and apply the edit |
+| `ripple-delete` | `TRACK FRAME` | Remove a clip and shift later clips on the same track by its duration |
 | `move` | `TRACK FRAME DEST START` | Set the destination track and new start |
 | `trim` | `TRACK FRAME SKIP LENGTH` | Drop SKIP frames at the beginning and keep LENGTH. The start advances by SKIP |
 | `levels` | `TRACK FRAME OPACITY GAIN` | Set both values in the range 0–1 |
