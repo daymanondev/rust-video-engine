@@ -29,7 +29,7 @@ use winit::{
     window::{CursorIcon, Window, WindowId},
 };
 
-const HELP: &str = "Space  Play / pause    |    Arrows  Navigate    |    Shift+Delete  Ripple delete    |    E  Export MP4";
+const HELP: &str = "Drag edges to trim    |    Drag center to move    |    Shift+Delete  Ripple delete    |    Space  Play";
 struct Editor {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -529,6 +529,14 @@ impl Editor {
             .into();
         }
     }
+    fn ripple_delete(&mut self) -> Result<()> {
+        self.pause();
+        ensure!(
+            self.project.tracks.iter().flatten().nth(1).is_some(),
+            "Keep at least one clip in the project"
+        );
+        self.edit(Edit::RippleDelete)
+    }
     fn action(&mut self, key: KeyCode) -> Result<()> {
         use KeyCode::*;
         if key == Space {
@@ -567,7 +575,6 @@ impl Editor {
                 length: skip + 1,
             },
             KeyM => Edit::ToggleMute,
-            Delete | Backspace if self.modifiers.shift_key() => Edit::RippleDelete,
             Delete | Backspace => Edit::Remove,
             _ => bail!("Unsupported edit"),
         };
@@ -673,8 +680,9 @@ impl Editor {
         } else if y < top {
             return self.toggle();
         } else if y < top + panel::TOOLS {
-            match panel::tool_at(x, y - top, &self.history) {
+            match panel::tool_at(x, y - top, w, &self.history) {
                 Some(panel::Tool::Key(key)) => self.action(key)?,
+                Some(panel::Tool::RippleDelete) => self.ripple_delete()?,
                 Some(panel::Tool::History(direction)) => self.restore(direction),
                 None => {}
             }
@@ -693,6 +701,9 @@ impl Editor {
     }
     fn key(&mut self, key: KeyCode) -> Result<()> {
         use KeyCode::*;
+        if matches!(key, Delete | Backspace) && self.modifiers.shift_key() {
+            return self.ripple_delete();
+        }
         if matches!(
             key,
             Space | KeyX | KeyJ | KeyI | KeyO | KeyM | Delete | Backspace | KeyS | KeyE

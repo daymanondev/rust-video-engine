@@ -16,6 +16,7 @@ pub const TOOLS: f32 = 52.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tool {
     Key(KeyCode),
+    RippleDelete,
     History(Direction),
 }
 
@@ -23,34 +24,46 @@ impl Tool {
     fn enabled(self, history: Option<&History>) -> bool {
         match self {
             Self::History(direction) => history.is_some_and(|h| h.available(direction)),
-            Self::Key(_) => true,
+            Self::Key(_) | Self::RippleDelete => true,
         }
     }
 }
 
-const BUTTONS: [(Tool, &str); 11] = [
-    (Tool::Key(Space), "Play"),
-    (Tool::History(Direction::Undo), "Undo"),
-    (Tool::History(Direction::Redo), "Redo"),
-    (Tool::Key(KeyX), "Split"),
-    (Tool::Key(KeyJ), "Join"),
-    (Tool::Key(KeyI), "Trim In"),
-    (Tool::Key(KeyO), "Trim Out"),
-    (Tool::Key(KeyM), "Mute"),
-    (Tool::Key(Delete), "Delete"),
-    (Tool::Key(KeyS), "Save"),
-    (Tool::Key(KeyE), "Export"),
+// Each entry includes its compact width and the gap to the next button.
+const BUTTONS: [(Tool, &str, f32); 12] = [
+    (Tool::Key(Space), "Play", 71.),
+    (Tool::History(Direction::Undo), "Undo", 71.),
+    (Tool::History(Direction::Redo), "Redo", 71.),
+    (Tool::Key(KeyX), "Split", 54.),
+    (Tool::Key(KeyJ), "Join", 52.),
+    (Tool::Key(KeyI), "Trim In", 64.),
+    (Tool::Key(KeyO), "Trim Out", 70.),
+    (Tool::Key(KeyM), "Mute", 70.),
+    (Tool::Key(Delete), "Delete", 62.),
+    (Tool::RippleDelete, "Ripple", 62.),
+    (Tool::Key(KeyS), "Save", 54.),
+    (Tool::Key(KeyE), "Export", 66.),
 ];
-const BUTTON: f32 = 71.;
-const TOOLBAR_END: f32 = 12. + BUTTON * BUTTONS.len() as f32;
 
-pub(super) fn tool_at(x: f32, y: f32, history: &History) -> Option<Tool> {
-    if !(12. ..TOOLBAR_END).contains(&x) || !(5. ..32.).contains(&y) {
+fn buttons(width: f32) -> impl Iterator<Item = (Tool, &'static str, f32, f32)> {
+    let compact = width < 24. + 71. * BUTTONS.len() as f32;
+    BUTTONS
+        .into_iter()
+        .scan(12., move |left, (tool, label, small)| {
+            let pitch = if compact { small } else { 71. };
+            let button = (tool, label, *left, pitch - 6.);
+            *left += pitch;
+            Some(button)
+        })
+}
+
+pub(super) fn tool_at(x: f32, y: f32, width: f32, history: &History) -> Option<Tool> {
+    if !(5. ..32.).contains(&y) {
         return None;
     }
-    let offset = x - 12.;
-    let tool = BUTTONS[(offset / BUTTON) as usize].0;
-    (offset % BUTTON < BUTTON - 6. && tool.enabled(Some(history))).then_some(tool)
+    buttons(width).find_map(|(tool, _, left, w)| {
+        ((left..left + w).contains(&x) && tool.enabled(Some(history))).then_some(tool)
+    })
 }
 
 pub fn height(n: usize) -> f32 {
@@ -211,18 +224,19 @@ impl Panel {
         let dim = 0xbec9da;
         let ink = 0x121720;
         c.rect(0., top, width, h - top, ink);
-        for (i, &(tool, label)) in BUTTONS.iter().enumerate() {
+        let mut toolbar_end = 0.;
+        for (tool, label, left, w) in buttons(width) {
             let enabled = tool.enabled(history);
             let label = match tool {
                 Tool::Key(Space) if playing => "Pause",
                 Tool::Key(KeyM) if p.active(lane, frame).is_some_and(|c| c.muted) => "Unmute",
                 _ => label,
             };
-            let left = 12. + BUTTON * i as f32;
+            toolbar_end = left + w;
             c.rect(
                 left,
                 top + 5.,
-                BUTTON - 6.,
+                w,
                 27.,
                 match tool {
                     Tool::Key(Space) => gold,
@@ -233,7 +247,7 @@ impl Panel {
             );
             c.centered(
                 Button,
-                [left + (BUTTON - 6.) / 2., top + 18.5],
+                [left + w / 2., top + 18.5],
                 label,
                 if !enabled {
                     0x8995a6
@@ -247,7 +261,7 @@ impl Panel {
         let digits = (frames - 1).checked_ilog10().unwrap_or(0).max(4) as usize + 1;
         let counter = format!("{:0digits$}  /  {:0digits$}", frame, frames - 1);
         let counter_left = width - RIGHT - c.font.width(Button, &counter);
-        let compact = counter_left < TOOLBAR_END + 8.;
+        let compact = counter_left < toolbar_end + 8.;
         c.text(
             Button,
             counter_left,
@@ -392,16 +406,25 @@ mod tests {
                 history.restore(&mut p, Direction::Undo);
             }
             assert_eq!(
-                tool_at(115., 18., &history),
+                tool_at(115., 18., 800., &history),
                 undo.then_some(Tool::History(Direction::Undo))
             );
             assert_eq!(
-                tool_at(186., 18., &history),
+                tool_at(186., 18., 800., &history),
                 redo.then_some(Tool::History(Direction::Redo))
             );
-            assert_eq!(tool_at(754., 18., &history), Some(Tool::Key(KeyE)));
-            assert_eq!(tool_at(151., 18., &history), None);
+            assert_eq!(tool_at(754., 18., 800., &history), Some(Tool::Key(KeyE)));
+            assert_eq!(tool_at(151., 18., 800., &history), None);
             for [width, height] in [[800, 620], [1000, 820]] {
+                let ripple_x = if width == 800 { 622. } else { 680. };
+                assert_eq!(
+                    tool_at(ripple_x, 18., width as f32, &history),
+                    Some(Tool::RippleDelete)
+                );
+                assert_eq!(
+                    tool_at(ripple_x - 65., 18., width as f32, &history),
+                    Some(Tool::Key(Delete))
+                );
                 let target = gpu.target_size([width, height]);
                 panel.draw(
                     &gpu,
