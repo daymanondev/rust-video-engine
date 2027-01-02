@@ -29,7 +29,11 @@ Native layers require IOSurface-backed, video-range NV12. Unsupported frames ret
 
 ## Measure playback on a stacked project
 
-[P5.7](p57.md) prepares a picture at playback start and can look ahead across contiguous cuts in the same source or a rewind to frame zero. This applies to high-rate UHD layers in projects with at least eight tracks. In mixed mode, pairs of software layers with matching dimensions can reuse one temporary upload buffer. The second group waits for the first transfer to finish.
+[P5.7](p57.md) prepares a picture at playback start and can look ahead across contiguous cuts in the same source or a rewind to frame zero. This applies to high-rate UHD layers in projects with at least eight tracks. In mixed mode, pairs of software layers with matching dimensions can reuse one temporary upload buffer. The second group must wait for the first transfer to finish before writing to the shared buffer.
+
+For a basic edit, use one or two tracks at the original resolution with the default decoder. To check playback, run `"$engine" timeline demo basic.rvt input.mp4 2 stack` and then `"$engine" timeline preview basic.rvt`. Use 1 for a single clip.
+
+[P5.8](p58.md) starts decoding both groups together and waits only before reusing a buffer. On macOS, high-rate UHD workers in mixed projects with eight or more tracks also request interactive priority. This may leave less CPU time for other apps. Run `scripts/p58.sh "$VIDEO_SAMPLE"` for three quick8 pairs against P5.7. The report separates gaps between cuts from startup and the cut itself.
 
 Run `scripts/p57.sh "$VIDEO_SAMPLE"` for three short comparisons with four native and four software layers on each build. The original P5.6 runner still uses a software-only P5.5 baseline.
 
