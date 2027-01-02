@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 660" width="1040" height="660">
+<title>Longest presentation gap per timeline second, in milliseconds</title>
+<rect width="1040" height="660" fill="#ffffff"/>
+<g font-family="Helvetica Neue, Arial, sans-serif" fill="#122740">
+<text x="34" y="43" font-size="26" font-weight="700" text-anchor="start">Longest presentation gap per second</text>
+<text x="34" y="72" font-size="16" font-weight="400" text-anchor="start">Milliseconds   /   8 tracks at 60 FPS   /   Lower is better</text>
+<rect x="658" y="34" width="15" height="15" fill="#516684"/>
+<text x="682" y="48" font-size="16" font-weight="600" text-anchor="start">P5.4</text>
+<rect x="770" y="34" width="15" height="15" fill="#00796A"/>
+<text x="794" y="48" font-size="16" font-weight="600" text-anchor="start">P5.5 prepack</text>
+<text x="34" y="120" font-size="19" font-weight="600" text-anchor="start">Eight derived files with cuts at 12 and 24 seconds</text>
+<path d="M72 315.00H1002" stroke="#D8E0EA" stroke-dasharray="none"/>
+<text x="60" y="320" font-size="15" font-weight="400" text-anchor="end">0</text>
+<path d="M72 273.00H1002" stroke="#D8E0EA" stroke-dasharray="none"/>
+<text x="60" y="278" font-size="15" font-weight="400" text-anchor="end">20</text>
+<path d="M72 231.00H1002" stroke="#D8E0EA" stroke-dasharray="none"/>
+<text x="60" y="236" font-size="15" font-weight="400" text-anchor="end">40</text>
+<path d="M72 189.00H1002" stroke="#D8E0EA" stroke-dasharray="none"/>
+<text x="60" y="194" font-size="15" font-weight="400" text-anchor="end">60</text>
+<path d="M72 147.00H1002" stroke="#D8E0EA" stroke-dasharray="none"/>
+<text x="60" y="152" font-size="15" font-weight="400" text-anchor="end">80</text>
+<text x="87" y="338" font-size="15" font-weight="400" text-anchor="middle">1</text>
+<rect x="76" y="175.90" width="10" height="139.10" fill="#516684"><title>Second 1, before, 66.24 ms</title></rect>
+<rect x="88" y="189.07" width="10" height="125.93" fill="#00796A"><title>Second 1, after, 59.97 ms</title></rect>
+<rect x="107" y="278.15" width="10" height="36.85" fill="#516684"><title>Second 2, before, 17.55 ms</title></rect>
+<rect x="119" y="276.99" width="10" height="38.01" fill="#00796A"><title>Second 2, after, 18.10 ms</title></rect>
+<rect x="138" y="278.27" width="10" height="36.73" fill="#516684"><title>Second 3, before, 17.49 ms</title></rect>
+<rect x="150" y="277.93" width="10" height="37.07" fill="#00796A"><title>Second 3, after, 17.65 ms</title></rect>
+<rect x="169" y="278.27" width="10" height="36.73" fill="#516684"><title>Second 4, before, 17.49 ms</title></rect>
+<rect x="181" y="276.45" width="10" height="38.55" fill="#00796A"><title>Second 4, after, 18.36 ms</title></rect>
+<text x="211" y="338" font-size="15" font-weight="400" text-anchor="middle">5</text>
+<rect x="200" y="278.23" width="10" height="36.77" fill="#516684"><title>Second 5, before, 17.51 ms</title></rect>
+<rect x="212" y="277.56" width="10" height="37.44" fill="#00796A"><title>Second 5, after, 17.83 ms</title></rect>
+<rect x="231" y="276.60" width="10" height="38.40" fill="#516684"><title>Second 6, before, 18.28 ms</title></rect>
+<rect x="243" y="270.40" width="10" height="44.60" fill="#00796A"><title>Second 6, after, 21.24 ms</title></rect>
+<rect x="262" y="278.37" width="10" height="36.63" fill="#516684"><title>Second 7, before, 17.44 ms</title></rect>
+<rect x="274" y="276.81" width="10" height="38.19" fill="#00796A"><title>Second 7, after, 18.18 ms</title></rect>
+<rect x="293" y="278.29" width="10" height="36.71" fill="#516684"><title>Second 8, before, 17.48 ms</title></rect>
+<rect x="305" y="276.03" width="10" height="38.97" fill="#00796A"><title>Second 8, after, 18.56 ms</title></rect>
+<rect x="324" y="278.49" width="10" height="36.51" fill="#516684"><title>Second 9, before, 17.38 ms</title></rect>
+<rect x="336" y="275.80" width="10" height="39.20" fill="#00796A"><title>Second 9, after, 18.67 ms</title></rect>
+<text x="366" y="338" font-size="15" font-weight="400" text-anchor="middle">10</text>
+<rect x="355" y="278.21" width="10" height="36.79" fill="#516684"><title>Second 10, before, 17.52 ms</title></rect>
+<rect x="367" y="276.33" width="10" height="38.67" fill="#00796A"><title>Second 10, after, 18.41 ms</title></rect>
+<rect x="386" y="260.95" width="10" height="54.05" fill="#516684"><title>Second 11, before, 25.74 ms</title></rect>
+<rect x="398" y="276.22" width="10" height="38.78" fill="#00796A"><title>Second 11, after, 18.47 ms</title></rect>
+<rect x="417" y="275.87" width="10" height="39.13" fill="#516684"><title>Second 12, before, 18.63 ms</title></rect>
+<rect x="429" y="275.57" width="10" height="39.43" fill="#00796A"><title>Second 12, after, 18.78 ms</title></rect>
+<rect x="448" y="278.19" width="10" height="36.81" fill="#516684"><title>Second 13, before, 17.53 ms</title></rect>
+<rect x="460" y="276.07" width="10" height="38.93" fill="#00796A"><title>Second 13, after, 18.54 ms</title></rect>
+<rect x="479" y="278.37" width="10" height="36.63" fill="#516684"><title>Second 14, before, 17.44 ms</title></rect>
+<rect x="491" y="275.83" width="10" height="39.17" fill="#00796A"><title>Second 14, after, 18.65 ms</title></rect>
+<text x="521" y="338" font-size="15" font-weight="400" text-anchor="middle">15</text>
+<rect x="510" y="278.37" width="10" height="36.63" fill="#516684"><title>Second 15, before, 17.44 ms</title></rect>
+<rect x="522" y="277.15" width="10" height="37.85" fill="#00796A"><title>Second 15, after, 18.03 ms</title></rect>
+<rect x="541" y="278.52" width="10" height="36.48" fill="#516684"><title>Second 16, before, 17.37 ms</title></rect>
+<rect x="553" y="237.10" width="10" height="77.90" fill="#00796A"><title>Second 16, after, 37.09 ms</title></rect>
+<rect x="572" y="278.03" width="10" height="36.97" fill="#516684"><title>Second 17, before, 17.60 ms</title></rect>
+<rect x="584" y="265.87" width="10" height="49.13" fill="#00796A"><title>Second 17, after, 23.40 ms</title></rect>
+<rect x="603" y="278.58" width="10" height="36.42" fill="#516684"><title>Second 18, before, 17.35 ms</title></rect>
+<rect x="615" y="276.06" width="10" height="38.94" fill="#00796A"><title>Second 18, after, 18.54 ms</title></rect>
+<rect x="634" y="278.52" width="10" height="36.48" fill="#516684"><title>Second 19, before, 17.37 ms</title></rect>
+<rect x="646" y="276.80" width="10" height="38.20" fill="#00796A"><title>Second 19, after, 18.19 ms</title></rect>
+<text x="676" y="338" font-size="15" font-weight="400" text-anchor="middle">20</text>
+<rect x="665" y="277.79" width="10" height="37.21" fill="#516684"><title>Second 20, before, 17.72 ms</title></rect>
+<rect x="677" y="265.57" width="10" height="49.43" fill="#00796A"><title>Second 20, after, 23.54 ms</title></rect>
+<rect x="696" y="148.87" width="10" height="166.13" fill="#516684"><title>Second 21, before, 79.11 ms</title></rect>
+<rect x="708" y="276.31" width="10" height="38.69" fill="#00796A"><title>Second 21, after, 18.42 ms</title></rect>
+<rect x="727" y="278.33" width="10" height="36.67" fill="#516684"><title>Second 22, before, 17.46 ms</title></rect>
+<rect x="739" y="276.03" width="10" height="38.97" fill="#00796A"><title>Second 22, after, 18.56 ms</title></rect>
+<rect x="758" y="278.56" width="10" height="36.44" fill="#516684"><title>Second 23, before, 17.35 ms</title></rect>
+<rect x="770" y="276.61" width="10" height="38.39" fill="#00796A"><title>Second 23, after, 18.28 ms</title></rect>
+<rect x="789" y="273.87" width="10" height="41.13" fill="#516684"><title>Second 24, before, 19.58 ms</title></rect>
+<rect x="801" y="275.90" width="10" height="39.10" fill="#00796A"><title>Second 24, after, 18.62 ms</title></rect>
+<text x="831" y="338" font-size="15" font-weight="400" text-anchor="middle">25</text>
+<rect x="820" y="278.47" width="10" height="36.53" fill="#516684"><title>Second 25, before, 17.40 ms</title></rect>
+<rect x="832" y="276.02" width="10" height="38.98" fill="#00796A"><title>Second 25, after, 18.56 ms</title></rect>
+<rect x="851" y="278.46" width="10" height="36.54" fill="#516684"><title>Second 26, before, 17.40 ms</title></rect>
+<rect x="863" y="276.57" width="10" height="38.43" fill="#00796A"><title>Second 26, after, 18.30 ms</title></rect>
+<rect x="882" y="278.61" width="10" height="36.39" fill="#516684"><title>Second 27, before, 17.33 ms</title></rect>
+<rect x="894" y="253.97" width="10" height="61.03" fill="#00796A"><title>Second 27, after, 29.06 ms</title></rect>
+<rect x="913" y="278.38" width="10" height="36.62" fill="#516684"><title>Second 28, before, 17.44 ms</title></rect>
+<rect x="925" y="275.89" width="10" height="39.11" fill="#00796A"><title>Second 28, after, 18.63 ms</title></rect>
+<rect x="944" y="278.51" width="10" height="36.49" fill="#516684"><title>Second 29, before, 17.37 ms</title></rect>
+<rect x="956" y="276.55" width="10" height="38.45" fill="#00796A"><title>Second 29, after, 18.31 ms</title></rect>
+<text x="986" y="338" font-size="15" font-weight="400" text-anchor="middle">30</text>
+<rect x="975" y="278.69" width="10" height="36.31" fill="#516684"><title>Second 30, before, 17.29 ms</title></rect>
+<rect x="987" y="275.95" width="10" height="39.05" fill="#00796A"><title>Second 30, after, 18.60 ms</title></rect>
+<path d="M72 262.50H1002" stroke="#B4490C" stroke-dasharray="5 4"/>
+<text x="34" y="380" font-size="19" font-weight="600" text-anchor="start">NASA eclipse animation with continuous playback</text>
+<path d="M72 575.00H1002" stroke="#D8E0EA" stroke-dasharray="none"/>
+<text x="60" y="580" font-size="15" font-weight="400" text-anchor="end">0</text>
+<path d="M72 533.00H1002" stroke="#D8E0EA" stroke-dasharray="none"/>
+<text x="60" y="538" font-size="15" font-weight="400" text-anchor="end">20</text>
+<path d="M72 491.00H1002" stroke="#D8E0EA" stroke-dasharray="none"/>
+<text x="60" y="496" font-size="15" font-weight="400" text-anchor="end">40</text>
+<path d="M72 449.00H1002" stroke="#D8E0EA" stroke-dasharray="none"/>
+<text x="60" y="454" font-size="15" font-weight="400" text-anchor="end">60</text>
+<path d="M72 407.00H1002" stroke="#D8E0EA" stroke-dasharray="none"/>
+<text x="60" y="412" font-size="15" font-weight="400" text-anchor="end">80</text>
+<text x="87" y="598" font-size="15" font-weight="400" text-anchor="middle">1</text>
+<rect x="76" y="462.05" width="10" height="112.95" fill="#516684"><title>Second 1, before, 53.79 ms</title></rect>
+<rect x="88" y="465.56" width="10" height="109.44" fill="#00796A"><title>Second 1, after, 52.12 ms</title></rect>
+<rect x="107" y="536.24" width="10" height="38.76" fill="#516684"><title>Second 2, before, 18.46 ms</title></rect>
+<rect x="119" y="535.79" width="10" height="39.21" fill="#00796A"><title>Second 2, after, 18.67 ms</title></rect>
+<rect x="138" y="537.57" width="10" height="37.43" fill="#516684"><title>Second 3, before, 17.83 ms</title></rect>
+<rect x="150" y="535.32" width="10" height="39.68" fill="#00796A"><title>Second 3, after, 18.90 ms</title></rect>
+<rect x="169" y="537.27" width="10" height="37.73" fill="#516684"><title>Second 4, before, 17.97 ms</title></rect>
+<rect x="181" y="535.33" width="10" height="39.67" fill="#00796A"><title>Second 4, after, 18.89 ms</title></rect>
+<text x="211" y="598" font-size="15" font-weight="400" text-anchor="middle">5</text>
+<rect x="200" y="536.40" width="10" height="38.60" fill="#516684"><title>Second 5, before, 18.38 ms</title></rect>
+<rect x="212" y="535.82" width="10" height="39.18" fill="#00796A"><title>Second 5, after, 18.66 ms</title></rect>
+<rect x="231" y="537.05" width="10" height="37.95" fill="#516684"><title>Second 6, before, 18.07 ms</title></rect>
+<rect x="243" y="536.16" width="10" height="38.84" fill="#00796A"><title>Second 6, after, 18.49 ms</title></rect>
+<rect x="262" y="535.99" width="10" height="39.01" fill="#516684"><title>Second 7, before, 18.58 ms</title></rect>
+<rect x="274" y="535.91" width="10" height="39.09" fill="#00796A"><title>Second 7, after, 18.61 ms</title></rect>
+<rect x="293" y="536.73" width="10" height="38.27" fill="#516684"><title>Second 8, before, 18.22 ms</title></rect>
+<rect x="305" y="535.60" width="10" height="39.40" fill="#00796A"><title>Second 8, after, 18.76 ms</title></rect>
+<rect x="324" y="535.77" width="10" height="39.23" fill="#516684"><title>Second 9, before, 18.68 ms</title></rect>
+<rect x="336" y="536.25" width="10" height="38.75" fill="#00796A"><title>Second 9, after, 18.45 ms</title></rect>
+<text x="366" y="598" font-size="15" font-weight="400" text-anchor="middle">10</text>
+<rect x="355" y="536.16" width="10" height="38.84" fill="#516684"><title>Second 10, before, 18.50 ms</title></rect>
+<rect x="367" y="535.86" width="10" height="39.14" fill="#00796A"><title>Second 10, after, 18.64 ms</title></rect>
+<rect x="386" y="536.76" width="10" height="38.24" fill="#516684"><title>Second 11, before, 18.21 ms</title></rect>
+<rect x="398" y="535.43" width="10" height="39.57" fill="#00796A"><title>Second 11, after, 18.85 ms</title></rect>
+<rect x="417" y="536.07" width="10" height="38.93" fill="#516684"><title>Second 12, before, 18.54 ms</title></rect>
+<rect x="429" y="535.42" width="10" height="39.58" fill="#00796A"><title>Second 12, after, 18.85 ms</title></rect>
+<rect x="448" y="536.46" width="10" height="38.54" fill="#516684"><title>Second 13, before, 18.35 ms</title></rect>
+<rect x="460" y="535.70" width="10" height="39.30" fill="#00796A"><title>Second 13, after, 18.71 ms</title></rect>
+<rect x="479" y="536.37" width="10" height="38.63" fill="#516684"><title>Second 14, before, 18.40 ms</title></rect>
+<rect x="491" y="535.68" width="10" height="39.32" fill="#00796A"><title>Second 14, after, 18.72 ms</title></rect>
+<text x="521" y="598" font-size="15" font-weight="400" text-anchor="middle">15</text>
+<rect x="510" y="537.45" width="10" height="37.55" fill="#516684"><title>Second 15, before, 17.88 ms</title></rect>
+<rect x="522" y="535.07" width="10" height="39.93" fill="#00796A"><title>Second 15, after, 19.02 ms</title></rect>
+<rect x="541" y="535.92" width="10" height="39.08" fill="#516684"><title>Second 16, before, 18.61 ms</title></rect>
+<rect x="553" y="535.82" width="10" height="39.18" fill="#00796A"><title>Second 16, after, 18.66 ms</title></rect>
+<rect x="572" y="536.08" width="10" height="38.92" fill="#516684"><title>Second 17, before, 18.53 ms</title></rect>
+<rect x="584" y="535.64" width="10" height="39.36" fill="#00796A"><title>Second 17, after, 18.74 ms</title></rect>
+<rect x="603" y="537.08" width="10" height="37.92" fill="#516684"><title>Second 18, before, 18.06 ms</title></rect>
+<rect x="615" y="536.11" width="10" height="38.89" fill="#00796A"><title>Second 18, after, 18.52 ms</title></rect>
+<rect x="634" y="536.50" width="10" height="38.50" fill="#516684"><title>Second 19, before, 18.33 ms</title></rect>
+<rect x="646" y="535.31" width="10" height="39.69" fill="#00796A"><title>Second 19, after, 18.90 ms</title></rect>
+<text x="676" y="598" font-size="15" font-weight="400" text-anchor="middle">20</text>
+<rect x="665" y="536.38" width="10" height="38.62" fill="#516684"><title>Second 20, before, 18.39 ms</title></rect>
+<rect x="677" y="536.28" width="10" height="38.72" fill="#00796A"><title>Second 20, after, 18.44 ms</title></rect>
+<rect x="696" y="536.95" width="10" height="38.05" fill="#516684"><title>Second 21, before, 18.12 ms</title></rect>
+<rect x="708" y="536.09" width="10" height="38.91" fill="#00796A"><title>Second 21, after, 18.53 ms</title></rect>
+<rect x="727" y="535.58" width="10" height="39.42" fill="#516684"><title>Second 22, before, 18.77 ms</title></rect>
+<rect x="739" y="536.02" width="10" height="38.98" fill="#00796A"><title>Second 22, after, 18.56 ms</title></rect>
+<rect x="758" y="536.36" width="10" height="38.64" fill="#516684"><title>Second 23, before, 18.40 ms</title></rect>
+<rect x="770" y="535.72" width="10" height="39.28" fill="#00796A"><title>Second 23, after, 18.71 ms</title></rect>
+<rect x="789" y="535.24" width="10" height="39.76" fill="#516684"><title>Second 24, before, 18.93 ms</title></rect>
+<rect x="801" y="535.88" width="10" height="39.12" fill="#00796A"><title>Second 24, after, 18.63 ms</title></rect>
+<text x="831" y="598" font-size="15" font-weight="400" text-anchor="middle">25</text>
+<rect x="820" y="537.72" width="10" height="37.28" fill="#516684"><title>Second 25, before, 17.75 ms</title></rect>
+<rect x="832" y="536.08" width="10" height="38.92" fill="#00796A"><title>Second 25, after, 18.53 ms</title></rect>
+<rect x="851" y="537.45" width="10" height="37.55" fill="#516684"><title>Second 26, before, 17.88 ms</title></rect>
+<rect x="863" y="535.96" width="10" height="39.04" fill="#00796A"><title>Second 26, after, 18.59 ms</title></rect>
+<rect x="882" y="536.17" width="10" height="38.83" fill="#516684"><title>Second 27, before, 18.49 ms</title></rect>
+<rect x="894" y="535.15" width="10" height="39.85" fill="#00796A"><title>Second 27, after, 18.98 ms</title></rect>
+<rect x="913" y="535.77" width="10" height="39.23" fill="#516684"><title>Second 28, before, 18.68 ms</title></rect>
+<rect x="925" y="535.86" width="10" height="39.14" fill="#00796A"><title>Second 28, after, 18.64 ms</title></rect>
+<rect x="944" y="536.70" width="10" height="38.30" fill="#516684"><title>Second 29, before, 18.24 ms</title></rect>
+<rect x="956" y="536.26" width="10" height="38.74" fill="#00796A"><title>Second 29, after, 18.45 ms</title></rect>
+<text x="986" y="598" font-size="15" font-weight="400" text-anchor="middle">30</text>
+<rect x="975" y="537.54" width="10" height="37.46" fill="#516684"><title>Second 30, before, 17.84 ms</title></rect>
+<rect x="987" y="535.84" width="10" height="39.16" fill="#00796A"><title>Second 30, after, 18.65 ms</title></rect>
+<path d="M72 522.50H1002" stroke="#B4490C" stroke-dasharray="5 4"/>
+<text x="34" y="637" font-size="15" font-weight="400" text-anchor="start">Timeline second   /   Includes startup   /   Dashed line at 25 ms   /   One process per build and source</text>
+</g></svg>

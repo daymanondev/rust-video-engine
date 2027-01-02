@@ -1,0 +1,5 @@
+source,mode,median_ms,p95_ms,max_rgba_error
+derived,mapped,12.212105,16.458958,0
+derived,native,7.720688,10.082333,0
+eclipse,mapped,11.833146,15.161625,0
+eclipse,native,7.272021,9.598,0

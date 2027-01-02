@@ -17,6 +17,8 @@ For a local, ad hoc signed macOS app, run `scripts/timeline_bundle.sh "$VIDEO_SA
 
 ## Measure playback on a stacked project
 
+The [P5.5 report](p55.md) compares eight-track 4K60 traces and includes an interval chart for the two 30-second timelines. For playback with at least eight project tracks and a source at or above 3840 × 2160 pixels and 50 FPS, the compositor waits for the preceding plane copies before requesting another batch. This allows workers to reuse their mapped upload buffers. A slow transfer can delay the next batch. Paused seeks and transient scrubs do not take this wait.
+
 The [P5.2 report](p52.md) explains the timings and memory budgets. These opt-in commands write CSV to standard output. Use a stack with every lane visible throughout the measurement.
 
 ```sh
