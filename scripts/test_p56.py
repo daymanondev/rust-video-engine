@@ -1,5 +1,6 @@
 """Fast checks for interrupted traces and audio-rate pairing without media or a GPU."""
 
+import csv
 import json
 from pathlib import Path
 import tempfile
@@ -44,6 +45,26 @@ class PlaybackTests(unittest.TestCase):
         runner.trace(*args)
         runner.trace(*args)
         self.assertEqual(command.call_count, 2)
+
+    @patch('p56_run.project')
+    @patch('p56_run.trace')
+    @patch('p56_report.process')
+    @patch('p56_run.inputs', return_value={})
+    def test_mixed_quick8_preserves_labels_when_reversed(self, inputs, process, trace, project):
+        args = SimpleNamespace(folder=self.folder, mode='quick8', native=4, media=self.folder,
+                               mixed_reference=True, candidate_first=True,
+                               baseline='old', binary='new')
+        def measurement(folder, stem, lanes, end, expected):
+            return dict(cpu_pct=50 if 'after' in stem else 100, process_rss_mib=30,
+                        footprint_mib=50, fps=60, skipped=0, audio_hz=48000,
+                        native_tracks=expected, tracks=lanes), []
+        process.side_effect = measurement
+        runner.run(args)
+        calls = [(c.args[0], *c.args[3:]) for c in trace.call_args_list]
+        self.assertEqual(calls, [('new', 'quick-after-8', 4, 900), ('old', 'quick-before-8', 4, 900)])
+        with (self.folder / 'screen-changes.csv').open() as stream:
+            result, = csv.DictReader(stream)
+        self.assertEqual(float(result['cpu_reduction_pct']), 50)
 
     def test_inputs_must_match(self):
         clip = self.folder / 'source.mp4'

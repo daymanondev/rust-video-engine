@@ -43,7 +43,8 @@ def process(folder, stem, lanes, end, expected=None):
     check(len(uploads) == 1, stem)
     direct, total = map(int, uploads[0])
     imports = re.findall(r'^Native imports=(\d+)$', log, re.M)
-    check(len(imports) == int(not before), stem)
+    # P5.5 has no import counter. A native reference must prove its imports.
+    check(len(imports) == int(not before or bool(expected)), stem)
     native = int(imports[0]) if imports else 0
     check(total == attempts * lanes and 0 <= direct <= total - native, stem)
     check(native % attempts == 0, stem)

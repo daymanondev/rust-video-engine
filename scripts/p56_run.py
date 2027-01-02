@@ -147,7 +147,12 @@ def inputs(args):
     files = [args.baseline, args.binary, args.media / 'uhd60-8.rvt']
     template = json.loads(files[-1].read_text())
     files.extend(args.media / lane[0]['path'] for lane in template['tracks'])
-    return dict(mode=args.mode, native=args.native, files=[fingerprint(p) for p in files])
+    config = dict(mode=args.mode, native=args.native, files=[fingerprint(p) for p in files])
+    # Preserve compatibility with existing P5.6 manifests.
+    for flag in ('mixed_reference', 'candidate_first'):
+        if getattr(args, flag, False):
+            config[flag] = True
+    return config
 
 
 def run(args):
@@ -170,8 +175,12 @@ def run(args):
         runs, changes = [], []
         for n in TRACKS if args.mode == 'quick' else (8,):
             path = project(args.media, args.folder, n)
-            for label, binary, count in [('before', args.baseline, 0),
-                                         ('after', args.binary, min(args.native, n))]:
+            count = min(args.native, n)
+            pair = [('before', args.baseline, count if args.mixed_reference else 0),
+                    ('after', args.binary, count)]
+            if args.candidate_first:
+                pair.reverse()
+            for label, binary, count in pair:
                 name = f'quick-{label}-{n}'
                 trace(binary, path, args.folder, name, count, end)
                 stats, _ = process(args.folder, name, n, end, count)
@@ -179,6 +188,8 @@ def run(args):
                 print(f"{label} {n} tracks, {stats['cpu_pct']:.1f}% CPU, "
                       f"{stats['process_rss_mib']:.1f} MiB, {stats['fps']:.2f} FPS, "
                       f"{stats['skipped']} skipped", flush=True)
+            if args.candidate_first:
+                runs[-2:] = runs[-2:][::-1]
             changes.append(comparison(*runs[-2:]))
         write_csv(args.folder / 'screen.csv', runs)
         write_csv(args.folder / 'screen-changes.csv', changes)
@@ -206,7 +217,15 @@ if __name__ == '__main__':
     parser.add_argument('binary', type=Path)
     parser.add_argument('native', type=int, choices=range(9))
     parser.add_argument('mode', choices=('full', 'quick', 'quick8'))
+    parser.add_argument('--mixed-reference', action='store_true',
+                        help='Use the candidate native lane limit on a P5.6 reference')
+    parser.add_argument('--candidate-first', action='store_true',
+                        help='Reverse execution order within quick pairs')
     args = parser.parse_args()
+    if (args.mixed_reference or args.candidate_first) and args.mode == 'full':
+        parser.error('Quick comparison flags require quick or quick8')
+    if args.mixed_reference and not args.native:
+        parser.error('A mixed reference requires native lanes')
     args.folder.mkdir(parents=True, exist_ok=True)
     with (args.folder / '.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
