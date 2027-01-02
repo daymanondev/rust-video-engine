@@ -29,6 +29,7 @@ impl Upload {
 enum Mode {
     Video,
     Native,
+    NativeLayer,
     Layer,
 }
 
@@ -38,6 +39,7 @@ pub struct Gpu {
     pub upload: Upload,
     pipeline: RenderPipeline,
     group: BindGroup,
+    sampler: Sampler,
     info: Info,
     pub format: TextureFormat,
 }
@@ -113,14 +115,18 @@ impl Gpu {
             Mode::Video,
         )
     }
-    pub(crate) fn layer(&self, info: Info) -> Self {
+    pub(crate) fn layer(&self, info: Info, native: bool) -> Self {
         Self::on_device(
             self.device.clone(),
             self.upload.queue.clone(),
             self.adapter.clone(),
             self.format,
             info,
-            Mode::Layer,
+            if native {
+                Mode::NativeLayer
+            } else {
+                Mode::Layer
+            },
         )
     }
 
@@ -132,12 +138,16 @@ impl Gpu {
         info: Info,
         mode: Mode,
     ) -> Self {
+        let nv12 = matches!(mode, Mode::Native | Mode::NativeLayer);
+        // Native inputs bind imported textures before their first draw.
+        // Keep placeholder bindings small to avoid a second full image.
+        let [width, height] = if nv12 { [2, 2] } else { info.size(0) };
         let planes = std::array::from_fn(|i| {
             let shift = usize::from(i > 0);
             texture(
                 &device,
-                info.width >> shift,
-                info.height >> shift,
+                width >> shift,
+                height >> shift,
                 TextureFormat::R8Unorm,
                 TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             )
@@ -152,7 +162,7 @@ impl Gpu {
         });
         let shader = device.create_shader_module(include_wgsl!("video.wgsl"));
         let mut target = ColorTargetState::from(format);
-        if matches!(mode, Mode::Layer) {
+        if matches!(mode, Mode::Layer | Mode::NativeLayer) {
             target.blend = Some(BlendState {
                 color: BlendComponent {
                     src_factor: BlendFactor::Constant,
@@ -173,11 +183,7 @@ impl Gpu {
             },
             fragment: Some(FragmentState {
                 module: &shader,
-                entry_point: Some(if matches!(mode, Mode::Native) {
-                    "fs_nv12"
-                } else {
-                    "fs"
-                }),
+                entry_point: Some(if nv12 { "fs_nv12" } else { "fs" }),
                 targets: &[Some(target)],
                 compilation_options: Default::default(),
             }),
@@ -215,6 +221,7 @@ impl Gpu {
             upload: Upload { queue, planes },
             pipeline,
             group,
+            sampler,
             info,
             format,
         }
@@ -230,11 +237,6 @@ impl Gpu {
         )
     }
     pub(crate) fn bind_nv12(&mut self, y: TextureView, uv: TextureView) {
-        let sampler = self.device.create_sampler(&SamplerDescriptor {
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            ..Default::default()
-        });
         // Both chroma bindings refer to the same interleaved RG texture.
         self.group = self.device.create_bind_group(&BindGroupDescriptor {
             label: Some("Core Video NV12"),
@@ -254,7 +256,7 @@ impl Gpu {
                 },
                 BindGroupEntry {
                     binding: 3,
-                    resource: BindingResource::Sampler(&sampler),
+                    resource: BindingResource::Sampler(&self.sampler),
                 },
             ],
         });

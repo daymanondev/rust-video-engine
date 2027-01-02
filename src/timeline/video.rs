@@ -5,6 +5,7 @@ use crate::{
     cache::CachedDecoder,
     decode::{Backend, Decoder},
     gpu::{Gpu, Staging},
+    surface::{NativeInput, PixelBuffer},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -22,13 +23,19 @@ pub struct Stats {
     pub upload: Duration,
     pub hits: u64,
     pub direct: usize,
+    pub native: usize,
     pub resident: usize,
     pub scratch: usize,
 }
 
 struct Reply {
     stats: Stats,
-    staged: Option<Staging>,
+    picture: Picture,
+}
+
+enum Picture {
+    Uploaded(Option<Staging>),
+    Native(PixelBuffer),
 }
 
 enum Request {
@@ -127,7 +134,50 @@ impl Replay {
     }
 }
 
+// This worker never maps or copies the decoded planes on the CPU. It
+// hands ownership of a retained pixel buffer to the compositor.
+fn native_worker(
+    mut decoder: Decoder,
+    frames: mpsc::Receiver<Request>,
+    done: mpsc::Sender<Result<Reply>>,
+) {
+    let mut ahead = Duration::ZERO;
+    for request in frames {
+        let Request::Picture {
+            frame,
+            measure,
+            playing,
+        } = request
+        else {
+            // Replay history and prewarming are software-only.
+            continue;
+        };
+        let start = measure.then(Instant::now);
+        let result = decoder.read_surface(frame).map(|image| Reply {
+            picture: Picture::Native(image),
+            stats: Stats {
+                native: 1,
+                decode: ahead + start.map_or(Duration::ZERO, |t| t.elapsed()),
+                ..Stats::default()
+            },
+        });
+        let prime = playing && result.is_ok();
+        if done.send(result).is_err() {
+            break;
+        }
+        ahead = Duration::ZERO;
+        if prime {
+            let start = measure.then(Instant::now);
+            decoder.prime_next(frame + 1);
+            if let Some(start) = start {
+                ahead = start.elapsed();
+            }
+        }
+    }
+}
+
 struct Layer {
+    native: Option<NativeInput>,
     high_rate: bool,
     recycle: mpsc::Sender<Staging>,
     path: PathBuf,
@@ -137,7 +187,13 @@ struct Layer {
 }
 
 impl Layer {
-    fn open(gpu: &Gpu, path: &Path, lanes: usize, cancel: Option<Arc<AtomicBool>>) -> Result<Self> {
+    fn open(
+        gpu: &Gpu,
+        path: &Path,
+        lanes: usize,
+        cancel: Option<Arc<AtomicBool>>,
+        native: bool,
+    ) -> Result<Self> {
         let (recycle, free) = mpsc::channel::<Staging>();
         let (start, work) = mpsc::channel::<crate::gpu::Upload>();
         let (init, metadata) = mpsc::channel();
@@ -149,7 +205,12 @@ impl Layer {
         thread::Builder::new()
             .name("timeline-video".into())
             .spawn(move || {
-                let mut decoder = match Decoder::open_layer(&source, lanes) {
+                let opened = if native {
+                    Decoder::open_layer_with(&source, lanes, Backend::VideoToolbox)
+                } else {
+                    Decoder::open_layer(&source, lanes)
+                };
+                let mut decoder = match opened {
                     Ok(d) => d,
                     Err(e) => {
                         let _ = init.send(Err(e));
@@ -163,6 +224,9 @@ impl Layer {
                     && lanes >= 8;
                 if init.send(Ok((info, high_rate))).is_err() {
                     return;
+                }
+                if native {
+                    return native_worker(decoder, frames, done);
                 }
                 let Ok(upload) = work.recv() else {
                     return;
@@ -223,12 +287,13 @@ impl Layer {
                         };
                         let direct = usize::from(staged.is_none());
                         Ok(Reply {
-                            staged,
+                            picture: Picture::Uploaded(staged),
                             stats: Stats {
                                 // Charge speculative decode to the next request,
                                 // even when a seek makes that work redundant.
                                 decode: decode + ahead_time,
                                 direct,
+                                native: 0,
                                 upload,
                                 hits: decoder.hits + decoder.disk_hits,
                                 resident: decoder.resident_bytes(),
@@ -257,14 +322,20 @@ impl Layer {
             info.width.max(info.height) <= gpu.device.limits().max_texture_dimension_2d,
             "Source exceeds texture limit"
         );
-        let gpu = gpu.layer(info);
-        if reuse_uploads && let Some(buffer) = Staging::new(&gpu.device, &gpu.upload, lanes) {
-            let _ = recycle.send(buffer);
-        }
-        start
-            .send(gpu.upload.clone())
-            .map_err(|_| anyhow::anyhow!("Video worker exited"))?;
+        let gpu = gpu.layer(info, native);
+        let native = if native {
+            Some(NativeInput::new(&gpu)?)
+        } else {
+            if reuse_uploads && let Some(buffer) = Staging::new(&gpu.device, &gpu.upload, lanes) {
+                let _ = recycle.send(buffer);
+            }
+            start
+                .send(gpu.upload.clone())
+                .map_err(|_| anyhow::anyhow!("Video worker exited"))?;
+            None
+        };
         Ok(Self {
+            native,
             high_rate,
             path: path.to_owned(),
             gpu,
@@ -279,6 +350,7 @@ pub struct Compositor {
     pub gpu: Gpu,
     // Only the last batch of plane copies. Never store a draw or a UI submission.
     transfer: Option<SubmissionIndex>,
+    native_lanes: usize,
     layers: Vec<Option<Layer>>,
     visible: Vec<(usize, [f32; 4], f32)>,
     lanes: usize,
@@ -297,6 +369,7 @@ impl Compositor {
         Self {
             gpu,
             transfer: None,
+            native_lanes: 0,
             layers: vec![],
             visible: vec![],
             lanes: 0,
@@ -304,6 +377,23 @@ impl Compositor {
             measure: false,
             cancel: None,
         }
+    }
+
+    /// Use native VideoToolbox on the first `count` track slots. Other
+    /// lanes keep their software decoding and the same compositing order.
+    pub fn with_native_lanes(gpu: Gpu, count: usize) -> Result<Self> {
+        ensure!(
+            count <= super::MAX_TRACKS,
+            "Native lane count exceeds the track limit"
+        );
+        ensure!(
+            count == 0 || std::env::var_os("RVE_DECODER").is_none(),
+            "Unset RVE_DECODER when selecting native timeline lanes"
+        );
+        Ok(Self {
+            native_lanes: count,
+            ..Self::new(gpu)
+        })
     }
 
     /// Use a separate set of cancellable workers for transient scrub frames.
@@ -322,7 +412,7 @@ impl Compositor {
             || !matches!(Backend::from_env(), Ok(Backend::Software))
             || !self.layers.iter().flatten().all(|layer| {
                 let [w, h] = layer.gpu.source_size();
-                replay_eligible(w, h, self.lanes)
+                layer.native.is_none() && replay_eligible(w, h, self.lanes)
             })
         {
             return false;
@@ -362,7 +452,8 @@ impl Compositor {
             };
             let layer = self.layers[lane].as_ref().unwrap();
             let [w, h] = layer.gpu.source_size();
-            if replay_eligible(w, h, self.lanes)
+            if layer.native.is_none()
+                && replay_eligible(w, h, self.lanes)
                 && frame + 1 < clip.end()
                 && clip.path == layer.path
             {
@@ -424,7 +515,13 @@ impl Compositor {
             };
             let slot = &mut self.layers[lane];
             if slot.as_ref().is_none_or(|l| l.path != clip.path) {
-                *slot = Some(Layer::open(&self.gpu, &clip.path, n, self.cancel.clone())?);
+                *slot = Some(Layer::open(
+                    &self.gpu,
+                    &clip.path,
+                    n,
+                    self.cancel.clone(),
+                    lane < self.native_lanes,
+                )?);
             }
             // Earlier lanes can start preroll while later inputs are opening.
             slot.as_ref().unwrap().request.send(Request::Picture {
@@ -450,19 +547,39 @@ impl Compositor {
                 .recv()
                 .context("Decoder exited")?;
             match done {
-                Ok(Reply { stats: s, staged }) => {
-                    if let Some(buffer) = staged {
-                        let layer = self.layers[lane].as_ref().unwrap();
-                        high_rate |= layer.high_rate;
-                        let encoder = copies.get_or_insert_with(|| {
-                            self.gpu.device.create_command_encoder(&Default::default())
-                        });
-                        buffer.encode(encoder, &layer.gpu.upload);
-                        buffers.push((buffer, layer.recycle.clone()));
+                Ok(Reply {
+                    stats: mut s,
+                    picture,
+                }) => {
+                    let layer = self.layers[lane].as_mut().unwrap();
+                    match picture {
+                        Picture::Native(image) => {
+                            let t = self.measure.then(Instant::now);
+                            // Drain every pending reply even if one import fails.
+                            if let Err(e) = layer
+                                .native
+                                .as_mut()
+                                .expect("Native layer")
+                                .bind(&mut layer.gpu, image)
+                            {
+                                result = Err(e);
+                            }
+                            s.upload = t.map_or(Duration::ZERO, |t| t.elapsed());
+                        }
+                        Picture::Uploaded(None) => (),
+                        Picture::Uploaded(Some(buffer)) => {
+                            high_rate |= layer.high_rate;
+                            let encoder = copies.get_or_insert_with(|| {
+                                self.gpu.device.create_command_encoder(&Default::default())
+                            });
+                            buffer.encode(encoder, &layer.gpu.upload);
+                            buffers.push((buffer, layer.recycle.clone()));
+                        }
                     }
                     self.stats.decode = self.stats.decode.max(s.decode);
                     self.stats.upload = self.stats.upload.max(s.upload);
                     self.stats.direct += s.direct;
+                    self.stats.native += s.native;
                     self.stats.hits += s.hits;
                     self.stats.resident += s.resident;
                     self.stats.scratch += s.scratch;
@@ -482,6 +599,7 @@ impl Compositor {
     }
 
     pub fn draw(&self, target: &TextureView, size: [u32; 2], wait: bool) -> Result<()> {
+        let mut retained = Vec::new();
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let [w, h] = size.map(|n| n as f32);
         let [cw, ch] = self.gpu.source_size().map(|n| n as f32);
@@ -511,14 +629,22 @@ impl Compositor {
                 let x = (w - dw) * 0.5 + left * dw;
                 let y = (h - dh) * 0.5 + top * dh;
                 let rect = [x, y, (width * dw).min(w - x), (height * dh).min(h - y)];
-                self.layers[lane]
-                    .as_ref()
-                    .unwrap()
-                    .gpu
-                    .draw_rect(&mut pass, rect, 0);
+                let layer = self.layers[lane].as_ref().unwrap();
+                if let Some(native) = &layer.native {
+                    retained.push(native.retain()?);
+                }
+                layer.gpu.draw_rect(&mut pass, rect, 0);
             }
         }
         let submission = self.gpu.upload.queue.submit([encoder.finish()]);
+        if !retained.is_empty() {
+            // Rebinding or removing a lane can precede GPU completion.
+            // Release this draw's images only after its submitted work retires.
+            self.gpu
+                .upload
+                .queue
+                .on_submitted_work_done(move || drop(retained));
+        }
         if wait {
             self.gpu
                 .device
@@ -532,6 +658,57 @@ impl Compositor {
 mod tests {
     use super::*;
     use crate::gpu;
+
+    #[test]
+    #[ignore = "Requires VIDEO_SAMPLE, Metal, VideoToolbox and an unset RVE_DECODER"]
+    fn native_and_mixed_draws_match_software() -> Result<()> {
+        use sha2::{Digest, Sha256};
+
+        let source = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let mut project = Project::demo(Path::new(&source), 4, 150, false)?;
+        // Exercise full-canvas blending and positioned layers in one pass.
+        project.tracks[2][0].rect = [0.125, 0.25, 0.5, 0.5];
+        for lane in 0..4 {
+            project.edit(lane, 75, crate::timeline::Edit::Split)?;
+            project.tracks[lane][1].source = 10;
+        }
+        let info = project.info();
+        let gpu = Gpu::new(&gpu::instance(), info, None)?;
+        let mut video = Compositor::new(gpu);
+        let target = video.gpu.target(0);
+        let view = target.create_view(&Default::default());
+        let frames = [0, 1, 2, 4, 41, 42, 8, 73, 74, 75, 76, 149, 0];
+        let mut expected = Vec::new();
+        for count in [0, 1, 4] {
+            video = Compositor::with_native_lanes(video.gpu, count)?;
+            assert_eq!(video.prepare(&project, frames[0])?, 4);
+            for (i, &frame) in frames.iter().enumerate() {
+                assert_eq!(video.stats.native, count);
+                if count > 0 {
+                    assert!(!video.use_rendered_replay());
+                }
+                video.draw(&view, project.size, false)?;
+                if let Some(&next) = frames.get(i + 1) {
+                    // Rebind before readback to exercise in-flight lifetime.
+                    assert_eq!(video.prepare_playback(&project, next)?, 4);
+                } else {
+                    // Drop every layer immediately after the last submission.
+                    video = Compositor::new(video.gpu);
+                }
+                let hash = Sha256::digest(video.gpu.readback(&target)?);
+                if count == 0 {
+                    expected.push(hash);
+                } else {
+                    assert_eq!(
+                        hash, expected[i],
+                        "Changed frame {frame} with {count} native lanes"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Requires VIDEO_SAMPLE and Metal. Use UHD60 to exercise staging reuse."]
     fn playback_matches_checked_reads_across_seeks_and_cuts() -> Result<()> {

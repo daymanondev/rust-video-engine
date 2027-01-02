@@ -55,6 +55,17 @@ struct Editor {
     times: Vec<(u32, Instant)>,
 }
 
+fn timeline_video(gpu: Gpu) -> Result<Compositor> {
+    let count = match std::env::var("RVE_TIMELINE_NATIVE") {
+        Ok(s) => s
+            .parse()
+            .context("Expected a native track count from 0 to 16")?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(e) => return Err(e.into()),
+    };
+    Compositor::with_native_lanes(gpu, count)
+}
+
 impl Editor {
     fn open(el: &ActiveEventLoop, path: &Path, mode: Mode) -> Result<Self> {
         let smoke = mode != Mode::Preview;
@@ -94,7 +105,7 @@ impl Editor {
             );
         }
         let panel = panel::Panel::new(&gpu, window.scale_factor());
-        let mut video = Compositor::new(gpu);
+        let mut video = timeline_video(gpu)?;
         video.measure = matches!(mode, Mode::Trace { .. });
         Ok(Self {
             mode,
@@ -605,7 +616,7 @@ impl Editor {
             ensure!(!self.dirty, "Save current project before switching");
             let project = Project::open(path)?;
             self.replay = None;
-            self.video = Compositor::new(self.video.gpu.for_input(project.info()));
+            self.video = timeline_video(self.video.gpu.for_input(project.info()))?;
             self.project = project;
             self.path = path.to_owned();
             self.frame = 0;

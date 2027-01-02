@@ -4,7 +4,7 @@ use crate::gpu::Gpu;
 use anyhow::{Context, Result, ensure};
 use foreign_types::{ForeignType, ForeignTypeRef};
 use metal::{MTLPixelFormat, MTLTextureType, TextureRef};
-use std::ffi::c_void;
+use std::{ffi::c_void, sync::Arc};
 use wgpu::{TextureFormat, TextureView, hal};
 
 type Ptr = *mut c_void;
@@ -69,15 +69,29 @@ impl PixelBuffer {
     }
 }
 
-pub struct NativeRenderer {
-    gpu: Gpu,
-    // Keep image and both CVMetalTexture wrappers alive through GPU completion.
-    current: Option<([Owned; 2], PixelBuffer)>,
+// Keep the decoded image and both Core Video wrappers alive until the
+// last GPU submission that references this particular image completes.
+pub(crate) struct NativeFrame {
+    _planes: [Owned; 2],
+    _image: PixelBuffer,
+}
+
+// SAFETY: the wrappers and decoded image are immutable after import. No
+// pointer is exposed. The last Arc may release them on a completion thread.
+unsafe impl Send for NativeFrame {}
+unsafe impl Sync for NativeFrame {}
+
+pub(crate) struct NativeInput {
+    current: Option<Arc<NativeFrame>>,
     cache: Owned,
 }
 
-impl NativeRenderer {
-    pub fn new(gpu: &Gpu) -> Result<Self> {
+// SAFETY: the Core Video cache is device-bound, has no thread affinity
+// and is only used through one owner. Binding requires exclusive access.
+unsafe impl Send for NativeInput {}
+
+impl NativeInput {
+    pub(crate) fn new(gpu: &Gpu) -> Result<Self> {
         let mut ptr = std::ptr::null_mut();
         // SAFETY: create the cache on the exact MTLDevice behind this wgpu device.
         unsafe {
@@ -94,14 +108,13 @@ impl NativeRenderer {
             );
         }
         Ok(Self {
-            gpu: gpu.native_input(),
             current: None,
             cache: Owned(ptr),
         })
     }
 
-    fn plane(&self, image: &PixelBuffer, i: usize) -> Result<(Owned, TextureView)> {
-        let [w, h] = self.gpu.source_size().map(|n| n >> i);
+    fn plane(&self, gpu: &Gpu, image: &PixelBuffer, i: usize) -> Result<(Owned, TextureView)> {
+        let [w, h] = gpu.source_size().map(|n| n >> i);
         let (format, native) = if i == 0 {
             (TextureFormat::R8Unorm, MTLPixelFormat::R8Unorm)
         } else {
@@ -161,7 +174,7 @@ impl NativeRenderer {
                 1,
                 size.into(),
             );
-            let texture = self.gpu.device.create_texture_from_hal::<hal::api::Metal>(
+            let texture = gpu.device.create_texture_from_hal::<hal::api::Metal>(
                 imported,
                 &wgpu::TextureDescriptor {
                     label: Some("Core Video plane"),
@@ -178,16 +191,41 @@ impl NativeRenderer {
         }
     }
 
-    pub fn bind(&mut self, buffer: PixelBuffer) -> Result<()> {
-        let (a, y) = self.plane(&buffer, 0)?;
-        let (b, uv) = self.plane(&buffer, 1)?;
-        self.gpu.bind_nv12(y, uv);
-        self.current = Some(([a, b], buffer));
+    pub(crate) fn bind(&mut self, gpu: &mut Gpu, buffer: PixelBuffer) -> Result<()> {
+        let (a, y) = self.plane(gpu, &buffer, 0)?;
+        let (b, uv) = self.plane(gpu, &buffer, 1)?;
+        gpu.bind_nv12(y, uv);
+        self.current = Some(Arc::new(NativeFrame {
+            _planes: [a, b],
+            _image: buffer,
+        }));
         Ok(())
     }
 
+    pub(crate) fn retain(&self) -> Result<Arc<NativeFrame>> {
+        self.current.clone().context("Missing native frame")
+    }
+}
+
+pub struct NativeRenderer {
+    gpu: Gpu,
+    input: NativeInput,
+}
+
+impl NativeRenderer {
+    pub fn new(gpu: &Gpu) -> Result<Self> {
+        Ok(Self {
+            gpu: gpu.native_input(),
+            input: NativeInput::new(gpu)?,
+        })
+    }
+
+    pub fn bind(&mut self, buffer: PixelBuffer) -> Result<()> {
+        self.input.bind(&mut self.gpu, buffer)
+    }
+
     pub fn draw(&self, target: &TextureView, size: [u32; 2], turn: u32) -> Result<()> {
-        ensure!(self.current.is_some(), "No native frame");
+        ensure!(self.input.current.is_some(), "No native frame");
         // Wait before the next bind can release resources to the decoder pool.
         self.gpu.draw(target, size, turn, true)
     }
