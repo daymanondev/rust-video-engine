@@ -1,6 +1,6 @@
 //! A drag edits an isolated preview. The pointer delta always uses the scale
 //! at mouse-down, even when trimming the last clip changes the duration.
-use super::{history::Position, panel};
+use super::{history::Position, snap, view};
 use anyhow::Result;
 use rust_video_engine::{decode::Decoder, timeline::Project};
 
@@ -14,10 +14,17 @@ pub(super) fn handle_width(width: f32) -> f32 {
     (width * 0.25).min(10.)
 }
 
-pub(super) fn hit(project: &Project, lane: usize, x: f32, width: f32) -> Option<(usize, Edge)> {
+pub(super) fn hit(
+    project: &Project,
+    lane: usize,
+    x: f32,
+    scale: view::Scale,
+) -> Option<(usize, Edge)> {
+    if !(scale.left..scale.right()).contains(&x) {
+        return None;
+    }
     let track = project.tracks.get(lane)?;
-    let scale = (width - panel::LEFT - panel::RIGHT) / project.info().frames as f32;
-    let pixel = |at: u32| panel::LEFT + at as f32 * scale;
+    let pixel = |at: u32| scale.x_of(f64::from(at));
     let index = track.partition_point(|clip| pixel(clip.end()) <= x);
     let clip = track.get(index)?;
     let left = pixel(clip.at);
@@ -35,11 +42,13 @@ pub(super) fn hit(project: &Project, lane: usize, x: f32, width: f32) -> Option<
 pub(super) struct Trim {
     pub preview: Project,
     pub timeline_frames: u32,
+    pub snapped: Option<u32>,
     lane: usize,
     index: usize,
     edge: Edge,
     origin: f32,
-    scale: f64,
+    scale: view::Scale,
+    targets: Vec<u32>,
     initial: u32,
     min: u32,
     max: u32,
@@ -52,7 +61,8 @@ impl Trim {
         index: usize,
         edge: Edge,
         x: f32,
-        width: f32,
+        scale: view::Scale,
+        playhead: u32,
     ) -> Result<Self> {
         let track = &project.tracks[lane];
         let clip = &track[index];
@@ -83,43 +93,64 @@ impl Trim {
                 (clip.end(), clip.at + 1, next.min(limit.max(clip.end())))
             }
         };
+        let targets = snap::targets(project, playhead, Some((lane, index)));
         Ok(Self {
             preview: project.clone(),
             timeline_frames,
+            snapped: None,
             lane,
             index,
             edge,
             origin: x,
-            scale: f64::from(timeline_frames)
-                / f64::from((width - panel::LEFT - panel::RIGHT).max(1.)),
+            scale,
+            targets,
             initial,
             min,
             max,
         })
     }
 
-    pub fn update(&mut self, x: f32) -> bool {
-        let offset = (f64::from(x - self.origin) * self.scale).round();
-        let at = (f64::from(self.initial) + offset).clamp(self.min.into(), self.max.into()) as u32;
+    pub fn update(&mut self, x: f32, snap_enabled: bool) -> bool {
+        let raw = f64::from(self.initial) + f64::from(x - self.origin) / self.scale.px_per_frame;
+        let (at, guide) = if snap_enabled {
+            snap::snap_edge(
+                raw,
+                self.min,
+                self.max,
+                &self.targets,
+                self.scale.px_per_frame,
+            )
+        } else {
+            (
+                raw.round().clamp(self.min.into(), self.max.into()) as u32,
+                None,
+            )
+        };
+        let guide_changed = self.snapped != guide;
+        self.snapped = guide;
         let clip = &mut self.preview.tracks[self.lane][self.index];
-        match self.edge {
+        let clip_changed = match self.edge {
             Edge::Start => {
                 if clip.at == at {
-                    return false;
+                    false
+                } else {
+                    let source_end = clip.source + clip.length;
+                    clip.length = clip.end() - at;
+                    clip.source = source_end - clip.length;
+                    clip.at = at;
+                    true
                 }
-                let source_end = clip.source + clip.length;
-                clip.length = clip.end() - at;
-                clip.source = source_end - clip.length;
-                clip.at = at;
             }
             Edge::End => {
                 if clip.end() == at {
-                    return false;
+                    false
+                } else {
+                    clip.length = at - clip.at;
+                    true
                 }
-                clip.length = at - clip.at;
             }
-        }
-        true
+        };
+        clip_changed || guide_changed
     }
 
     pub fn position(&self) -> Position {
@@ -139,8 +170,13 @@ impl Trim {
             Edge::Start => "Trim in",
             Edge::End => "Trim out",
         };
+        let snap = if self.snapped.is_some() {
+            "    |    Snapped"
+        } else {
+            ""
+        };
         format!(
-            "{label}    |    Source {} to {}    |    {} frames    |    Release to apply    |    Esc  Cancel",
+            "{label}    |    Source {} to {}    |    {} frames{snap}    |    Release to apply    |    Esc  Cancel",
             clip.source,
             clip.source + clip.length - 1,
             clip.length
@@ -151,11 +187,19 @@ impl Trim {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::history::{Change, Direction, History};
+    use crate::editor::{
+        history::{Change, Direction, History},
+        panel,
+        view::View,
+    };
     use rust_video_engine::timeline::{Edit, mp4};
     use std::path::Path;
 
     const WIDTH: f32 = 800.;
+
+    fn fit_scale(p: &Project) -> view::Scale {
+        View::fit().scale(p.info().frames, WIDTH)
+    }
 
     fn fixture() -> Project {
         let mut p: Project = serde_json::from_str(
@@ -173,13 +217,63 @@ mod tests {
     #[test]
     fn handles_distinguish_adjacent_clips_from_move_targets() {
         let p = fixture();
-        assert_eq!(hit(&p, 0, 59., WIDTH), None);
-        assert_eq!(hit(&p, 0, 61., WIDTH), Some((0, Edge::Start)));
-        assert_eq!(hit(&p, 0, 200., WIDTH), None);
-        assert_eq!(hit(&p, 0, 419., WIDTH), Some((0, Edge::End)));
-        assert_eq!(hit(&p, 0, 420., WIDTH), Some((1, Edge::Start)));
-        assert_eq!(hit(&p, 0, 779., WIDTH), Some((1, Edge::End)));
-        assert_eq!(hit(&p, 0, 780., WIDTH), None);
+        let scale = fit_scale(&p);
+        assert_eq!(hit(&p, 0, 59., scale), None);
+        assert_eq!(hit(&p, 0, 61., scale), Some((0, Edge::Start)));
+        assert_eq!(hit(&p, 0, 200., scale), None);
+        assert_eq!(hit(&p, 0, 419., scale), Some((0, Edge::End)));
+        assert_eq!(hit(&p, 0, 420., scale), Some((1, Edge::Start)));
+        assert_eq!(hit(&p, 0, 779., scale), Some((1, Edge::End)));
+        assert_eq!(hit(&p, 0, 780., scale), None);
+    }
+
+    #[test]
+    fn zoomed_hit_ignores_gutter_and_trims_at_zoom_scale() -> Result<()> {
+        let p = fixture();
+        let mut view = View::fit();
+        view.zoom_on_frame(2.0, 30, WIDTH, p.info().frames);
+        let scale = view.scale(p.info().frames, WIDTH);
+        // Clip 0 starts off-screen left; pointer in the gutter must never grab it.
+        assert_eq!(hit(&p, 0, panel::LEFT - 5., scale), None);
+        assert_eq!(hit(&p, 0, scale.right() + 5., scale), None);
+        let seam_x = scale.x_of(30.0);
+        assert_eq!(hit(&p, 0, seam_x - 2., scale), Some((0, Edge::End)));
+        assert_eq!(hit(&p, 0, seam_x + 2., scale), Some((1, Edge::Start)));
+
+        let mut drag = Trim::start(&p, 0, 1, Edge::Start, seam_x + 2., scale, 50)?;
+        let five_frames = (5.0 * scale.px_per_frame) as f32;
+        assert!(drag.update(seam_x + 2. + five_frames, false));
+        let clip = &drag.preview.tracks[0][1];
+        assert_eq!((clip.at, clip.source, clip.length), (35, 35, 25));
+        Ok(())
+    }
+
+    #[test]
+    fn trim_snaps_to_playhead_and_respects_bypass() -> Result<()> {
+        let mut p = fixture();
+        p.edit(
+            0,
+            30,
+            Edit::Trim {
+                skip: 10,
+                length: 20,
+            },
+        )?;
+        let scale = fit_scale(&p);
+        let origin = scale.x_of(40.0);
+        // Playhead at frame 34. Drag to ~34.5 frames (6 px off? Wait: at 12 px/frame, 0.5 frame = 6 px <= 8 px).
+        let mut drag = Trim::start(&p, 0, 1, Edge::Start, origin, scale, 34)?;
+        let near = origin - (5.5 * scale.px_per_frame) as f32;
+        assert!(drag.update(near, true));
+        assert_eq!(drag.preview.tracks[0][1].at, 34);
+        assert_eq!(drag.snapped, Some(34));
+        assert!(drag.note().contains("Snapped"));
+        // Bypass snap at exact same pointer position.
+        assert!(drag.update(near, false));
+        assert_eq!(drag.preview.tracks[0][1].at, 35);
+        assert_eq!(drag.snapped, None);
+        assert!(!drag.note().contains("Snapped"));
+        Ok(())
     }
 
     #[test]
@@ -193,20 +287,20 @@ mod tests {
                 length: 25,
             },
         )?;
-        let mut drag = Trim::start(&p, 0, 1, Edge::Start, 483., WIDTH)?;
-        assert!(!drag.update(483.));
-        assert!(drag.update(603.));
+        let mut drag = Trim::start(&p, 0, 1, Edge::Start, 483., fit_scale(&p), 45)?;
+        assert!(!drag.update(483., false));
+        assert!(drag.update(603., false));
         let clip = &drag.preview.tracks[0][1];
         assert_eq!((clip.at, clip.source, clip.length), (45, 45, 15));
-        drag.update(1000.);
+        drag.update(1000., false);
         assert_eq!(drag.preview.tracks[0][1].length, 1);
-        drag.update(0.);
+        drag.update(0., false);
         assert_eq!(drag.preview, fixture());
-        drag.update(483.);
+        drag.update(483., false);
         assert_eq!(drag.preview, p);
         p.tracks[0][1].source = 2;
-        let mut limited = Trim::start(&p, 0, 1, Edge::Start, 483., WIDTH)?;
-        limited.update(0.);
+        let mut limited = Trim::start(&p, 0, 1, Edge::Start, 483., fit_scale(&p), 45)?;
+        limited.update(0., false);
         let clip = &limited.preview.tracks[0][1];
         assert_eq!((clip.at, clip.source), (33, 0));
         Ok(())
@@ -217,19 +311,19 @@ mod tests {
         let mut p = fixture();
         let mut history = History::new(&p);
         let before = Position { lane: 0, frame: 45 };
-        let mut drag = Trim::start(&p, 0, 0, Edge::End, 416., WIDTH)?;
-        assert!(!drag.update(799.));
-        drag.update(0.);
+        let mut drag = Trim::start(&p, 0, 0, Edge::End, 416., fit_scale(&p), 45)?;
+        assert!(!drag.update(799., false));
+        drag.update(0., false);
         assert_eq!(drag.preview.tracks[0][0].length, 1);
-        drag.update(356.);
+        drag.update(356., false);
         let after = drag.position();
         assert_eq!(after.frame, 24);
         history.record(&mut p, before, after, drag.preview);
         assert_eq!(p.tracks[0][1].at, 30);
         assert_eq!(history.restore(&mut p, Direction::Undo), Some(before));
         assert!(!history.available(Direction::Undo));
-        let mut canceled = Trim::start(&p, 0, 0, Edge::End, 416., WIDTH)?;
-        canceled.update(101.);
+        let mut canceled = Trim::start(&p, 0, 0, Edge::End, 416., fit_scale(&p), 45)?;
+        canceled.update(101., false);
         drop(canceled);
         assert_eq!(p, fixture());
         assert_eq!(history.restore(&mut p, Direction::Redo), Some(after));
@@ -248,13 +342,13 @@ mod tests {
         let edge = history
             .apply(&mut p, before, Change::Clip(Edit::RippleDelete))?
             .unwrap();
-        let mut drag = Trim::start(&p, 0, 1, Edge::End, 776., WIDTH)?;
-        drag.update(1e7);
+        let mut drag = Trim::start(&p, 0, 1, Edge::End, 776., fit_scale(&p), edge.frame)?;
+        drag.update(1e7, false);
         assert_eq!(
             drag.preview.tracks[0][1].length + 40,
             Decoder::open(Path::new(&source))?.info().frames
         );
-        drag.update(596.);
+        drag.update(596., false);
         assert_eq!(drag.position().frame, 29);
         history.record(&mut p, edge, drag.position(), drag.preview);
         assert_eq!(p.info().frames, 30);

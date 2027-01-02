@@ -4,6 +4,7 @@ use super::typeface::{
     Style::{self, Body, Button, Hint},
     Typeface,
 };
+use super::view::View;
 use rust_video_engine::timeline::Project;
 use wgpu::{util::DeviceExt, *};
 use winit::keyboard::KeyCode::{self, *};
@@ -13,6 +14,17 @@ pub const LEFT: f32 = 60.;
 pub const RIGHT: f32 = 20.;
 pub const RULER: f32 = 35.;
 pub const TOOLS: f32 = 52.;
+pub const SCROLLBAR: f32 = 14.;
+const SNAP_PILL_W: f32 = 46.;
+const SNAP_PILL_H: f32 = 17.;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MoveGhost {
+    pub lane: usize,
+    pub at: u32,
+    pub length: u32,
+    pub valid: bool,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tool {
     Key(KeyCode),
@@ -67,7 +79,38 @@ pub(super) fn tool_at(x: f32, y: f32, width: f32, history: &History) -> Option<T
 }
 
 pub fn height(n: usize) -> f32 {
-    TOOLS + ROW * n as f32 + 22.
+    TOOLS + ROW * n as f32 + SCROLLBAR + 22.
+}
+
+pub(super) fn scrollbar_y(total_height: f32, tracks: usize) -> f32 {
+    total_height - height(tracks) + TOOLS + ROW * tracks as f32
+}
+
+pub(super) fn over_zoom_reset(x: f32, y: f32, total_height: f32, tracks: usize) -> bool {
+    let top = scrollbar_y(total_height, tracks);
+    (0. ..LEFT).contains(&x) && (top..top + SCROLLBAR).contains(&y)
+}
+
+pub(super) fn over_scrollbar(x: f32, y: f32, width: f32, total_height: f32, tracks: usize) -> bool {
+    let top = scrollbar_y(total_height, tracks);
+    (LEFT..width - RIGHT).contains(&x) && (top..top + SCROLLBAR).contains(&y)
+}
+
+fn format_counter(frame: u32, frames: u32) -> String {
+    let digits = (frames - 1).checked_ilog10().unwrap_or(0).max(4) as usize + 1;
+    format!("{:0digits$}  /  {:0digits$}", frame, frames - 1)
+}
+
+fn snap_pill_rect(font: &Typeface, width: f32, total_height: f32, frames: u32) -> [f32; 4] {
+    let counter = format_counter(frames - 1, frames);
+    let counter_left = width - RIGHT - font.width(Button, &counter);
+    let right = counter_left - 10.;
+    [
+        right - SNAP_PILL_W,
+        total_height - 12. - SNAP_PILL_H / 2.,
+        SNAP_PILL_W,
+        SNAP_PILL_H,
+    ]
 }
 
 struct Canvas<'a> {
@@ -143,10 +186,14 @@ pub struct Panel {
 }
 pub struct Status<'a> {
     pub timeline_frames: Option<u32>,
+    pub view: View,
     pub frame: u32,
     pub lane: usize,
     pub playing: bool,
     pub history: Option<&'a History>,
+    pub snap_enabled: bool,
+    pub snap_guide: Option<u32>,
+    pub move_ghost: Option<MoveGhost>,
     pub note: &'a str,
 }
 impl Panel {
@@ -192,6 +239,10 @@ impl Panel {
     pub fn rescale(&mut self, gpu: &crate::gpu::Gpu, scale: f64) {
         self.font = Typeface::new(gpu, &self.pipeline, scale);
     }
+    pub(super) fn over_snap_pill(&self, x: f32, y: f32, [width, h]: [f32; 2], frames: u32) -> bool {
+        let [px, py, pw, ph] = snap_pill_rect(&self.font, width, h, frames.max(1));
+        (px..px + pw).contains(&x) && (py..py + ph).contains(&y)
+    }
     pub fn draw(
         &self,
         gpu: &crate::gpu::Gpu,
@@ -202,10 +253,14 @@ impl Panel {
     ) {
         let Status {
             timeline_frames,
+            view,
             frame,
             lane,
             playing,
             history,
+            snap_enabled,
+            snap_guide,
+            move_ghost,
             note,
         } = status;
         let mut c = Canvas {
@@ -216,15 +271,17 @@ impl Panel {
         };
         let top = h - height(p.tracks.len());
         let frames = p.info().frames;
-        let range = (width - LEFT - RIGHT).max(1.);
-        let span = timeline_frames.unwrap_or(frames).max(frames);
-        let x = |at: u32| LEFT + range * at as f32 / span as f32;
+        let span_total = timeline_frames.unwrap_or(frames).max(frames);
+        let scale = view.scale(span_total, width);
+        let range = scale.range as f32;
+        let track_left = scale.left;
+        let track_right = scale.right();
+        let x = |at: u32| scale.x_of(f64::from(at));
         let gold = 0xffc55b;
         let white = 0xffffff;
         let dim = 0xbec9da;
         let ink = 0x121720;
         c.rect(0., top, width, h - top, ink);
-        let mut toolbar_end = 0.;
         for (tool, label, left, w) in buttons(width) {
             let enabled = tool.enabled(history);
             let label = match tool {
@@ -232,7 +289,6 @@ impl Panel {
                 Tool::Key(KeyM) if p.active(lane, frame).is_some_and(|c| c.muted) => "Unmute",
                 _ => label,
             };
-            toolbar_end = left + w;
             c.rect(
                 left,
                 top + 5.,
@@ -258,26 +314,31 @@ impl Panel {
                 },
             );
         }
-        let digits = (frames - 1).checked_ilog10().unwrap_or(0).max(4) as usize + 1;
-        let counter = format!("{:0digits$}  /  {:0digits$}", frame, frames - 1);
+        let counter = format_counter(frame, frames);
         let counter_left = width - RIGHT - c.font.width(Button, &counter);
-        let compact = counter_left < toolbar_end + 8.;
-        c.text(
-            Button,
-            counter_left,
-            if compact { h - 12. } else { top + 18.5 },
-            &counter,
-            white,
-            width - 8.,
-        );
+        c.text(Button, counter_left, h - 12., &counter, white, width - 8.);
         let ruler = top + RULER;
         c.centered(Hint, [LEFT / 2., ruler + 7.], "Seek", gold);
-        c.rect(LEFT, ruler + 6., range, 2., 0x596479);
-        c.rect(LEFT, ruler + 6., x(frame) - LEFT, 2., gold);
-        for tick in 0..=20 {
-            c.rect(LEFT + range * tick as f32 / 20., ruler + 4., 1., 6., dim);
+        c.rect(track_left, ruler + 6., range, 2., 0x596479);
+        let fill_right = x(frame).clamp(track_left, track_right);
+        c.rect(track_left, ruler + 6., fill_right - track_left, 2., gold);
+        for (tick, major) in scale.ticks() {
+            let tx = x(tick);
+            if tx < track_left - 0.5 || tx > track_right + 0.5 {
+                continue;
+            }
+            if major {
+                c.rect(tx, ruler + 3., 1., 7., dim);
+            } else {
+                c.rect(tx, ruler + 5., 1., 4., 0x6f7c91);
+            }
         }
-        c.rect(x(frame) - 4., ruler + 2., 8., 10., gold);
+        let playhead_x = x(frame);
+        let playhead_visible = playhead_x >= track_left - 0.5 && playhead_x <= track_right + 0.5;
+        if playhead_visible {
+            let kx = playhead_x.clamp(track_left, track_right);
+            c.rect(kx - 4., ruler + 2., 8., 10., gold);
+        }
         for (index, track) in p.tracks.iter().enumerate() {
             let y = top + TOOLS + index as f32 * ROW;
             let mid = y + (ROW - 3.) / 2.;
@@ -287,33 +348,60 @@ impl Panel {
                 &format!("T{:02}", index + 1),
                 if lane == index { gold } else { dim },
             );
-            c.rect(LEFT, y, range, ROW - 3., 0x202738);
+            c.rect(track_left, y, range, ROW - 3., 0x202738);
             for (i, clip) in track.iter().enumerate() {
-                let left = x(clip.at);
-                let w = (x(clip.end()) - left - 1.).max(1.);
+                if f64::from(clip.end()) <= scale.start || f64::from(clip.at) >= scale.end() {
+                    continue;
+                }
+                let raw_left = x(clip.at);
+                let raw_right = x(clip.end());
+                let vis_left = raw_left.max(track_left);
+                let vis_right = (raw_right - 1.).min(track_right);
+                let w = vis_right - vis_left;
+                if w <= 0. {
+                    continue;
+                }
+                let draw_w = w.max(1.);
                 let color = if clip.audio_only {
                     0x1e756e
                 } else {
                     [0x385799, 0x67429a, 0x225f78, 0x93435e][index % 4]
                 };
-                c.rect(left, y, w, ROW - 3., color);
+                c.rect(vis_left, y, draw_w, ROW - 3., color);
                 let selected = lane == index && clip.contains(frame);
                 if selected {
-                    c.rect(left, y, w, 2., gold);
-                    c.rect(left, y + ROW - 5., w, 2., gold);
+                    c.rect(vis_left, y, draw_w, 2., gold);
+                    c.rect(vis_left, y + ROW - 5., draw_w, 2., gold);
                 }
-                let grip = super::trim::handle_width(w + 1.);
+                let full_w = raw_right - raw_left;
+                let grip = super::trim::handle_width(full_w);
+                let left_edge_visible = raw_left >= track_left - 0.5;
+                let right_edge_visible = raw_right <= track_right + 0.5;
                 if grip >= 3. {
                     let color = if selected { gold } else { 0xb2c3df };
-                    for center in [left + grip / 2., left + w - grip / 2.] {
-                        c.rect(center - 1., y + 6., 2., ROW - 15., color);
+                    if left_edge_visible {
+                        let cx = raw_left + grip / 2.;
+                        c.rect(cx - 1., y + 6., 2., ROW - 15., color);
+                    }
+                    if right_edge_visible {
+                        let cx = raw_right - 1. - grip / 2.;
+                        c.rect(cx - 1., y + 6., 2., ROW - 15., color);
                     }
                 }
-                let end = left + w - grip - 2.;
+                let text_left = if left_edge_visible {
+                    raw_left + 13.
+                } else {
+                    track_left + 6.
+                };
+                let text_end = if right_edge_visible {
+                    raw_right - 1. - grip - 2.
+                } else {
+                    track_right - 4.
+                };
                 let id = format!("{}{:02}", if clip.audio_only { "A" } else { "V" }, i + 1);
-                c.text(Button, left + 13., mid, &id, white, end);
-                let start = left + 13. + c.font.width(Button, &id) + 18.;
-                if start >= end {
+                c.text(Button, text_left, mid, &id, white, text_end);
+                let start = text_left + c.font.width(Button, &id) + 18.;
+                if start >= text_end {
                     continue;
                 }
                 let source = format!("In {}", clip.source);
@@ -325,10 +413,10 @@ impl Panel {
                 let opacity = format!("Opacity {:.1}%", clip.opacity * 100.);
                 let volume_x = start + 82_f32.max(c.font.width(Body, &source) + 14.);
                 let opacity_x = volume_x + 132_f32.max(c.font.width(Body, &volume) + 14.);
-                if opacity_x + c.font.width(Body, &opacity) <= end {
-                    c.text(Body, start, mid, &source, white, end);
-                    c.text(Body, volume_x, mid, &volume, white, end);
-                    c.text(Body, opacity_x, mid, &opacity, white, end);
+                if opacity_x + c.font.width(Body, &opacity) <= text_end {
+                    c.text(Body, start, mid, &source, white, text_end);
+                    c.text(Body, volume_x, mid, &volume, white, text_end);
+                    c.text(Body, opacity_x, mid, &opacity, white, text_end);
                 } else {
                     let short = format!(
                         "In {}   {}{:.1}%   Vis {:.1}%",
@@ -337,24 +425,88 @@ impl Panel {
                         clip.gain * 100.,
                         clip.opacity * 100.
                     );
-                    c.text(Hint, start, mid, &short, white, end);
+                    c.text(Hint, start, mid, &short, white, text_end);
                 }
             }
         }
-        let pos = x(frame);
-        c.rect(
-            pos - 1.,
-            top + TOOLS - 5.,
-            2.,
-            ROW * p.tracks.len() as f32 + 5.,
-            gold,
+        if let Some(ghost) = move_ghost
+            && ghost.lane < p.tracks.len()
+        {
+            let g_left = x(ghost.at);
+            let g_right = x(ghost.at.saturating_add(ghost.length));
+            let vis_left = g_left.max(track_left);
+            let vis_right = (g_right - 1.).min(track_right);
+            if vis_right > vis_left {
+                let y = top + TOOLS + ghost.lane as f32 * ROW;
+                let w = vis_right - vis_left;
+                let h_row = ROW - 3.;
+                let color = if ghost.valid { gold } else { 0xe05a5a };
+                c.rect(vis_left, y, w, 2., color);
+                c.rect(vis_left, y + h_row - 2., w, 2., color);
+                if g_left >= track_left - 0.5 {
+                    c.rect(vis_left, y, 2., h_row, color);
+                }
+                if g_right <= track_right + 0.5 {
+                    c.rect(vis_right - 2., y, 2., h_row, color);
+                }
+            }
+        }
+        if playhead_visible {
+            let pos = playhead_x.clamp(track_left, track_right);
+            c.rect(
+                pos - 1.,
+                top + TOOLS - 5.,
+                2.,
+                ROW * p.tracks.len() as f32 + 5.,
+                gold,
+            );
+            c.rect(pos - 4., top + TOOLS - 5., 8., 5., gold);
+        }
+        if let Some(guide) = snap_guide {
+            let gx = x(guide);
+            if gx >= track_left - 0.5 && gx <= track_right + 0.5 {
+                let clamped = gx.clamp(track_left, track_right);
+                c.rect(
+                    clamped - 1.,
+                    top + TOOLS - 4.,
+                    2.,
+                    ROW * p.tracks.len() as f32 + 4.,
+                    0x56e0d8,
+                );
+            }
+        }
+        let bar_y = top + TOOLS + ROW * p.tracks.len() as f32;
+        let zoomed = view.is_zoomed(span_total);
+        c.centered(
+            Hint,
+            [LEFT / 2., bar_y + SCROLLBAR / 2.],
+            &view.label(span_total),
+            if zoomed { gold } else { dim },
         );
-        c.rect(pos - 4., top + TOOLS - 5., 8., 5., gold);
-        let note_end = if compact {
-            counter_left - 12.
-        } else {
-            width - 12.
-        };
+        c.rect(track_left, bar_y + 4., range, 6., 0x1b222d);
+        let (thumb_left, thumb_w) = view.scrollbar_thumb(span_total, width);
+        c.rect(
+            thumb_left,
+            bar_y + 4.,
+            thumb_w,
+            6.,
+            if zoomed { 0x6b7b95 } else { 0x2d3748 },
+        );
+        let [pill_x, pill_y, pill_w, pill_h] = snap_pill_rect(&self.font, width, h, frames);
+        c.rect(
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            if snap_enabled { 0x276456 } else { 0x1b222d },
+        );
+        c.centered(
+            Hint,
+            [pill_x + pill_w / 2., pill_y + pill_h / 2.],
+            "Snap",
+            if snap_enabled { white } else { 0x8995a6 },
+        );
+        let note_end = pill_x - 12.;
         c.text(Hint, 15., h - 12., note, dim, note_end);
         let buffer = gpu.device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("Timeline rectangles"),
@@ -433,10 +585,14 @@ mod tests {
                     &p,
                     Status {
                         timeline_frames: None,
+                        view: View::fit(),
                         frame: 30,
                         lane: 0,
                         playing: false,
                         history: Some(&history),
+                        snap_enabled: true,
+                        snap_guide: None,
+                        move_ghost: None,
                         note: super::super::HELP,
                     },
                 );
@@ -449,6 +605,55 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Metal and VIDEO_SAMPLE with at least 60 frames"]
+    fn zoomed_panel_clips_to_track_bounds_and_draws_snap_guide() -> anyhow::Result<()> {
+        let path = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let p = Project::demo(std::path::Path::new(&path), 1, 60, false)?;
+        let gpu = gpu::Gpu::new(&gpu::instance(), p.info(), None)?;
+        let panel = Panel::new(&gpu, 1.);
+        let [width, height] = [800u32, 620u32];
+        let mut view = View::fit();
+        view.zoom_on_frame(3.0, 30, width as f32, 60);
+        let scale = view.scale(60, width as f32);
+        let target = gpu.target_size([width, height]);
+        panel.draw(
+            &gpu,
+            &target.create_view(&Default::default()),
+            [width as f32, height as f32],
+            &p,
+            Status {
+                timeline_frames: None,
+                view,
+                frame: 30,
+                lane: 0,
+                playing: false,
+                history: None,
+                snap_enabled: true,
+                snap_guide: Some(25),
+                move_ghost: None,
+                note: super::super::HELP,
+            },
+        );
+        let pixels = gpu.readback(&target)?;
+        // Verify gutter (x=55) stays dark ink, not clip blue.
+        let track_mid_y = (height as usize - super::height(1) as usize + TOOLS as usize + 12)
+            .min(height as usize - 1);
+        let gutter = (track_mid_y * width as usize + 55) * 4;
+        assert_eq!(&pixels[gutter..gutter + 3], &[18, 23, 32]);
+        // Verify cyan snap guide renders at frame 25.
+        let gx = scale.x_of(25.0).round() as usize;
+        let guide = (track_mid_y * width as usize + gx) * 4;
+        assert_eq!(&pixels[guide..guide + 3], &[86, 224, 216]);
+        // Verify scrollbar thumb is highlighted while zoomed.
+        let bar_y = scrollbar_y(height as f32, 1) as usize + 7;
+        let (thumb_left, thumb_w) = view.scrollbar_thumb(60, width as f32);
+        let tx = (thumb_left + thumb_w * 0.5) as usize;
+        let thumb = (bar_y * width as usize + tx) * 4;
+        assert_eq!(&pixels[thumb..thumb + 3], &[107, 123, 149]);
         Ok(())
     }
 }

@@ -296,10 +296,14 @@ pub fn stages(path: &std::path::Path) -> Result<()> {
             &p,
             panel::Status {
                 timeline_frames: None,
+                view: super::view::View::fit(),
                 lane: 0,
                 frame,
                 playing: true,
                 history: None,
+                snap_enabled: true,
+                snap_guide: None,
+                move_ghost: None,
                 note: HELP,
             },
         );

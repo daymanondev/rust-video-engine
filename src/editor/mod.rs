@@ -7,8 +7,10 @@ mod panel;
 mod replay;
 use diagnostics::{Mode, Trace};
 pub(crate) mod scrub;
+mod snap;
 mod trim;
 mod typeface;
+mod view;
 use crate::gpu::{self, Gpu};
 use anyhow::{Context, Result, bail, ensure};
 use rust_video_engine::{
@@ -23,13 +25,94 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{ElementState, MouseButton, WindowEvent},
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, ModifiersState, PhysicalKey},
     window::{CursorIcon, Window, WindowId},
 };
 
-const HELP: &str = "Drag edges to trim    |    Drag center to move    |    Shift+Delete  Ripple delete    |    Space  Play";
+const HELP: &str =
+    "Drag edges to trim    |    Cmd +/-  Zoom    |    N  Toggle snap    |    Alt  Bypass snap";
+const MOVE_THRESHOLD_PX: f32 = 3.0;
+const ZOOM_STEP: f64 = 1.4;
+
+struct MoveDrag {
+    from_lane: usize,
+    clip_index: usize,
+    initial_at: u32,
+    length: u32,
+    origin_x: f32,
+    scale: view::Scale,
+    targets: Vec<u32>,
+    dest_lane: usize,
+    target_at: u32,
+    snapped: Option<u32>,
+    moved: bool,
+}
+
+impl MoveDrag {
+    fn start(
+        project: &Project,
+        lane: usize,
+        clip_index: usize,
+        origin_x: f32,
+        scale: view::Scale,
+        playhead: u32,
+    ) -> Self {
+        let clip = &project.tracks[lane][clip_index];
+        Self {
+            from_lane: lane,
+            clip_index,
+            initial_at: clip.at,
+            length: clip.length,
+            origin_x,
+            scale,
+            targets: snap::targets(project, playhead, Some((lane, clip_index))),
+            dest_lane: lane,
+            target_at: clip.at,
+            snapped: None,
+            moved: false,
+        }
+    }
+
+    fn update(&mut self, x: f32, dest_lane: usize, snap_enabled: bool) -> bool {
+        let dx = x - self.origin_x;
+        if !self.moved && dx.abs() < MOVE_THRESHOLD_PX && dest_lane == self.from_lane {
+            return false;
+        }
+        let raw_at = f64::from(self.initial_at) + f64::from(dx) / self.scale.px_per_frame;
+        let (target_at, snapped) = if snap_enabled {
+            snap::snap_clip(raw_at, self.length, &self.targets, self.scale.px_per_frame)
+        } else {
+            (raw_at.round().max(0.0) as u32, None)
+        };
+        let changed = !self.moved
+            || self.dest_lane != dest_lane
+            || self.target_at != target_at
+            || self.snapped != snapped;
+        self.moved = true;
+        self.dest_lane = dest_lane;
+        self.target_at = target_at;
+        self.snapped = snapped;
+        changed
+    }
+
+    fn note(&self, valid: bool) -> String {
+        let status = if !valid {
+            "    |    Overlaps clip"
+        } else if self.snapped.is_some() {
+            "    |    Snapped"
+        } else {
+            ""
+        };
+        format!(
+            "Move clip    |    Track {}  Frame {}{status}    |    Alt  Bypass snap    |    Esc  Cancel",
+            self.dest_lane + 1,
+            self.target_at
+        )
+    }
+}
+
 struct Editor {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -51,8 +134,11 @@ struct Editor {
     mouse: [f32; 2],
     scrub: Option<scrub::Scrub>,
     sample_after: Instant,
-    drag: Option<(usize, u32, u32)>,
+    move_drag: Option<MoveDrag>,
+    scroll_drag: Option<f32>,
     trim: Option<trim::Trim>,
+    view: view::View,
+    snap_enabled: bool,
     export: Option<export::Job>,
     history: History,
     modifiers: ModifiersState,
@@ -138,8 +224,11 @@ impl Editor {
             mouse: [0.; 2],
             scrub: None,
             sample_after: Instant::now(),
-            drag: None,
+            move_drag: None,
+            scroll_drag: None,
             trim: None,
+            view: view::View::fit(),
+            snap_enabled: true,
             export: None,
             modifiers: ModifiersState::empty(),
             smoke,
@@ -152,6 +241,12 @@ impl Editor {
             self.config.width as f32 / scale,
             self.config.height as f32 / scale,
         ]
+    }
+    fn scale(&self) -> view::Scale {
+        self.view.scale(self.project.info().frames, self.size()[0])
+    }
+    fn snap_active(&self) -> bool {
+        self.snap_enabled && !self.modifiers.alt_key()
     }
     fn viewport(&self) -> [u32; 2] {
         let bar =
@@ -206,6 +301,32 @@ impl Editor {
             self.prepare(pos.frame)?;
         }
         let trim_note = self.trim.as_ref().map(trim::Trim::note);
+        let move_ghost = self.move_drag.as_ref().filter(|d| d.moved).map(|d| {
+            let valid = snap::move_valid(
+                &self.project,
+                d.from_lane,
+                d.clip_index,
+                d.dest_lane,
+                d.target_at,
+                d.length,
+            );
+            (
+                panel::MoveGhost {
+                    lane: d.dest_lane,
+                    at: d.target_at,
+                    length: d.length,
+                    valid,
+                },
+                d.note(valid),
+                d.snapped,
+            )
+        });
+        let move_note = move_ghost.as_ref().map(|(_, n, _)| n.as_str());
+        let snap_guide = self
+            .trim
+            .as_ref()
+            .and_then(|t| t.snapped)
+            .or_else(|| move_ghost.as_ref().and_then(|(_, _, s)| *s));
         let preview = self.scrub.as_ref().and_then(scrub::Scrub::image);
         let (video, shown, note) = match preview {
             Some((v, frame, true)) => (v, frame, "Proxy preview     |     Release for original"),
@@ -215,7 +336,7 @@ impl Editor {
             None => (
                 &self.video,
                 pos.frame,
-                trim_note.as_deref().unwrap_or(&self.note),
+                trim_note.as_deref().or(move_note).unwrap_or(&self.note),
             ),
         };
         let acquire = self.video.measure.then(Instant::now);
@@ -254,10 +375,14 @@ impl Editor {
                 self.trim.as_ref().map_or(&self.project, |t| &t.preview),
                 panel::Status {
                     timeline_frames: self.trim.as_ref().map(|t| t.timeline_frames),
+                    view: self.view,
                     lane: pos.lane,
                     frame: shown,
                     playing: self.start.is_some(),
                     history: Some(&self.history),
+                    snap_enabled: self.snap_enabled,
+                    snap_guide,
+                    move_ghost: move_ghost.as_ref().map(|(g, _, _)| *g),
                     note,
                 },
             );
@@ -432,6 +557,8 @@ impl Editor {
             return Ok(());
         }
         self.frame = next;
+        self.view
+            .ensure_visible(self.frame, self.project.info().frames);
         let now = self.present()?;
         if self.smoke {
             if self.video.measure {
@@ -485,9 +612,13 @@ impl Editor {
         self.prepared = None;
         self.replay = None;
         self.scrub = None;
-        self.drag = None;
+        self.move_drag = None;
+        self.scroll_drag = None;
         self.lane = position.lane;
         self.frame = position.frame;
+        let total = self.project.info().frames;
+        self.view.clamp(total);
+        self.view.ensure_visible(self.frame, total);
         let state = if self.history.dirty(&self.project) {
             self.window
                 .set_title("Rust Video Engine | Timeline | Unsaved");
@@ -544,7 +675,8 @@ impl Editor {
         }
         self.pause();
         if key == KeyE {
-            self.drag = None;
+            self.move_drag = None;
+            self.scroll_drag = None;
             self.scrub = None;
             let job = export::Job::start(self.project.clone(), &self.path)?;
             self.note = job.status();
@@ -581,20 +713,17 @@ impl Editor {
         self.edit(edit)
     }
     fn cursor_frame(&self) -> u32 {
-        let range = (self.size()[0] - panel::LEFT - panel::RIGHT).max(1.);
-        let frames = self.project.info().frames;
-        ((((self.mouse[0] - panel::LEFT) / range).clamp(0., 1.) * frames as f32) as u32)
-            .min(frames - 1)
+        self.scale().frame_at(self.mouse[0])
     }
     fn trim_handle(&self) -> Option<(usize, usize, trim::Edge)> {
-        let [w, h] = self.size();
+        let [_, h] = self.size();
         let [x, y] = self.mouse;
         let row = y - (h - panel::height(self.project.tracks.len()) + panel::TOOLS);
         if row < 0. || row % panel::ROW >= panel::ROW - 3. {
             return None;
         }
         let lane = (row / panel::ROW) as usize;
-        trim::hit(&self.project, lane, x, w).map(|(index, edge)| (lane, index, edge))
+        trim::hit(&self.project, lane, x, self.scale()).map(|(index, edge)| (lane, index, edge))
     }
 
     fn take_trim(&mut self) -> Option<trim::Trim> {
@@ -605,13 +734,94 @@ impl Editor {
         Some(trim)
     }
 
+    fn cancel_drags(&mut self) -> bool {
+        let had_trim = self.take_trim().is_some();
+        let had_scroll = self.scroll_drag.take().is_some();
+        let had_move = self.move_drag.take().is_some();
+        if had_scroll || had_move {
+            self.window.set_cursor(CursorIcon::Default);
+            self.window.request_redraw();
+        }
+        had_trim || had_scroll || had_move
+    }
+
+    fn zoom_with_action(&mut self, action: view::ZoomAction) {
+        let total = self.project.info().frames;
+        let width = self.size()[0];
+        let changed = match action {
+            view::ZoomAction::In => self.view.zoom_on_frame(ZOOM_STEP, self.frame, width, total),
+            view::ZoomAction::Out => {
+                self.view
+                    .zoom_on_frame(1.0 / ZOOM_STEP, self.frame, width, total)
+            }
+            view::ZoomAction::Fit => {
+                let was = self.view.is_zoomed(total);
+                self.view.reset();
+                was
+            }
+        };
+        if changed {
+            self.note = if self.view.is_zoomed(total) {
+                format!(
+                    "Zoom {}     |     Cmd+0  Fit     |     Swipe or drag scrollbar to pan",
+                    self.view.label(total)
+                )
+            } else {
+                "Zoom 1.0x (fit timeline)".into()
+            };
+            self.window.request_redraw();
+        }
+    }
+
+    fn zoom_pointer(&mut self, factor: f64) {
+        let [width, height] = self.size();
+        let total = self.project.info().frames;
+        let top = height - panel::height(self.project.tracks.len());
+        let over_timeline = self.mouse[1] >= top + panel::RULER
+            && self.mouse[0] >= panel::LEFT
+            && self.mouse[0] <= width - panel::RIGHT;
+        let changed = if over_timeline {
+            self.view.zoom_at(factor, self.mouse[0], width, total)
+        } else {
+            self.view.zoom_on_frame(factor, self.frame, width, total)
+        };
+        if changed {
+            self.window.request_redraw();
+        }
+    }
+
+    fn toggle_snap(&mut self) {
+        self.snap_enabled = !self.snap_enabled;
+        let snap = self.snap_active();
+        if let Some(trim) = &mut self.trim {
+            trim.update(self.mouse[0], snap);
+        }
+        if let Some(drag) = &mut self.move_drag
+            && drag.moved
+        {
+            drag.update(self.mouse[0], drag.dest_lane, snap);
+        }
+        self.note = if self.snap_enabled {
+            "Snap on     |     Hold Alt to bypass while dragging"
+        } else {
+            "Snap off     |     Press N or click Snap to enable"
+        }
+        .into();
+        self.window.request_redraw();
+    }
+
     fn pointer(&mut self, pressed: bool) -> Result<()> {
         let [w, h] = self.size();
         let top = h - panel::height(self.project.tracks.len());
+        let bar_y = panel::scrollbar_y(h, self.project.tracks.len());
         let [x, y] = self.mouse;
         let frame = self.cursor_frame();
+        if !pressed && self.scroll_drag.take().is_some() {
+            self.window.set_cursor(CursorIcon::Default);
+            return Ok(());
+        }
         if !pressed && let Some(mut trim) = self.take_trim() {
-            trim.update(x);
+            trim.update(x, self.snap_active());
             let before = Position {
                 lane: self.lane,
                 frame: self.frame,
@@ -625,14 +835,68 @@ impl Editor {
             } else {
                 self.lane = after.lane;
                 self.frame = after.frame;
+                self.view
+                    .ensure_visible(self.frame, self.project.info().frames);
+            }
+            return Ok(());
+        }
+        if !pressed && let Some(drag) = self.move_drag.take() {
+            self.window.set_cursor(CursorIcon::Default);
+            if drag.moved
+                && y >= top + panel::TOOLS
+                && y < bar_y
+                && (drag.dest_lane != drag.from_lane || drag.target_at != drag.initial_at)
+            {
+                self.lane = drag.from_lane;
+                self.frame = drag.initial_at;
+                self.edit(Edit::Move {
+                    lane: drag.dest_lane,
+                    at: drag.target_at,
+                })?;
+            }
+            return Ok(());
+        }
+        if pressed
+            && self
+                .panel
+                .over_snap_pill(x, y, [w, h], self.project.info().frames)
+        {
+            self.toggle_snap();
+            return Ok(());
+        }
+        if pressed && panel::over_zoom_reset(x, y, h, self.project.tracks.len()) {
+            self.zoom_with_action(view::ZoomAction::Fit);
+            return Ok(());
+        }
+        if pressed && panel::over_scrollbar(x, y, w, h, self.project.tracks.len()) {
+            let total = self.project.info().frames;
+            if self.view.is_zoomed(total) {
+                let (thumb_left, thumb_w) = self.view.scrollbar_thumb(total, w);
+                let offset = if (thumb_left..=thumb_left + thumb_w).contains(&x) {
+                    x - thumb_left
+                } else {
+                    let start = self.view.start_from_thumb_left(x - thumb_w * 0.5, total, w);
+                    self.view.set_start(start, total);
+                    thumb_w * 0.5
+                };
+                self.scroll_drag = Some(offset);
+                self.window.set_cursor(CursorIcon::Grabbing);
             }
             return Ok(());
         }
         if pressed && let Some((lane, index, edge)) = self.trim_handle() {
             self.pause();
-            self.drag = None;
+            self.move_drag = None;
             self.scrub = None;
-            self.trim = Some(trim::Trim::start(&self.project, lane, index, edge, x, w)?);
+            self.trim = Some(trim::Trim::start(
+                &self.project,
+                lane,
+                index,
+                edge,
+                x,
+                self.scale(),
+                self.frame,
+            )?);
             self.prepared = None;
             self.window.set_cursor(CursorIcon::EwResize);
             return Ok(());
@@ -647,37 +911,18 @@ impl Editor {
             && x <= w - panel::RIGHT
         {
             self.pause();
-            self.drag = None;
+            self.move_drag = None;
             self.sample_after = Instant::now() + Duration::from_millis(66);
             self.scrub = Some(scrub::Scrub::start(&self.video.gpu, &self.project, frame)?);
             return Ok(());
         }
-        let lane = ((y - top - panel::TOOLS) / panel::ROW) as usize;
         if pressed {
-            self.drag = None;
+            self.move_drag = None;
         }
         if !pressed {
-            if y < top + panel::TOOLS
-                || lane >= self.project.tracks.len()
-                || x < panel::LEFT
-                || x > w - panel::RIGHT
-            {
-                self.drag = None;
-                return Ok(());
-            }
-            if let Some((from, at, grab)) = self.drag.take()
-                && (frame != grab || lane != from)
-            {
-                let pos = frame.saturating_sub(grab - at);
-                let dest = lane.min(self.project.tracks.len() - 1);
-                self.lane = from;
-                self.frame = grab;
-                self.edit(Edit::Move {
-                    lane: dest,
-                    at: pos,
-                })?;
-            }
-        } else if y < top {
+            return Ok(());
+        }
+        if y < top {
             return self.toggle();
         } else if y < top + panel::TOOLS {
             match panel::tool_at(x, y - top, w, &self.history) {
@@ -686,15 +931,27 @@ impl Editor {
                 Some(panel::Tool::History(direction)) => self.restore(direction),
                 None => {}
             }
-        } else if lane < self.project.tracks.len() {
-            self.pause();
-            self.lane = lane;
-            if x >= panel::LEFT {
-                self.frame = frame;
-                self.drag = self
-                    .project
-                    .active(lane, frame)
-                    .map(|c| (lane, c.at, frame));
+        } else if y < bar_y {
+            let lane = ((y - top - panel::TOOLS) / panel::ROW) as usize;
+            if lane < self.project.tracks.len() {
+                self.pause();
+                self.lane = lane;
+                if x >= panel::LEFT && x <= w - panel::RIGHT {
+                    self.frame = frame;
+                    if let Some(index) = self.project.tracks[lane]
+                        .iter()
+                        .position(|c| c.contains(frame))
+                    {
+                        self.move_drag = Some(MoveDrag::start(
+                            &self.project,
+                            lane,
+                            index,
+                            x,
+                            self.scale(),
+                            self.frame,
+                        ));
+                    }
+                }
             }
         }
         Ok(())
@@ -724,11 +981,24 @@ impl Editor {
             return Ok(());
         }
         self.pause();
+        let total = self.project.info().frames;
         match key {
-            ArrowLeft => self.frame = self.frame.saturating_sub(1),
-            ArrowRight => self.frame = (self.frame + 1).min(self.project.info().frames - 1),
-            Home => self.frame = 0,
-            End => self.frame = self.project.info().frames - 1,
+            ArrowLeft => {
+                self.frame = self.frame.saturating_sub(1);
+                self.view.ensure_visible(self.frame, total);
+            }
+            ArrowRight => {
+                self.frame = (self.frame + 1).min(total - 1);
+                self.view.ensure_visible(self.frame, total);
+            }
+            Home => {
+                self.frame = 0;
+                self.view.ensure_visible(self.frame, total);
+            }
+            End => {
+                self.frame = total - 1;
+                self.view.ensure_visible(self.frame, total);
+            }
             ArrowUp => self.lane = self.lane.saturating_sub(1),
             ArrowDown => self.lane = (self.lane + 1).min(self.project.tracks.len() - 1),
             KeyG => self.change(Change::Grid)?,
@@ -765,7 +1035,9 @@ impl Editor {
             self.replay = None;
             self.video = timeline_video(self.video.gpu.for_input(project.info()))?;
             self.history = History::new(&project);
-            self.drag = None;
+            self.move_drag = None;
+            self.scroll_drag = None;
+            self.view.reset();
             self.project = project;
             self.path = path.to_owned();
             self.frame = 0;
@@ -849,7 +1121,7 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => {
-                if e.take_trim().is_some() {
+                if e.cancel_drags() {
                     return;
                 }
                 if let Some(job) = &e.export {
@@ -870,7 +1142,7 @@ impl ApplicationHandler for App {
                 return;
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                e.take_trim();
+                e.cancel_drags();
                 e.replaying = false;
                 e.replay = None;
                 e.panel.rescale(&e.video.gpu, scale_factor);
@@ -878,7 +1150,7 @@ impl ApplicationHandler for App {
                 return;
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                e.take_trim();
+                e.cancel_drags();
                 e.replaying = false;
                 e.replay = None;
                 e.config.width = size.width;
@@ -898,27 +1170,112 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 e.modifiers = modifiers.state();
+                let snap = e.snap_active();
+                let mut redraw = false;
+                if let Some(trim) = &mut e.trim {
+                    redraw |= trim.update(e.mouse[0], snap);
+                }
+                if let Some(drag) = &mut e.move_drag
+                    && drag.moved
+                {
+                    redraw |= drag.update(e.mouse[0], drag.dest_lane, snap);
+                }
+                if redraw {
+                    e.window.request_redraw();
+                }
                 return;
             }
             WindowEvent::Focused(false) => {
-                e.take_trim();
+                e.cancel_drags();
                 e.modifiers = ModifiersState::empty();
-                e.drag = None;
                 if e.scrub.take().is_none() {
                     return;
                 }
                 Ok(())
             }
             _ if e.smoke || e.export.is_some() => return,
+            WindowEvent::PinchGesture { delta, .. } => {
+                if e.trim.is_none()
+                    && e.move_drag.is_none()
+                    && e.scrub.is_none()
+                    && e.scroll_drag.is_none()
+                    && delta.is_finite()
+                    && delta != 0.0
+                {
+                    let factor = (delta * 1.5).exp().clamp(0.5, 2.0);
+                    e.zoom_pointer(factor);
+                }
+                return;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if e.trim.is_none()
+                    && e.move_drag.is_none()
+                    && e.scrub.is_none()
+                    && e.scroll_drag.is_none()
+                {
+                    let scale_factor = e.window.scale_factor() as f32;
+                    let (dx, dy) = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => (x * 36.0, y * 36.0),
+                        MouseScrollDelta::PixelDelta(pos) => {
+                            (pos.x as f32 / scale_factor, pos.y as f32 / scale_factor)
+                        }
+                    };
+                    if e.modifiers.super_key() || e.modifiers.control_key() {
+                        if dy != 0.0 {
+                            let factor = (f64::from(dy) / 120.0).exp().clamp(0.5, 2.0);
+                            e.zoom_pointer(factor);
+                        }
+                    } else {
+                        let scroll_px = if e.modifiers.shift_key() && dy != 0.0 {
+                            -dy
+                        } else if dx != 0.0 {
+                            -dx
+                        } else {
+                            0.0
+                        };
+                        if scroll_px != 0.0
+                            && e.view
+                                .scroll_pixels(scroll_px, e.size()[0], e.project.info().frames)
+                        {
+                            e.window.request_redraw();
+                        }
+                    }
+                }
+                return;
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 e.mouse = position.to_logical::<f32>(e.window.scale_factor()).into();
-                if let Some(trim) = &mut e.trim {
-                    if trim.update(e.mouse[0]) {
+                let snap = e.snap_active();
+                if let Some(grab_offset) = e.scroll_drag {
+                    let [w, _] = e.size();
+                    let total = e.project.info().frames;
+                    let start = e
+                        .view
+                        .start_from_thumb_left(e.mouse[0] - grab_offset, total, w);
+                    if e.view.set_start(start, total) {
+                        e.window.request_redraw();
+                    }
+                } else if let Some(trim) = &mut e.trim {
+                    if trim.update(e.mouse[0], snap) {
+                        e.window.request_redraw();
+                    }
+                } else if e.move_drag.is_some() {
+                    let h = e.size()[1];
+                    let top = h - panel::height(e.project.tracks.len()) + panel::TOOLS;
+                    let max_lane = e.project.tracks.len().saturating_sub(1);
+                    let dest_lane = if e.mouse[1] < top {
+                        0
+                    } else {
+                        (((e.mouse[1] - top) / panel::ROW) as usize).min(max_lane)
+                    };
+                    if let Some(drag) = &mut e.move_drag
+                        && drag.update(e.mouse[0], dest_lane, snap)
+                    {
+                        e.window.set_cursor(CursorIcon::Grabbing);
                         e.window.request_redraw();
                     }
                 } else {
-                    let over_edge =
-                        e.drag.is_none() && e.scrub.is_none() && e.trim_handle().is_some();
+                    let over_edge = e.scrub.is_none() && e.trim_handle().is_some();
                     e.window.set_cursor(if over_edge {
                         CursorIcon::EwResize
                     } else {
@@ -937,6 +1294,13 @@ impl ApplicationHandler for App {
                 let PhysicalKey::Code(key) = event.physical_key else {
                     return;
                 };
+                if key == KeyCode::Escape && e.cancel_drags() {
+                    return;
+                }
+                if e.move_drag.is_some() || e.scroll_drag.is_some() {
+                    return;
+                }
+                let zoom = view::shortcut(key, e.modifiers);
                 if event.repeat
                     && !matches!(
                         key,
@@ -945,7 +1309,20 @@ impl ApplicationHandler for App {
                             | KeyCode::ArrowDown
                             | KeyCode::ArrowUp
                     )
+                    && !matches!(zoom, Some(view::ZoomAction::In | view::ZoomAction::Out))
                 {
+                    return;
+                }
+                if let Some(action) = zoom {
+                    e.zoom_with_action(action);
+                    return;
+                }
+                if key == KeyCode::KeyN
+                    && !e.modifiers.super_key()
+                    && !e.modifiers.control_key()
+                    && !e.modifiers.alt_key()
+                {
+                    e.toggle_snap();
                     return;
                 }
                 e.scrub = None;
@@ -957,7 +1334,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::DroppedFile(path) => {
-                e.take_trim();
+                e.cancel_drags();
                 e.scrub = None;
                 e.drop_media(&path)
             }
@@ -1033,10 +1410,14 @@ pub fn poster(
         project,
         panel::Status {
             timeline_frames: None,
+            view: view::View::fit(),
             frame,
             lane: 0,
             playing: false,
             history: None,
+            snap_enabled: true,
+            snap_guide: None,
+            move_ghost: None,
             note: HELP,
         },
     );
