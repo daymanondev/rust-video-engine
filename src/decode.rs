@@ -286,11 +286,12 @@ impl Decoder {
 
     /// Borrow FFmpeg's current frame until the next request. On a miss or
     /// failed speculation the ordinary checked read remains authoritative.
-    pub(crate) fn prime(&mut self, index: u32) {
+    pub(crate) fn prime(&mut self, index: u32) -> bool {
         if self.backend == Backend::Software && self.next == Some(index) && index < self.info.frames
         {
             self.primed = self.decode_to(index).ok().map(|pts| (index, pts));
         }
+        self.primed.is_some_and(|(at, _)| at == index)
     }
 
     pub fn read(&mut self, index: u32) -> Result<Frame<'_>> {

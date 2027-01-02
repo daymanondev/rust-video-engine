@@ -22,6 +22,7 @@ pub struct Stats {
     pub upload: Duration,
     pub hits: u64,
     pub direct: usize,
+    pub prepacked: usize,
     pub resident: usize,
     pub scratch: usize,
 }
@@ -35,7 +36,7 @@ enum Request {
     Picture {
         frame: u32,
         measure: bool,
-        playing: bool,
+        remaining: u32,
     },
     Remember(u32),
     CatchUp(u32),
@@ -127,6 +128,59 @@ impl Replay {
     }
 }
 
+// Each lane owns one staging buffer. It is either mapped here, in a reply,
+// in flight on Metal or back in the free queue, never in two places.
+#[derive(Default)]
+struct Lookahead {
+    packed: Option<(u32, Staging)>,
+    decode: Duration,
+    upload: Duration,
+}
+
+fn available(free: &mpsc::Receiver<Staging>, device: &Device, poll: bool) -> Option<Staging> {
+    free.try_recv().ok().or_else(|| {
+        if poll {
+            // A copy may have finished during decode. Never block on a mapping.
+            let _ = device.poll(PollType::Poll);
+            free.try_recv().ok()
+        } else {
+            None
+        }
+    })
+}
+
+impl Lookahead {
+    fn prime(&mut self, decoder: &mut CachedDecoder, frame: u32, measure: bool) -> bool {
+        let start = measure.then(Instant::now);
+        let ready = decoder.prime(frame);
+        if let Some(t) = start {
+            self.decode += t.elapsed();
+        }
+        ready
+    }
+
+    fn pack(
+        &mut self,
+        decoder: &mut CachedDecoder,
+        frame: u32,
+        buffer: Staging,
+        measure: bool,
+    ) -> Result<(), Staging> {
+        let start = measure.then(Instant::now);
+        // Only consume a successful software prime. A speculative error
+        // leaves the next explicit request responsible for a checked read.
+        let Ok(f) = decoder.timeline_frame(frame) else {
+            return Err(buffer);
+        };
+        buffer.write(&f);
+        self.packed = Some((frame, buffer));
+        if let Some(t) = start {
+            self.upload = t.elapsed();
+        }
+        Ok(())
+    }
+}
+
 struct Layer {
     recycle: mpsc::Sender<Staging>,
     path: PathBuf,
@@ -145,6 +199,7 @@ impl Layer {
         let source = path.to_owned();
         let reuse_uploads = cancel.is_none();
         let device = gpu.device.clone();
+        let unused = recycle.clone();
         thread::Builder::new()
             .name("timeline-video".into())
             .spawn(move || {
@@ -173,10 +228,10 @@ impl Layer {
                     CachedDecoder::timeline(decoder, lanes)
                 };
                 let mut replay = Replay::default();
-                let mut ahead_time = Duration::ZERO;
+                let mut ahead = Lookahead::default();
                 let mut pending = None;
                 while let Some(request) = pending.take().or_else(|| replay.next(&frames)) {
-                    let (frame, measure, playing) = match request {
+                    let (frame, measure, remaining) = match request {
                         Request::Forget => {
                             replay = Replay::default();
                             continue;
@@ -192,30 +247,31 @@ impl Layer {
                         Request::Picture {
                             frame,
                             measure,
-                            playing,
-                        } => (frame, measure, playing),
+                            remaining,
+                        } => (frame, measure, remaining),
                     };
                     replay.activate(frame, &mut decoder);
                     let start = if measure { Some(Instant::now()) } else { None };
                     let result = (|| -> Result<Reply> {
-                        let f = decoder.timeline_frame(frame)?;
-                        let decoded = start.map(|_| Instant::now());
-                        // A busy or oversized buffer uses the original path.
-                        // Never wait for a mapping or omit a picture.
-                        let staged = free.try_recv().ok().or_else(|| {
-                            // A GPU copy can complete while FFmpeg is decoding.
-                            if high_rate && playing {
-                                let _ = device.poll(PollType::Poll);
-                                free.try_recv().ok()
-                            } else {
-                                None
+                        let queued = ahead.packed.take();
+                        let prepacked =
+                            usize::from(queued.as_ref().is_some_and(|(at, _)| *at == frame));
+                        let (staged, decoded) = match queued {
+                            Some((at, buffer)) if at == frame => (Some(buffer), start),
+                            other => {
+                                let f = decoder.timeline_frame(frame)?;
+                                let decoded = start.map(|_| Instant::now());
+                                let staged = other.map(|(_, b)| b).or_else(|| {
+                                    available(&free, &device, high_rate && remaining > 0)
+                                });
+                                if let Some(buffer) = &staged {
+                                    buffer.write(&f);
+                                } else {
+                                    upload.write(&f);
+                                }
+                                (staged, decoded)
                             }
-                        });
-                        if let Some(buffer) = &staged {
-                            buffer.write(&f);
-                        } else {
-                            upload.write(&f);
-                        }
+                        };
                         let (decode, upload) = match (start, decoded) {
                             (Some(a), Some(b)) => (b - a, b.elapsed()),
                             _ => Default::default(),
@@ -226,27 +282,37 @@ impl Layer {
                             stats: Stats {
                                 // Charge speculative decode to the next request,
                                 // even when a seek makes that work redundant.
-                                decode: decode + ahead_time,
+                                decode: decode + ahead.decode,
+                                prepacked,
                                 direct,
-                                upload,
+                                upload: upload + ahead.upload,
                                 hits: decoder.hits + decoder.disk_hits,
                                 resident: decoder.resident_bytes(),
                                 scratch: decoder.disk_bytes(),
                             },
                         })
                     })();
-                    let ahead = playing && high_rate && result.is_ok();
+                    let predict = remaining > 0 && high_rate && result.is_ok();
                     if done.send(result).is_err() {
                         break;
                     }
-                    ahead_time = Duration::ZERO;
-                    if ahead {
-                        // The frame barrier has released this worker. Only decode
-                        // here: uploading would overwrite the current picture.
-                        let start = measure.then(Instant::now);
-                        decoder.prime(frame + 1);
-                        if let Some(t) = start {
-                            ahead_time = t.elapsed();
+                    ahead = Lookahead::default();
+                    if predict
+                        && ahead.prime(&mut decoder, frame + 1, measure)
+                        && let Some(buffer) = available(&free, &device, true)
+                    {
+                        // The mapped buffer can hold N+1 while FFmpeg prepares
+                        // N+2. Only the compositor can commit it to a texture.
+                        if let Err(buffer) = ahead.pack(&mut decoder, frame + 1, buffer, measure) {
+                            let _ = unused.send(buffer);
+                        } else if remaining > 1 {
+                            match frames.try_recv() {
+                                Ok(r) => pending = Some(r),
+                                Err(mpsc::TryRecvError::Disconnected) => break,
+                                Err(mpsc::TryRecvError::Empty) => {
+                                    ahead.prime(&mut decoder, frame + 2, measure);
+                                }
+                            }
                         }
                     }
                 }
@@ -373,8 +439,8 @@ impl Compositor {
         self.prepare_frame(p, frame, false)
     }
 
-    /// During playback a worker may decode one more sequential picture
-    /// after handing off the requested frame. No extra texture is allocated.
+    /// During UHD playback a worker may pack the next frame and prime one
+    /// more in FFmpeg. Both slots reuse existing storage within this clip.
     pub fn prepare_playback(&mut self, p: &Project, frame: u32) -> Result<usize> {
         self.prepare_frame(p, frame, true)
     }
@@ -417,7 +483,7 @@ impl Compositor {
             slot.as_ref().unwrap().request.send(Request::Picture {
                 frame: clip.source_frame(frame),
                 measure: self.measure,
-                playing: playing && frame + 1 < clip.end(),
+                remaining: if playing { clip.end() - frame - 1 } else { 0 },
             })?;
             self.visible.push((lane, clip.rect, clip.opacity));
         }
@@ -448,6 +514,7 @@ impl Compositor {
                     self.stats.decode = self.stats.decode.max(s.decode);
                     self.stats.upload = self.stats.upload.max(s.upload);
                     self.stats.direct += s.direct;
+                    self.stats.prepacked += s.prepacked;
                     self.stats.hits += s.hits;
                     self.stats.resident += s.resident;
                     self.stats.scratch += s.scratch;
@@ -517,6 +584,37 @@ mod tests {
     use super::*;
     use crate::gpu;
     #[test]
+    #[ignore = "Requires VIDEO_SAMPLE and Metal. Use an eight-lane UHD60 input for lookahead."]
+    fn playback_matches_checked_reads_across_seeks_and_cuts() -> Result<()> {
+        let source = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let mut project = Project::demo(Path::new(&source), 8, 150, false)?;
+        for lane in 0..8 {
+            project.edit(lane, 75, crate::timeline::Edit::Split)?;
+            // Force a source discontinuity at the edit on the same layer.
+            project.tracks[lane][1].source = 10;
+        }
+        let info = project.info();
+        let gpu = Gpu::new(&gpu::instance(), info, None)?;
+        let target = gpu.target(0);
+        let view = target.create_view(&Default::default());
+        let mut playback = Compositor::new(gpu);
+        let mut reference = Compositor::new(Gpu::new(&gpu::instance(), info, None)?);
+        let expected = reference.gpu.target(0);
+        let reference_view = expected.create_view(&Default::default());
+        for frame in [0, 1, 2, 3, 5, 6, 41, 42, 8, 9, 72, 73, 74, 75, 76, 149, 0] {
+            assert_eq!(playback.prepare_playback(&project, frame)?, 8);
+            playback.draw(&view, project.size, true)?;
+            assert_eq!(reference.prepare(&project, frame)?, 8);
+            reference.draw(&reference_view, project.size, true)?;
+            assert!(
+                playback.gpu.readback(&target)? == reference.gpu.readback(&expected)?,
+                "Playback changed pixels at frame {frame}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "Requires VIDEO_SAMPLE"]
     fn catch_up_handles_exact_and_interrupted_requests() -> Result<()> {
         let source = std::env::var_os("VIDEO_SAMPLE").unwrap();
@@ -528,7 +626,7 @@ mod tests {
             tx.send(Request::Picture {
                 frame: next,
                 measure: false,
-                playing: true,
+                remaining: 1,
             })?;
             let Some(Request::Picture { frame, .. }) = Replay::catch_up(&mut live, end, &rx) else {
                 panic!("Lost a playback request");
@@ -565,14 +663,14 @@ mod tests {
         tx.send(Request::Picture {
             frame: 10,
             measure: false,
-            playing: false,
+            remaining: 0,
         })?;
         assert!(matches!(
             replay.next(&rx),
             Some(Request::Picture {
                 frame: 10,
                 measure: false,
-                playing: false
+                remaining: 0
             })
         ));
         assert!(replay.continuing && !replay.ready);

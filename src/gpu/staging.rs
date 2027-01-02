@@ -41,10 +41,12 @@ impl Staging {
             }
             debug_assert_eq!(offset, dst.len());
         }
-        self.0.unmap();
     }
 
     pub fn encode(&self, encoder: &mut CommandEncoder, upload: &Upload) {
+        // A speculative upload may be overwritten after a seek. Keep it
+        // writable until the compositor commits the exact requested picture.
+        self.0.unmap();
         let mut offset = 0;
         for plane in &upload.planes {
             let stride = pitch(plane.width());
@@ -102,6 +104,8 @@ mod tests {
             let direct = g.readback(&target)?;
             // Overwrite the same textures first, so a missing copy cannot pass.
             g.upload.write(&decoder.read(index + 1)?);
+            // A new seek can replace a prediction before its copy is encoded.
+            buffer.write(&decoder.read(index + 1)?);
             buffer.write(&decoder.read(index)?);
             let mut encoder = g.device.create_command_encoder(&Default::default());
             buffer.encode(&mut encoder, &g.upload);
