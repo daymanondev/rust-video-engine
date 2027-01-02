@@ -89,6 +89,11 @@ Click a clip to select its track and set the playhead. Drag the center of the cl
 | Left / Right bracket | Decrease or increase opacity by five percentage points |
 | G | Arrange video clips by track in a grid on the existing canvas and reset opacity to 100% |
 | Drag a clip edge | Preview the first or last retained frame. Release to trim or press Escape to cancel |
+| Pinch or Command+Scroll | Zoom the timeline around the pointer (or the playhead when outside the tracks) |
+| Command+= / Command+- / Command+0 | Zoom in, zoom out or fit the full timeline |
+| Horizontal swipe, Shift+Scroll or scrollbar | Pan horizontally when zoomed in. Click the zoom readout to fit |
+| N or Snap | Toggle magnetic snapping for trim and move drags |
+| Hold Option (Alt) while dragging | Temporarily bypass snapping |
 | Delete / Backspace | Remove the selected clip, leaving a gap |
 | Ripple or Shift+Delete / Shift+Backspace | Remove the selected clip and move later clips on its track earlier by its duration |
 | S | Save the current project |
@@ -106,6 +111,14 @@ Drop a supported video to add it at the playhead on a new track. A new video ini
 Ripple affects only the selected track. Music and overlays on other tracks keep their timeline positions and can outlast the edited video. Check their timing before export. Choose **Delete** to leave the removed clip's time empty instead.
 
 Each completed drag or ripple deletion takes one undo step. Cancel a drag with **Escape** to leave the project and redo history unchanged. Resizing the window or switching away also cancels a drag.
+
+## Zoom, scroll and snap
+
+Use a two-finger pinch, **Command+Scroll**, or **Command+=** / **Command+-** to zoom from the full timeline (`1.0x`) down to individual frames. Pointer zooming anchors the frame under the cursor. The ruler switches to finer ticks as you zoom in. Press **Command+0** or click the zoom label beside the scrollbar to fit the whole project again.
+
+When zoomed in, pan horizontally with a trackpad swipe, **Shift+Scroll**, or by dragging the scrollbar thumb. Stepping frames, editing, or playing advances the view automatically to keep the playhead in sight.
+
+Dragging a clip's center now draws a live target outline. A gold outline marks a valid placement, while red marks an overlap that will be rejected on release. Magnetic **Snap** starts enabled and pulls moving or trimmed edges within 8 pixels of the playhead, timeline boundaries, or clip edges on any track. A teal vertical guide appears when locked onto a target. Press **N** or click the **Snap** button to toggle snapping, or hold **Option (Alt)** while dragging to bypass it temporarily.
 
 ## Undo and redo
 
