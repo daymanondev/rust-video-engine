@@ -44,19 +44,19 @@ def resume(folder, source, delay, trial, version):
     return summary, [dict(label, **r) for r in rows]
 
 
-def uhd(folder, trial, version):
-    stem = f"{version}-uhd-{trial}"
+def uhd(folder, trial, version, *, through=360, stem=None):
+    stem = stem or f"{version}-uhd-{trial}"
     label = dict(pair=trial, build=version)
     rows, log, usage = read(folder, stem, LIVE)
     prev, attempts = 0, 1  # Includes the initial frame-zero upload.
     for r in rows:
         check(int(r["lanes"]) == 8 and int(r["attempts"]) >= 1, stem)
-        check(prev < 360 and int(r["frame"]) == prev + int(r["skipped"]) + 1, stem)
+        check(prev < through and int(r["frame"]) == prev + int(r["skipped"]) + 1, stem)
         gap = sum(float(r[k + "_ms"]) for k in PARTS)
         check(abs(gap - float(r["gap_ms"])) < 0.00002, stem)
         attempts += int(r["attempts"])
         prev = int(r["frame"])
-    check(prev >= 360, stem)
+    check(prev >= through, stem)
     match = re.search(r"Direct uploads=(\d+) total=(\d+)", log)
     check(match, stem)
     direct, uploads = map(int, match.groups())
