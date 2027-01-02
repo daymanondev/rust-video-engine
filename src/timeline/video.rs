@@ -203,10 +203,23 @@ fn playback_target(p: &Project, lane: usize, frame: u32, across_cut: bool) -> Op
         .then_some(following.source)
 }
 
+#[derive(Clone)]
+struct UploadSlot {
+    recycle: mpsc::Sender<Staging>,
+    free: Arc<std::sync::Mutex<mpsc::Receiver<Staging>>>,
+}
+
+impl UploadSlot {
+    fn take(&self) -> Option<Staging> {
+        self.free.lock().ok()?.try_recv().ok()
+    }
+}
+
 struct Layer {
     native: Option<NativeInput>,
     high_rate: bool,
-    recycle: mpsc::Sender<Staging>,
+    slot: UploadSlot,
+    shared: bool,
     path: PathBuf,
     gpu: Gpu,
     request: mpsc::Sender<Request>,
@@ -220,9 +233,9 @@ impl Layer {
         lanes: usize,
         cancel: Option<Arc<AtomicBool>>,
         native: bool,
+        partner: Option<&Layer>,
     ) -> Result<Self> {
-        let (recycle, free) = mpsc::channel::<Staging>();
-        let (start, work) = mpsc::channel::<crate::gpu::Upload>();
+        let (start, work) = mpsc::channel::<(crate::gpu::Upload, UploadSlot)>();
         let (init, metadata) = mpsc::channel();
         let (request, frames) = mpsc::channel();
         let (done, ready) = mpsc::channel();
@@ -255,7 +268,7 @@ impl Layer {
                 if native {
                     return native_worker(decoder, frames, done);
                 }
-                let Ok(upload) = work.recv() else {
+                let Ok((upload, slot)) = work.recv() else {
                     return;
                 };
                 let mut decoder = if let Some(signal) = cancel {
@@ -302,11 +315,11 @@ impl Layer {
                         let decoded = start.map(|_| Instant::now());
                         // A busy or oversized buffer uses the original path.
                         // Never wait for a mapping or omit a picture.
-                        let staged = free.try_recv().ok().or_else(|| {
+                        let staged = slot.take().or_else(|| {
                             // A GPU copy can complete while FFmpeg is decoding.
                             if high_rate && next.is_some() {
                                 let _ = device.poll(PollType::Poll);
-                                free.try_recv().ok()
+                                slot.take()
                             } else {
                                 None
                             }
@@ -358,14 +371,37 @@ impl Layer {
             "Source exceeds texture limit"
         );
         let gpu = gpu.layer(info, native);
+        // Pair only matching software planes. Textures and decoders stay
+        // independent, only the temporary CPU-to-GPU copy buffer is shared.
+        let partner = partner.filter(|other| {
+            !native
+                && high_rate
+                && other.high_rate
+                && other.native.is_none()
+                && other.gpu.source_size() == gpu.source_size()
+        });
+        let shared = partner.is_some();
+        let slot = match partner {
+            Some(other) => other.slot.clone(),
+            None => {
+                let (recycle, free) = mpsc::channel();
+                UploadSlot {
+                    recycle,
+                    free: Arc::new(std::sync::Mutex::new(free)),
+                }
+            }
+        };
         let native = if native {
             Some(NativeInput::new(&gpu)?)
         } else {
-            if reuse_uploads && let Some(buffer) = Staging::new(&gpu.device, &gpu.upload, lanes) {
-                let _ = recycle.send(buffer);
+            if reuse_uploads
+                && !shared
+                && let Some(buffer) = Staging::new(&gpu.device, &gpu.upload, lanes)
+            {
+                let _ = slot.recycle.send(buffer);
             }
             start
-                .send(gpu.upload.clone())
+                .send((gpu.upload.clone(), slot.clone()))
                 .map_err(|_| anyhow::anyhow!("Video worker exited"))?;
             None
         };
@@ -374,7 +410,8 @@ impl Layer {
             high_rate,
             path: path.to_owned(),
             gpu,
-            recycle,
+            slot,
+            shared,
             request,
             ready,
         })
@@ -532,7 +569,7 @@ impl Compositor {
             self.lanes = 0;
             return Err(e);
         }
-        self.finish()
+        Ok(self.visible.len())
     }
 
     fn dispatch(&mut self, p: &Project, frame: u32, playing: bool) -> Result<()> {
@@ -554,6 +591,9 @@ impl Compositor {
             self.layers.resize_with(n, || None);
             self.lanes = n;
         }
+        let mut first = Vec::with_capacity(n);
+        let mut second = Vec::new();
+        self.stats = Stats::default();
         for lane in 0..n {
             let Some(clip) = p
                 .active(lane, frame)
@@ -561,7 +601,8 @@ impl Compositor {
             else {
                 continue;
             };
-            let slot = &mut self.layers[lane];
+            let (prior, rest) = self.layers.split_at_mut(lane);
+            let slot = &mut rest[0];
             if slot.as_ref().is_none_or(|l| l.path != clip.path) {
                 *slot = Some(Layer::open(
                     &self.gpu,
@@ -569,11 +610,19 @@ impl Compositor {
                     n,
                     self.cancel.clone(),
                     lane < self.native_lanes,
+                    if self.native_lanes > 0
+                        && lane > self.native_lanes
+                        && (lane - self.native_lanes) % 2 == 1
+                    {
+                        prior[lane - 1].as_ref()
+                    } else {
+                        None
+                    },
                 )?);
             }
             // Earlier lanes can start preroll while later inputs are opening.
             let layer = slot.as_ref().unwrap();
-            layer.request.send(Request::Picture {
+            let request = Request::Picture {
                 frame: clip.source_frame(frame),
                 measure: self.measure,
                 next: if playing {
@@ -581,18 +630,39 @@ impl Compositor {
                 } else {
                     None
                 },
-            })?;
+            };
+            if layer.shared {
+                second.push((lane, request));
+            } else {
+                first.push(lane);
+                layer.request.send(request)?;
+            }
             self.visible.push((lane, clip.rect, clip.opacity));
+        }
+        self.finish(&first)?;
+        if !second.is_empty() {
+            // Retire just the first batch of copies before refilling those slots.
+            // Never change the draw order or wait for the full render pass.
+            if let Some(copy) = self.transfer.take() {
+                self.gpu
+                    .device
+                    .poll(PollType::WaitForSubmissionIndex(copy))?;
+            }
+            first.clear();
+            for (lane, request) in second {
+                self.layers[lane].as_ref().unwrap().request.send(request)?;
+                first.push(lane);
+            }
+            self.finish(&first)?;
         }
         Ok(())
     }
-    fn finish(&mut self) -> Result<usize> {
+    fn finish(&mut self, batch: &[usize]) -> Result<()> {
         let mut result = Ok(());
         let mut copies = None;
         let mut high_rate = false;
         let mut buffers = Vec::new();
-        self.stats = Stats::default();
-        for &(lane, _, _) in &self.visible {
+        for &lane in batch {
             let done = self.layers[lane]
                 .as_ref()
                 .unwrap()
@@ -626,7 +696,7 @@ impl Compositor {
                                 self.gpu.device.create_command_encoder(&Default::default())
                             });
                             buffer.encode(encoder, &layer.gpu.upload);
-                            buffers.push((buffer, layer.recycle.clone()));
+                            buffers.push((buffer, layer.slot.recycle.clone()));
                         }
                     }
                     self.stats.decode = self.stats.decode.max(s.decode);
@@ -647,8 +717,7 @@ impl Compositor {
                 buffer.recycle(sender);
             }
         }
-        result?;
-        Ok(self.visible.len())
+        result
     }
 
     pub fn draw(&self, target: &TextureView, size: [u32; 2], wait: bool) -> Result<()> {
@@ -793,7 +862,16 @@ mod tests {
         for &count in counts {
             video = Compositor::with_native_lanes(video.gpu, count)?;
             assert_eq!(video.prepare(&project, frames[0])?, lanes);
-            video.prime_start(&project, frames[0]);
+            if lanes == 8 && count == 4 {
+                let slot = |i: usize| &video.layers[i].as_ref().unwrap().slot.free;
+                let eligible = info.fps() >= 50. && info.width * info.height >= 3840 * 2160;
+                assert_eq!(Arc::ptr_eq(slot(4), slot(5)), eligible);
+                assert_eq!(Arc::ptr_eq(slot(6), slot(7)), eligible);
+                assert!(!Arc::ptr_eq(slot(4), slot(6)));
+            }
+            if count != 0 {
+                video.prime_start(&project, frames[0]);
+            }
             for (i, &frame) in frames.iter().enumerate() {
                 assert_eq!(video.stats.native, count);
                 if count > 0 {
@@ -802,7 +880,7 @@ mod tests {
                 video.draw(&view, project.size, false)?;
                 if let Some(&next) = frames.get(i + 1) {
                     // Rebind before readback to exercise in-flight lifetime.
-                    let visible = if frame == 42 {
+                    let visible = if count == 0 || frame == 42 {
                         video.prepare(&project, next)?
                     } else {
                         video.prepare_playback(&project, next)?
