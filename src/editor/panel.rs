@@ -21,11 +21,93 @@ pub fn row_height(tracks: usize) -> f32 {
 }
 pub const LEFT: f32 = 60.;
 pub const RIGHT: f32 = 20.;
-pub const RULER: f32 = 35.;
-pub const TOOLS: f32 = 52.;
+const INSPECTOR_Y: f32 = 35.;
+const INSPECTOR_H: f32 = 24.;
+const INSPECTOR_BTN_Y: f32 = 37.;
+const INSPECTOR_BTN_H: f32 = 20.;
+const INSPECTOR_MID_Y: f32 = 47.;
+const ROTATE_X: f32 = 62.;
+const ROTATE_W: f32 = 92.;
+const DETACH_X: f32 = 160.;
+const DETACH_W: f32 = 104.;
+const SLIDERS_LEFT: f32 = 276.;
+const SLIDER_GAP: f32 = 16.;
+const VOL_LABEL_W: f32 = 80.;
+const OP_LABEL_W: f32 = 94.;
+pub const RULER: f32 = 62.;
+pub const TOOLS: f32 = 79.;
 pub const SCROLLBAR: f32 = 14.;
 const SNAP_PILL_W: f32 = 46.;
 const SNAP_PILL_H: f32 = 17.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SliderKind {
+    Volume,
+    Opacity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InspectorHit {
+    Rotate,
+    DetachAudio,
+    Slider(SliderKind),
+}
+
+fn slider_track(width: f32, kind: SliderKind) -> (f32, f32, f32) {
+    let sliders_right = width - 20.;
+    let half = ((sliders_right - SLIDERS_LEFT - SLIDER_GAP) * 0.5).max(120.);
+    match kind {
+        SliderKind::Volume => {
+            let label_left = SLIDERS_LEFT;
+            let bar_left = label_left + VOL_LABEL_W;
+            let bar_right = (label_left + half - 6.).max(bar_left + 20.);
+            (label_left, bar_left, bar_right)
+        }
+        SliderKind::Opacity => {
+            let label_left = SLIDERS_LEFT + half + SLIDER_GAP;
+            let bar_left = label_left + OP_LABEL_W;
+            let bar_right = (sliders_right - 6.).max(bar_left + 20.);
+            (label_left, bar_left, bar_right)
+        }
+    }
+}
+
+pub(super) fn slider_value(width: f32, kind: SliderKind, x: f32) -> f32 {
+    let (_, bar_left, bar_right) = slider_track(width, kind);
+    let t = ((x - bar_left) / (bar_right - bar_left).max(1.)).clamp(0., 1.);
+    (t * 100.).round() / 100.
+}
+
+pub(super) fn inspector_at(
+    x: f32,
+    y_rel: f32,
+    width: f32,
+    p: &Project,
+    lane: usize,
+    frame: u32,
+) -> Option<InspectorHit> {
+    if !(INSPECTOR_Y..INSPECTOR_Y + INSPECTOR_H).contains(&y_rel) {
+        return None;
+    }
+    let clip = p.active(lane, frame);
+    if (INSPECTOR_BTN_Y..INSPECTOR_BTN_Y + INSPECTOR_BTN_H).contains(&y_rel) {
+        if (ROTATE_X..ROTATE_X + ROTATE_W).contains(&x) && clip.is_some_and(|c| !c.audio_only) {
+            return Some(InspectorHit::Rotate);
+        }
+        if (DETACH_X..DETACH_X + DETACH_W).contains(&x) && p.can_detach_audio(lane, frame) {
+            return Some(InspectorHit::DetachAudio);
+        }
+    }
+    let (_, v_left, v_right) = slider_track(width, SliderKind::Volume);
+    if (v_left - 6. ..=v_right + 6.).contains(&x) && clip.is_some() {
+        return Some(InspectorHit::Slider(SliderKind::Volume));
+    }
+    let (_, o_left, o_right) = slider_track(width, SliderKind::Opacity);
+    if (o_left - 6. ..=o_right + 6.).contains(&x) && clip.is_some_and(|c| !c.audio_only) {
+        return Some(InspectorHit::Slider(SliderKind::Opacity));
+    }
+    None
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MoveGhost {
@@ -335,6 +417,132 @@ impl Panel {
         let counter = format_counter(frame, frames);
         let counter_left = width - RIGHT - c.font.width(Button, &counter);
         c.text(Button, counter_left, h - 12., &counter, white, width - 8.);
+        // Selected clip inspector bar (Rotate 90, Detach Audio, Volume & Opacity sliders).
+        c.rect(12., top + INSPECTOR_Y, width - 24., INSPECTOR_H, 0x181f2b);
+        let active_clip = p
+            .tracks
+            .get(lane)
+            .and_then(|t| t.iter().enumerate().find(|(_, c)| c.contains(frame)));
+        let active = active_clip.map(|(_, c)| c);
+        if let Some((ci, clip)) = active_clip {
+            let badge = format!("{}{:02}", if clip.audio_only { "A" } else { "V" }, ci + 1);
+            c.centered(Button, [37., top + INSPECTOR_MID_Y], &badge, gold);
+        } else {
+            c.centered(Hint, [37., top + INSPECTOR_MID_Y], "Gap", 0x6f7c91);
+        }
+        let rot_enabled = active.is_some_and(|c| !c.audio_only);
+        let turn = active.map_or(0, |c| c.turn);
+        let rot_label = match turn {
+            0 => "Rotate 90",
+            1 => "Rot 90 deg",
+            2 => "Rot 180 deg",
+            _ => "Rot 270 deg",
+        };
+        c.rect(
+            ROTATE_X,
+            top + INSPECTOR_BTN_Y,
+            ROTATE_W,
+            INSPECTOR_BTN_H,
+            if !rot_enabled {
+                0x1b222d
+            } else if turn > 0 {
+                0x354660
+            } else {
+                0x293241
+            },
+        );
+        c.centered(
+            Hint,
+            [ROTATE_X + ROTATE_W / 2., top + INSPECTOR_MID_Y],
+            rot_label,
+            if rot_enabled { white } else { 0x6f7c91 },
+        );
+        let detach_enabled = p.can_detach_audio(lane, frame);
+        c.rect(
+            DETACH_X,
+            top + INSPECTOR_BTN_Y,
+            DETACH_W,
+            INSPECTOR_BTN_H,
+            if detach_enabled { 0x293241 } else { 0x1b222d },
+        );
+        c.centered(
+            Hint,
+            [DETACH_X + DETACH_W / 2., top + INSPECTOR_MID_Y],
+            "Detach Audio",
+            if detach_enabled { white } else { 0x6f7c91 },
+        );
+        for (kind, enabled, value, label, fill_color, thumb_color) in [
+            (
+                SliderKind::Volume,
+                active.is_some(),
+                active.map_or(0., |c| c.gain),
+                match active {
+                    None => "Vol --".to_owned(),
+                    Some(c) if c.muted => format!("Muted {:3.0}%", c.gain * 100.),
+                    Some(c) => format!("Vol {:3.0}%", c.gain * 100.),
+                },
+                if active.is_some_and(|c| c.muted) {
+                    0x6f7c91
+                } else {
+                    gold
+                },
+                if active.is_some_and(|c| c.muted) {
+                    0x8995a6
+                } else {
+                    white
+                },
+            ),
+            (
+                SliderKind::Opacity,
+                rot_enabled,
+                active.map_or(0., |c| c.opacity),
+                match active {
+                    Some(c) if !c.audio_only => format!("Opacity {:3.0}%", c.opacity * 100.),
+                    _ => "Opacity --".to_owned(),
+                },
+                0x56e0d8,
+                white,
+            ),
+        ] {
+            let (label_left, bar_left, bar_right) = slider_track(width, kind);
+            let label_w = match kind {
+                SliderKind::Volume => VOL_LABEL_W,
+                SliderKind::Opacity => OP_LABEL_W,
+            };
+            c.text(
+                Hint,
+                label_left,
+                top + INSPECTOR_MID_Y,
+                &label,
+                if enabled { dim } else { 0x6f7c91 },
+                label_left + label_w - 4.,
+            );
+            let bar_w = (bar_right - bar_left).max(1.);
+            c.rect(
+                bar_left,
+                top + INSPECTOR_MID_Y - 2.,
+                bar_w,
+                4.,
+                if enabled { 0x263040 } else { 0x1b222d },
+            );
+            if enabled {
+                let thumb_x = bar_left + value.clamp(0., 1.) * bar_w;
+                c.rect(
+                    bar_left,
+                    top + INSPECTOR_MID_Y - 2.,
+                    thumb_x - bar_left,
+                    4.,
+                    fill_color,
+                );
+                c.rect(
+                    thumb_x - 4.,
+                    top + INSPECTOR_MID_Y - 6.,
+                    8.,
+                    12.,
+                    thumb_color,
+                );
+            }
+        }
         let ruler = top + RULER;
         c.centered(Hint, [LEFT / 2., ruler + 7.], "Seek", gold);
         c.rect(track_left, ruler + 6., range, 2., 0x596479);
@@ -513,7 +721,11 @@ impl Panel {
                 if start >= text_end {
                     continue;
                 }
-                let source = format!("In {}", clip.source);
+                let source = if clip.turn == 0 {
+                    format!("In {}", clip.source)
+                } else {
+                    format!("In {}  {}deg", clip.source, u16::from(clip.turn) * 90)
+                };
                 let volume = format!(
                     "{} {:.1}%",
                     if clip.muted { "Muted" } else { "Volume" },
@@ -527,13 +739,24 @@ impl Panel {
                     c.text(Body, volume_x, text_mid, &volume, white, text_end);
                     c.text(Body, opacity_x, text_mid, &opacity, white, text_end);
                 } else {
-                    let short = format!(
-                        "In {}   {}{:.1}%   Vis {:.1}%",
-                        clip.source,
-                        if clip.muted { "Muted " } else { "Vol " },
-                        clip.gain * 100.,
-                        clip.opacity * 100.
-                    );
+                    let short = if clip.turn == 0 {
+                        format!(
+                            "In {}   {}{:.1}%   Vis {:.1}%",
+                            clip.source,
+                            if clip.muted { "Muted " } else { "Vol " },
+                            clip.gain * 100.,
+                            clip.opacity * 100.
+                        )
+                    } else {
+                        format!(
+                            "In {} {}deg   {}{:.1}%   Vis {:.1}%",
+                            clip.source,
+                            u16::from(clip.turn) * 90,
+                            if clip.muted { "Muted " } else { "Vol " },
+                            clip.gain * 100.,
+                            clip.opacity * 100.
+                        )
+                    };
                     c.text(Hint, start, text_mid, &short, white, text_end);
                 }
             }
@@ -867,17 +1090,20 @@ mod tests {
         p.tracks.push(vec![rust_video_engine::timeline::Clip {
             audio_only: true,
             gain: 1.0,
+            turn: 0,
             ..clip_tmpl.clone()
         }]);
         // Lane 2: muted video with gain 1.0
         p.tracks.push(vec![rust_video_engine::timeline::Clip {
             muted: true,
             gain: 1.0,
+            turn: 0,
             ..clip_tmpl.clone()
         }]);
         // Lane 3: zero-gain video
         p.tracks.push(vec![rust_video_engine::timeline::Clip {
             gain: 0.0,
+            turn: 0,
             ..clip_tmpl
         }]);
         assert_eq!(row_height(p.tracks.len()), 38.0);
@@ -970,6 +1196,106 @@ mod tests {
         let zpx = gpu.readback(&zoomed_target)?;
         let gutter = ((top + 22) * width as usize + 55) * 4;
         assert_eq!(&zpx[gutter..gutter + 3], &[18, 23, 32]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Metal and VIDEO_SAMPLE with at least 60 frames"]
+    fn inspector_controls_hit_test_and_render_at_both_window_sizes() -> anyhow::Result<()> {
+        let path = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let mut p = Project::demo(std::path::Path::new(&path), 1, 60, false)?;
+        p.tracks[0][0].at = 10;
+        let mut audio_clip = p.tracks[0][0].clone();
+        audio_clip.audio_only = true;
+        audio_clip.gain = 0.5;
+        p.tracks.push(vec![audio_clip]);
+        let mut zero_clip = p.tracks[0][0].clone();
+        zero_clip.gain = 0.0;
+        p.tracks.push(vec![zero_clip]);
+
+        let gpu = gpu::Gpu::new(&gpu::instance(), p.info(), None)?;
+        let panel = Panel::new(&gpu, 1.);
+
+        for [width, height] in [[800u32, 620u32], [1000u32, 820u32]] {
+            let w = width as f32;
+            let (_, v_left, v_right) = slider_track(w, SliderKind::Volume);
+            let (_, o_left, o_right) = slider_track(w, SliderKind::Opacity);
+            assert!(v_right - v_left >= 20.);
+            assert!(o_right - o_left >= 20.);
+            assert_eq!(slider_value(w, SliderKind::Volume, v_left - 20.), 0.);
+            assert_eq!(
+                slider_value(w, SliderKind::Volume, (v_left + v_right) * 0.5),
+                0.5
+            );
+            assert_eq!(slider_value(w, SliderKind::Opacity, o_right + 20.), 1.);
+
+            // Active video clip enables all four inspector controls.
+            assert_eq!(
+                inspector_at(ROTATE_X + 10., 47., w, &p, 0, 15),
+                Some(InspectorHit::Rotate)
+            );
+            assert_eq!(
+                inspector_at(DETACH_X + 10., 47., w, &p, 0, 15),
+                Some(InspectorHit::DetachAudio)
+            );
+            assert_eq!(
+                inspector_at(v_left + 10., 47., w, &p, 0, 15),
+                Some(InspectorHit::Slider(SliderKind::Volume))
+            );
+            assert_eq!(
+                inspector_at(o_left + 10., 47., w, &p, 0, 15),
+                Some(InspectorHit::Slider(SliderKind::Opacity))
+            );
+
+            // Audio-only clip enables Volume only.
+            assert_eq!(inspector_at(ROTATE_X + 10., 47., w, &p, 1, 15), None);
+            assert_eq!(inspector_at(DETACH_X + 10., 47., w, &p, 1, 15), None);
+            assert_eq!(
+                inspector_at(v_left + 10., 47., w, &p, 1, 15),
+                Some(InspectorHit::Slider(SliderKind::Volume))
+            );
+            assert_eq!(inspector_at(o_left + 10., 47., w, &p, 1, 15), None);
+
+            // Zero-gain video clip disables Detach Audio while keeping Rotate/Volume/Opacity.
+            assert_eq!(inspector_at(DETACH_X + 10., 47., w, &p, 2, 15), None);
+            assert_eq!(
+                inspector_at(ROTATE_X + 10., 47., w, &p, 2, 15),
+                Some(InspectorHit::Rotate)
+            );
+
+            // Empty gap disables all inspector controls.
+            assert_eq!(inspector_at(ROTATE_X + 10., 47., w, &p, 0, 0), None);
+            assert_eq!(inspector_at(v_left + 10., 47., w, &p, 0, 0), None);
+
+            // Render panel and verify inspector bar background + active gold Volume bar pixels.
+            let target = gpu.target_size([width, height]);
+            panel.draw(
+                &gpu,
+                &target.create_view(&Default::default()),
+                [w, height as f32],
+                &p,
+                Status {
+                    scale_override: None,
+                    view: View::fit(),
+                    frame: 15,
+                    lane: 0,
+                    playing: false,
+                    history: None,
+                    snap_enabled: true,
+                    snap_guide: None,
+                    move_ghost: None,
+                    waveforms: None,
+                    note: super::super::HELP,
+                },
+            );
+            let pixels = gpu.readback(&target)?;
+            let top = height as usize - super::height(3) as usize;
+            let bar_y = top + 47;
+            let bg = ((top + 36) * width as usize + 20) * 4;
+            assert_eq!(&pixels[bg..bg + 3], &[24, 31, 43]);
+            let vol_mid = (bar_y * width as usize + ((v_left + v_right) * 0.5) as usize) * 4;
+            assert_eq!(&pixels[vol_mid..vol_mid + 3], &[255, 197, 91]);
+        }
         Ok(())
     }
 }

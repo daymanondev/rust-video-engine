@@ -453,7 +453,7 @@ pub struct Compositor {
     transfer: Option<SubmissionIndex>,
     native_lanes: usize,
     layers: Vec<Option<Layer>>,
-    visible: Vec<(usize, [f32; 4], f32)>,
+    visible: Vec<(usize, [f32; 4], f32, u32)>,
     lanes: usize,
     pub stats: Stats,
     pub measure: bool,
@@ -527,7 +527,7 @@ impl Compositor {
     /// Reposition the existing decoders while an uninterrupted run of
     /// previously composited pictures is on screen. No textures are changed.
     pub fn catch_up(&self, p: &Project, end: u32) -> Result<()> {
-        for &(lane, _, _) in &self.visible {
+        for &(lane, _, _, _) in &self.visible {
             let clip = p.active(lane, end).context("Missing replay clip")?;
             let layer = self.layers[lane].as_ref().unwrap();
             ensure!(clip.path == layer.path, "Replay source changed");
@@ -547,7 +547,7 @@ impl Compositor {
         {
             return;
         }
-        for &(lane, _, _) in &self.visible {
+        for &(lane, _, _, _) in &self.visible {
             let Some(clip) = p.active(lane, frame) else {
                 continue;
             };
@@ -568,7 +568,7 @@ impl Compositor {
     /// The paused picture is already uploaded. Start the next decode while
     /// the editor presents it and starts the audio clock.
     pub fn prime_start(&self, project: &Project, frame: u32) {
-        for &(lane, _, _) in &self.visible {
+        for &(lane, _, _, _) in &self.visible {
             let layer = self.layers[lane].as_ref().unwrap();
             if layer.high_rate
                 && let Some(index) = playback_target(project, lane, frame, true)
@@ -667,7 +667,8 @@ impl Compositor {
             } else {
                 first.push(lane);
             }
-            self.visible.push((lane, clip.rect, clip.opacity));
+            self.visible
+                .push((lane, clip.rect, clip.opacity, u32::from(clip.turn)));
         }
         if second.is_empty() {
             return self.finish(&first);
@@ -777,7 +778,7 @@ impl Compositor {
                 })],
                 ..Default::default()
             });
-            for &(lane, [left, top, width, height], opacity) in &self.visible {
+            for &(lane, [left, top, width, height], opacity, turn) in &self.visible {
                 let a = f64::from(opacity);
                 pass.set_blend_constant(Color {
                     r: a,
@@ -792,7 +793,7 @@ impl Compositor {
                 if let Some(native) = &layer.native {
                     retained.push(native.retain()?);
                 }
-                layer.gpu.draw_rect(&mut pass, rect, 0);
+                layer.gpu.draw_rect(&mut pass, rect, turn);
             }
         }
         let submission = self.gpu.upload.queue.submit([encoder.finish()]);
@@ -829,6 +830,7 @@ mod tests {
             muted: false,
             opacity: 1.,
             rect: [0., 0., 1., 1.],
+            turn: 0,
             audio_only: false,
         };
         let mut project = Project {
@@ -1171,6 +1173,59 @@ mod tests {
                 .chunks_exact(4)
                 .all(|p| p == [0, 0, 0, 255])
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires VIDEO_SAMPLE and Metal"]
+    fn per_clip_rotation_matches_direct_gpu_across_quarter_turns_and_native() -> Result<()> {
+        let source = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let path = Path::new(&source);
+        let mut p = Project::demo(path, 1, 60, false)?;
+        let g = Gpu::new(&gpu::instance(), p.info(), None)?;
+        let target = g.target(0);
+        let view = target.create_view(&Default::default());
+        let mut decoder = Decoder::open(path)?;
+        let frame = decoder.read(12)?;
+        let mut refs = Vec::new();
+        for turn in 0..4u32 {
+            g.upload.write(&frame);
+            g.draw(&view, p.size, turn, true)?;
+            refs.push(g.readback(&target)?);
+        }
+        // Distinct quarter-turns must actually produce different images on non-square source.
+        if p.size[0] != p.size[1] {
+            assert_ne!(refs[0], refs[1]);
+            assert_ne!(refs[1], refs[3]);
+            // Top-left corner of a 90-degree rotated portrait frame inside a portrait canvas is letterboxed black.
+            assert_eq!(&refs[1][..4], &[0, 0, 0, 255]);
+        }
+
+        let mut compositor = Compositor::new(g);
+        for turn in 0..4u8 {
+            p.tracks[0][0].turn = turn;
+            assert_eq!(compositor.prepare(&p, 12)?, 1);
+            compositor.draw(&view, p.size, true)?;
+            let got = compositor.gpu.readback(&target)?;
+            assert_eq!(
+                got, refs[turn as usize],
+                "Software rotation mismatch for turn {turn}"
+            );
+        }
+
+        if std::env::var_os("RVE_DECODER").is_none() {
+            let mut native = Compositor::with_native_lanes(compositor.gpu, 1)?;
+            for turn in [1u8, 2u8] {
+                p.tracks[0][0].turn = turn;
+                assert_eq!(native.prepare(&p, 12)?, 1);
+                native.draw(&view, p.size, true)?;
+                let got = native.gpu.readback(&target)?;
+                assert_eq!(
+                    got, refs[turn as usize],
+                    "Native rotation mismatch for turn {turn}"
+                );
+            }
+        }
         Ok(())
     }
 }

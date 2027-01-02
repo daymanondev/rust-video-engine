@@ -76,6 +76,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     source: source.parse()?,
                     length: length.parse()?,
                     rect: [0., 0., 1., 1.],
+                    turn: 0,
                     opacity: if audio_only { 0. } else { 1. },
                     gain: 1.,
                     muted: false,
@@ -86,9 +87,13 @@ pub fn run(args: &[String]) -> Result<()> {
                 TimelineMix::open(&p, EXPORT_RATE)?;
             }
         }
+        ("detach", [track, frame]) => {
+            p.detach_audio_checked(lane(track)?, frame.parse()?)?;
+        }
         (action, [track, frame, params @ ..]) => {
             let edit = match (action, params) {
                 ("mute", []) => Edit::ToggleMute,
+                ("rotate", []) => Edit::Rotate,
                 ("split", []) => Edit::Split,
                 ("join", []) => Edit::Join,
                 ("remove", []) => Edit::Remove,
@@ -110,7 +115,7 @@ pub fn run(args: &[String]) -> Result<()> {
             p.edit(lane(track)?, frame.parse()?, edit)?;
         }
         _ => bail!(
-            "Expected new, demo, add, audio, split, join, remove, ripple-delete, trim, move, levels, frame, wav, mp4, show or bench"
+            "Expected new, demo, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, levels, frame, wav, mp4, show or bench"
         ),
     }
     p.save(path, true)

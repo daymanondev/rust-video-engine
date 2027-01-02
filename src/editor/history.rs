@@ -19,6 +19,7 @@ pub(super) enum Change {
     Clip(Edit),
     Grid,
     Add(Clip),
+    DetachAudio,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +98,10 @@ impl History {
                 after.lane = draft.tracks.len();
                 draft.add(after.lane, clip)?;
                 TimelineMix::open(&draft, EXPORT_RATE)?;
+            }
+            Change::DetachAudio => {
+                let dest = draft.detach_audio_checked(before.lane, before.frame)?;
+                after.lane = dest;
             }
         }
         Ok(self.record(project, before, after, draft))
@@ -334,6 +339,43 @@ mod tests {
         h.restore(&mut p, Redo);
         assert_eq!(p, Project::open(&path)?);
         assert!(!h.dirty(&p));
+        Ok(())
+    }
+
+    #[test]
+    fn rotate_and_detach_audio_are_single_undo_steps() -> Result<()> {
+        let mut p = fixture();
+        let original = p.clone();
+        let mut h = History::new(&p);
+
+        assert_eq!(h.apply(&mut p, HERE, Clip(Edit::Rotate))?, Some(HERE));
+        assert_eq!(p.tracks[0][0].turn, 1);
+        let rotated = p.clone();
+
+        let mut detached_draft = p.clone();
+        let dest = detached_draft.detach_audio(0, HERE.frame)?;
+        let detached_pos = Position {
+            lane: dest,
+            frame: HERE.frame,
+        };
+        assert_eq!(
+            h.record(&mut p, HERE, detached_pos, detached_draft),
+            Some(detached_pos)
+        );
+        assert_eq!(p.tracks.len(), 2);
+        assert_eq!(p.tracks[0][0].gain, 0.);
+        assert!(p.tracks[1][0].audio_only);
+        assert_eq!(p.tracks[1][0].gain, 1.);
+
+        assert_eq!(h.restore(&mut p, Undo), Some(HERE));
+        assert_eq!(p, rotated);
+        assert_eq!(h.restore(&mut p, Undo), Some(HERE));
+        assert_eq!(p, original);
+        assert_eq!(h.restore(&mut p, Redo), Some(HERE));
+        assert_eq!(p, rotated);
+        assert_eq!(h.restore(&mut p, Redo), Some(detached_pos));
+        assert_eq!(p.tracks[0][0].gain, 0.);
+        assert!(p.tracks[1][0].audio_only);
         Ok(())
     }
 }

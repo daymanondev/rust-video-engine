@@ -33,9 +33,76 @@ use winit::{
 };
 
 const HELP: &str =
-    "Drag edges to trim    |    Cmd +/-  Zoom    |    N  Toggle snap    |    Alt  Bypass snap";
+    "R  Rotate 90    |    D  Detach audio    |    Cmd +/-  Zoom    |    N  Toggle snap";
 const MOVE_THRESHOLD_PX: f32 = 3.0;
 const ZOOM_STEP: f64 = 1.4;
+
+struct LevelDrag {
+    kind: panel::SliderKind,
+    lane: usize,
+    frame: u32,
+    clip_index: usize,
+    preview: Project,
+    value: f32,
+}
+
+impl LevelDrag {
+    fn start(
+        project: &Project,
+        lane: usize,
+        frame: u32,
+        kind: panel::SliderKind,
+        x: f32,
+        width: f32,
+    ) -> Option<Self> {
+        let clip_index = project
+            .tracks
+            .get(lane)?
+            .iter()
+            .position(|c| c.contains(frame))?;
+        let mut preview = project.clone();
+        let value = panel::slider_value(width, kind, x);
+        let clip = &mut preview.tracks[lane][clip_index];
+        match kind {
+            panel::SliderKind::Volume => clip.gain = value,
+            panel::SliderKind::Opacity => clip.opacity = value,
+        }
+        Some(Self {
+            kind,
+            lane,
+            frame,
+            clip_index,
+            preview,
+            value,
+        })
+    }
+
+    fn update(&mut self, x: f32, width: f32) -> bool {
+        let next = panel::slider_value(width, self.kind, x);
+        let clip = &mut self.preview.tracks[self.lane][self.clip_index];
+        let slot = match self.kind {
+            panel::SliderKind::Volume => &mut clip.gain,
+            panel::SliderKind::Opacity => &mut clip.opacity,
+        };
+        if (*slot - next).abs() < 1e-4 && (self.value - next).abs() < 1e-4 {
+            return false;
+        }
+        *slot = next;
+        self.value = next;
+        true
+    }
+
+    fn note(&self) -> String {
+        let label = match self.kind {
+            panel::SliderKind::Volume => "Volume",
+            panel::SliderKind::Opacity => "Opacity",
+        };
+        format!(
+            "{label} {:.0}%    |    Release to apply    |    Esc  Cancel",
+            self.value * 100.
+        )
+    }
+}
 
 struct MoveDrag {
     from_lane: usize,
@@ -140,6 +207,7 @@ struct Editor {
     sample_after: Instant,
     move_drag: Option<MoveDrag>,
     scroll_drag: Option<f32>,
+    level_drag: Option<LevelDrag>,
     trim: Option<trim::Trim>,
     view: view::View,
     snap_enabled: bool,
@@ -238,6 +306,7 @@ impl Editor {
             sample_after: Instant::now(),
             move_drag: None,
             scroll_drag: None,
+            level_drag: None,
             trim: None,
             view: view::View::fit(),
             snap_enabled: true,
@@ -270,6 +339,13 @@ impl Editor {
         ]
     }
 
+    fn preview_project(&self) -> &Project {
+        self.trim
+            .as_ref()
+            .map(|t| &t.preview)
+            .or_else(|| self.level_drag.as_ref().map(|d| &d.preview))
+            .unwrap_or(&self.project)
+    }
     fn prepare(&mut self, frame: u32) -> Result<()> {
         if self.replaying
             && self
@@ -284,7 +360,12 @@ impl Editor {
             let count = if self.start.is_some() {
                 self.video.prepare_playback(&self.project, frame)?
             } else {
-                let project = self.trim.as_ref().map_or(&self.project, |t| &t.preview);
+                let project = self
+                    .trim
+                    .as_ref()
+                    .map(|t| &t.preview)
+                    .or_else(|| self.level_drag.as_ref().map(|d| &d.preview))
+                    .unwrap_or(&self.project);
                 self.video.prepare(project, frame)?
             };
             self.paused_cost = if self.start.is_none() {
@@ -314,6 +395,7 @@ impl Editor {
             self.prepare(pos.frame)?;
         }
         let trim_note = self.trim.as_ref().map(trim::Trim::note);
+        let level_note = self.level_drag.as_ref().map(LevelDrag::note);
         let move_ghost = self.move_drag.as_ref().filter(|d| d.moved).map(|d| {
             let valid = snap::move_valid(
                 &self.project,
@@ -349,7 +431,11 @@ impl Editor {
             None => (
                 &self.video,
                 pos.frame,
-                trim_note.as_deref().or(move_note).unwrap_or(&self.note),
+                trim_note
+                    .as_deref()
+                    .or(level_note.as_deref())
+                    .or(move_note)
+                    .unwrap_or(&self.note),
             ),
         };
         let acquire = self.video.measure.then(Instant::now);
@@ -385,7 +471,7 @@ impl Editor {
                 &self.video.gpu,
                 &view,
                 self.size(),
-                self.trim.as_ref().map_or(&self.project, |t| &t.preview),
+                self.preview_project(),
                 panel::Status {
                     scale_override: self
                         .trim
@@ -642,6 +728,7 @@ impl Editor {
         self.scrub = None;
         self.move_drag = None;
         self.scroll_drag = None;
+        self.level_drag = None;
         self.lane = position.lane;
         self.frame = position.frame;
         let total = self.project.info().frames;
@@ -691,6 +778,20 @@ impl Editor {
             .into();
         }
     }
+    fn detach_audio(&mut self) -> Result<()> {
+        self.pause();
+        let before = Position {
+            lane: self.lane,
+            frame: self.frame,
+        };
+        if let Some(next) = self
+            .history
+            .apply(&mut self.project, before, Change::DetachAudio)?
+        {
+            self.changed(next, "Detached audio");
+        }
+        Ok(())
+    }
     fn ripple_delete(&mut self) -> Result<()> {
         self.pause();
         ensure!(
@@ -738,6 +839,7 @@ impl Editor {
                 length: skip + 1,
             },
             KeyM => Edit::ToggleMute,
+            KeyR => Edit::Rotate,
             Delete | Backspace => Edit::Remove,
             _ => bail!("Unsupported edit"),
         };
@@ -766,15 +868,26 @@ impl Editor {
         Some(trim)
     }
 
+    fn take_level_drag(&mut self) -> Option<LevelDrag> {
+        let drag = self.level_drag.take()?;
+        if drag.kind == panel::SliderKind::Opacity {
+            self.prepared = None;
+        }
+        self.window.set_cursor(CursorIcon::Default);
+        self.window.request_redraw();
+        Some(drag)
+    }
+
     fn cancel_drags(&mut self) -> bool {
         let had_trim = self.take_trim().is_some();
+        let had_level = self.take_level_drag().is_some();
         let had_scroll = self.scroll_drag.take().is_some();
         let had_move = self.move_drag.take().is_some();
         if had_scroll || had_move {
             self.window.set_cursor(CursorIcon::Default);
             self.window.request_redraw();
         }
-        had_trim || had_scroll || had_move
+        had_trim || had_level || had_scroll || had_move
     }
 
     fn zoom_with_action(&mut self, action: view::ZoomAction) {
@@ -850,6 +963,24 @@ impl Editor {
         let frame = self.cursor_frame();
         if !pressed && self.scroll_drag.take().is_some() {
             self.window.set_cursor(CursorIcon::Default);
+            return Ok(());
+        }
+        if !pressed && let Some(mut drag) = self.take_level_drag() {
+            drag.update(x, w);
+            let pos = Position {
+                lane: drag.lane,
+                frame: drag.frame,
+            };
+            let action = match drag.kind {
+                panel::SliderKind::Volume => "Volume adjusted",
+                panel::SliderKind::Opacity => "Opacity adjusted",
+            };
+            if let Some(next) = self
+                .history
+                .record(&mut self.project, pos, pos, drag.preview)
+            {
+                self.changed(next, action);
+            }
             return Ok(());
         }
         if !pressed && let Some(mut trim) = self.take_trim() {
@@ -964,12 +1095,33 @@ impl Editor {
         }
         if y < top {
             return self.toggle();
-        } else if y < top + panel::TOOLS {
-            match panel::tool_at(x, y - top, w, &self.history) {
-                Some(panel::Tool::Key(key)) => self.action(key)?,
-                Some(panel::Tool::RippleDelete) => self.ripple_delete()?,
-                Some(panel::Tool::History(direction)) => self.restore(direction),
-                None => {}
+        } else if y < top + panel::RULER {
+            if y < top + 35. {
+                match panel::tool_at(x, y - top, w, &self.history) {
+                    Some(panel::Tool::Key(key)) => self.action(key)?,
+                    Some(panel::Tool::RippleDelete) => self.ripple_delete()?,
+                    Some(panel::Tool::History(direction)) => self.restore(direction),
+                    None => {}
+                }
+            } else if let Some(hit) =
+                panel::inspector_at(x, y - top, w, self.preview_project(), self.lane, self.frame)
+            {
+                self.pause();
+                match hit {
+                    panel::InspectorHit::Rotate => self.edit(Edit::Rotate)?,
+                    panel::InspectorHit::DetachAudio => self.detach_audio()?,
+                    panel::InspectorHit::Slider(kind) => {
+                        if let Some(drag) =
+                            LevelDrag::start(&self.project, self.lane, self.frame, kind, x, w)
+                        {
+                            if kind == panel::SliderKind::Opacity {
+                                self.prepared = None;
+                            }
+                            self.level_drag = Some(drag);
+                            self.window.set_cursor(CursorIcon::EwResize);
+                        }
+                    }
+                }
             }
         } else if y < bar_y {
             let row_h = panel::row_height(self.project.tracks.len());
@@ -1006,9 +1158,16 @@ impl Editor {
         }
         if matches!(
             key,
-            Space | KeyX | KeyJ | KeyI | KeyO | KeyM | Delete | Backspace | KeyS | KeyE
+            Space | KeyX | KeyJ | KeyI | KeyO | KeyM | KeyR | Delete | Backspace | KeyS | KeyE
         ) {
             return self.action(key);
+        }
+        if key == KeyD
+            && !self.modifiers.super_key()
+            && !self.modifiers.control_key()
+            && !self.modifiers.alt_key()
+        {
+            return self.detach_audio();
         }
         if matches!(
             key,
@@ -1111,6 +1270,7 @@ impl Editor {
                     gain: 0.2,
                     opacity: 0.,
                     rect: [0., 0., 1., 1.],
+                    turn: 0,
                     muted: false,
                     audio_only: true,
                 }
@@ -1242,6 +1402,7 @@ impl ApplicationHandler for App {
             _ if e.smoke || e.export.is_some() => return,
             WindowEvent::PinchGesture { delta, .. } => {
                 if e.trim.is_none()
+                    && e.level_drag.is_none()
                     && e.move_drag.is_none()
                     && e.scrub.is_none()
                     && e.scroll_drag.is_none()
@@ -1255,6 +1416,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if e.trim.is_none()
+                    && e.level_drag.is_none()
                     && e.move_drag.is_none()
                     && e.scrub.is_none()
                     && e.scroll_drag.is_none()
@@ -1301,6 +1463,17 @@ impl ApplicationHandler for App {
                     if e.view.set_start(start, total) {
                         e.window.request_redraw();
                     }
+                } else if e.level_drag.is_some() {
+                    let width = e.size()[0];
+                    let x = e.mouse[0];
+                    if let Some(drag) = &mut e.level_drag
+                        && drag.update(x, width)
+                    {
+                        if drag.kind == panel::SliderKind::Opacity {
+                            e.prepared = None;
+                        }
+                        e.window.request_redraw();
+                    }
                 } else if let Some(trim) = &mut e.trim {
                     if trim.update(e.mouse[0], snap) {
                         e.window.request_redraw();
@@ -1322,8 +1495,22 @@ impl ApplicationHandler for App {
                         e.window.request_redraw();
                     }
                 } else {
+                    let [w, h] = e.size();
+                    let top = h - panel::height(e.project.tracks.len());
+                    let over_slider = e.scrub.is_none()
+                        && matches!(
+                            panel::inspector_at(
+                                e.mouse[0],
+                                e.mouse[1] - top,
+                                w,
+                                e.preview_project(),
+                                e.lane,
+                                e.frame,
+                            ),
+                            Some(panel::InspectorHit::Slider(_))
+                        );
                     let over_edge = e.scrub.is_none() && e.trim_handle().is_some();
-                    e.window.set_cursor(if over_edge {
+                    e.window.set_cursor(if over_edge || over_slider {
                         CursorIcon::EwResize
                     } else {
                         CursorIcon::Default
@@ -1336,7 +1523,9 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } => e.pointer(state == ElementState::Pressed),
-            WindowEvent::KeyboardInput { .. } if e.trim.is_some() => return,
+            WindowEvent::KeyboardInput { .. } if e.trim.is_some() || e.level_drag.is_some() => {
+                return;
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let PhysicalKey::Code(key) = event.physical_key else {
                     return;
@@ -1735,6 +1924,7 @@ mod tests {
                 gain: 0.8,
                 opacity: 0.0,
                 rect: [0., 0., 1., 1.],
+                turn: 0,
                 muted: false,
                 audio_only: true,
             },
@@ -1828,6 +2018,117 @@ mod tests {
         let mut block = [0.0f32; 4096];
         mix.render(EXPORT_RATE as usize * 2, &mut block);
         assert!(block.iter().any(|&s| s.abs() > 0.01));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires VIDEO_SAMPLE with at least 300 frames, Metal and FFmpeg"]
+    fn p74_rotate_detach_sliders_and_mp4_round_trip() -> Result<()> {
+        let source = PathBuf::from(std::env::var_os("VIDEO_SAMPLE").unwrap());
+        let mut p = Project::demo(&source, 1, 90, false)?;
+        let seg = p.tracks[0][0].clone();
+        p.add(
+            1,
+            Clip {
+                at: 30,
+                source: 150,
+                length: 60,
+                gain: 0.0,
+                opacity: 0.9,
+                rect: [0.55, 0.05, 0.4, 0.4],
+                turn: 0,
+                ..seg
+            },
+        )?;
+        let original = p.clone();
+        let mut history = History::new(&p);
+
+        // 1. Rotate track 0 clip 90 degrees clockwise (1 undo step).
+        let pos0 = Position { lane: 0, frame: 10 };
+        let after_rot = history
+            .apply(&mut p, pos0, Change::Clip(Edit::Rotate))?
+            .unwrap();
+        assert_eq!(p.tracks[0][0].turn, 1);
+
+        // 2. Detach audio skips video lane 1 and creates audio-only lane 2 (1 undo step).
+        let after_detach = history
+            .apply(&mut p, after_rot, Change::DetachAudio)?
+            .unwrap();
+        assert_eq!(after_detach.lane, 2);
+        assert_eq!(p.tracks[0][0].gain, 0.0);
+        assert!(p.tracks[2][0].audio_only);
+        assert_eq!(p.tracks[2][0].gain, 1.0);
+
+        // 3. Volume slider drag across multiple positions produces 1 undo step; cancel produces 0.
+        let width = 1000.0;
+        let mut vol = LevelDrag::start(&p, 2, 10, panel::SliderKind::Volume, 500.0, width).unwrap();
+        vol.update(700.0, width);
+        vol.update(540.0, width);
+        let expected_vol = vol.value;
+        drop(LevelDrag::start(
+            &p,
+            2,
+            10,
+            panel::SliderKind::Volume,
+            300.0,
+            width,
+        ));
+        let after_vol = history
+            .record(&mut p, after_detach, after_detach, vol.preview)
+            .unwrap();
+        assert_eq!(p.tracks[2][0].gain, expected_vol);
+
+        // 4. Opacity slider drag on overlay track 1 produces 1 undo step.
+        let overlay_pos = Position { lane: 1, frame: 45 };
+        let mut op = LevelDrag::start(&p, 1, 45, panel::SliderKind::Opacity, 800.0, width).unwrap();
+        op.update(750.0, width);
+        let expected_op = op.value;
+        let after_op = history
+            .record(&mut p, overlay_pos, overlay_pos, op.preview)
+            .unwrap();
+        assert_eq!(p.tracks[1][0].opacity, expected_op);
+        let final_state = p.clone();
+
+        // 5. Undo and redo restore every single step cleanly.
+        assert_eq!(history.restore(&mut p, Direction::Undo), Some(overlay_pos));
+        assert_eq!(p.tracks[1][0].opacity, 0.9);
+        assert_eq!(history.restore(&mut p, Direction::Undo), Some(after_detach));
+        assert_eq!(p.tracks[2][0].gain, 1.0);
+        assert_eq!(history.restore(&mut p, Direction::Undo), Some(after_rot));
+        assert_eq!(p.tracks.len(), 2);
+        assert_eq!(p.tracks[0][0].gain, 1.0);
+        assert_eq!(history.restore(&mut p, Direction::Undo), Some(pos0));
+        assert_eq!(p, original);
+        for _ in 0..4 {
+            assert!(history.restore(&mut p, Direction::Redo).is_some());
+        }
+        assert_eq!(after_vol, after_detach);
+        assert_eq!(after_op, overlay_pos);
+        assert_eq!(p, final_state);
+
+        // 6. Render poster and export MP4, confirming rotated video + detached audio.
+        let gpu = gpu::Gpu::new(&gpu::instance(), p.info(), None)?;
+        let target = gpu.target_size([1000, 820]);
+        let mut comp = Compositor::new(gpu);
+        comp.prepare(&p, 45)?;
+        poster(
+            &comp,
+            &target.create_view(&Default::default()),
+            [1000, 820],
+            &p,
+            45,
+        )?;
+        let _ = comp.gpu.readback(&target)?;
+
+        let dir = tempfile::tempdir()?;
+        let movie = dir.path().join("p74.mp4");
+        mp4::export(&p, &movie, |_| Ok(()))?;
+        assert_eq!(Decoder::open(&movie)?.info(), p.info());
+        let decoded = Project::from_video(&movie)?;
+        let mix = TimelineMix::open(&decoded, EXPORT_RATE)?;
+        let mut block = [0.0f32; 4096];
+        mix.render(EXPORT_RATE as usize, &mut block);
+        assert!(block.iter().any(|&s| s.abs() > 0.005));
         Ok(())
     }
 }

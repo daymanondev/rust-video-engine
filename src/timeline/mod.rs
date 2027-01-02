@@ -23,6 +23,9 @@ pub struct Clip {
     pub opacity: f32,
     /// Normalized left, top, width and height within the output canvas.
     pub rect: [f32; 4],
+    /// Clockwise quarter-turns (0..4) for video clips. Always 0 for audio-only clips.
+    #[serde(default)]
+    pub turn: u8,
     pub audio_only: bool,
 }
 
@@ -67,6 +70,8 @@ pub enum Edit {
         opacity: f32,
         gain: f32,
     },
+    /// Rotate a video clip 90 degrees clockwise.
+    Rotate,
 }
 
 impl Project {
@@ -102,6 +107,7 @@ impl Project {
             gain: 1.,
             opacity: 1.,
             rect: [0., 0., 1., 1.],
+            turn: 0,
             muted: false,
             audio_only: false,
         };
@@ -202,9 +208,11 @@ impl Project {
                         && h > 0.
                         && x + w <= 1.000001
                         && y + h <= 1.000001
+                        && c.turn < 4
+                        && (!c.audio_only || c.turn == 0)
                         && (0.0..=1.).contains(&c.gain)
                         && (0.0..=1.).contains(&c.opacity),
-                    "Invalid placement or levels"
+                    "Invalid placement, rotation or levels"
                 );
             }
         }
@@ -254,6 +262,86 @@ impl Project {
         Ok(())
     }
 
+    fn find_detach_lane(&self, lane: usize, at: u32, end: u32) -> Option<usize> {
+        ((lane + 1)..self.tracks.len())
+            .find(|&t| {
+                let track = &self.tracks[t];
+                track.iter().all(|other| other.audio_only)
+                    && track
+                        .iter()
+                        .all(|other| other.end() <= at || end <= other.at)
+            })
+            .or_else(|| (self.tracks.len() < MAX_TRACKS).then_some(self.tracks.len()))
+    }
+
+    pub fn can_detach_audio(&self, lane: usize, frame: u32) -> bool {
+        self.active(lane, frame).is_some_and(|c| {
+            !c.audio_only && c.gain > 0. && self.find_detach_lane(lane, c.at, c.end()).is_some()
+        })
+    }
+
+    /// Move a video clip's audio to an audio-only lane and silence the source clip.
+    pub fn detach_audio(&mut self, lane: usize, frame: u32) -> Result<usize> {
+        let mut draft = self.clone();
+        let (index, clip) = {
+            let track = draft.tracks.get(lane).context("Missing lane")?;
+            let index = track
+                .iter()
+                .position(|c| c.contains(frame))
+                .context("No clip at playhead")?;
+            (index, track[index].clone())
+        };
+        ensure!(!clip.audio_only, "Clip is already audio-only");
+        ensure!(clip.gain > 0., "Clip has no active audio to detach");
+        let dest = draft
+            .find_detach_lane(lane, clip.at, clip.end())
+            .context("Maximum of 16 tracks reached")?;
+        let audio_clip = Clip {
+            path: clip.path,
+            at: clip.at,
+            source: clip.source,
+            length: clip.length,
+            gain: clip.gain,
+            muted: clip.muted,
+            opacity: 0.,
+            rect: [0., 0., 1., 1.],
+            turn: 0,
+            audio_only: true,
+        };
+        let video = &mut draft.tracks[lane][index];
+        video.gain = 0.;
+        video.muted = false;
+        draft.insert(dest, audio_clip)?;
+        draft.validate()?;
+        *self = draft;
+        Ok(dest)
+    }
+
+    /// Detach audio after verifying that the media contains samples at this range
+    /// and that the resulting project fits within the timeline audio budget.
+    pub fn detach_audio_checked(&mut self, lane: usize, frame: u32) -> Result<usize> {
+        let mut draft = self.clone();
+        let dest = draft.detach_audio(lane, frame)?;
+        draft.check_media()?;
+        let detached = draft
+            .active(dest, frame)
+            .context("Missing detached audio clip")?;
+        let probe = Self {
+            version: 1,
+            size: draft.size,
+            rate: draft.rate,
+            tracks: vec![vec![Clip {
+                muted: false,
+                gain: 1.,
+                ..detached.clone()
+            }]],
+        };
+        crate::audio::timeline::TimelineMix::open(&probe, crate::audio::EXPORT_RATE)?;
+        crate::audio::timeline::TimelineMix::open(&draft, crate::audio::EXPORT_RATE)?;
+        *self = draft;
+        Ok(dest)
+    }
+
     /// Apply a single edit transactionally. Invalid edits leave the project unchanged.
     pub fn edit(&mut self, lane: usize, frame: u32, op: Edit) -> Result<()> {
         let mut draft = self.clone();
@@ -293,6 +381,11 @@ impl Project {
                 c.muted = !c.muted;
                 track.insert(i, c);
             }
+            Edit::Rotate => {
+                ensure!(!c.audio_only, "Cannot rotate an audio-only clip");
+                c.turn = (c.turn + 1) % 4;
+                track.insert(i, c);
+            }
             Edit::Split => {
                 ensure!(frame > c.at, "Split inside a clip");
                 let mut right = c.clone();
@@ -310,6 +403,7 @@ impl Project {
                         && c.source + c.length == right.source
                         && c.path == right.path
                         && c.rect == right.rect
+                        && c.turn == right.turn
                         && c.opacity == right.opacity
                         && c.gain == right.gain
                         && c.muted == right.muted
@@ -384,6 +478,7 @@ mod tests {
                 gain: 1.,
                 opacity: 1.,
                 rect: [0., 0., 1., 1.],
+                turn: 0,
                 muted: false,
                 audio_only: false,
             }]],
@@ -501,6 +596,101 @@ mod tests {
         p.save(&out, false)?;
         assert!(p.save(&out, false).is_err());
         assert_eq!(Project::open(&out)?, p);
+        Ok(())
+    }
+
+    #[test]
+    fn rotate_cycles_quarter_turns_blocks_lossy_join_and_rejects_audio_only() -> Result<()> {
+        let mut p = project();
+        let legacy: Project = serde_json::from_str(
+            r#"{
+            "version":1,"size":[640,360],"rate":[30,1],
+            "tracks":[[{"path":"a.mp4","at":10,"source":7,"length":20,
+                "gain":1.0,"opacity":1.0,"rect":[0,0,1,1],"audio_only":false}]]
+        }"#,
+        )?;
+        assert_eq!(legacy, p);
+        assert!(
+            serde_json::from_str::<Project>(
+                r#"{
+            "version":1,"size":[640,360],"rate":[30,1],
+            "tracks":[[{"path":"a.mp4","at":10,"source":7,"length":20,
+                "gain":1.0,"opacity":1.0,"rect":[0,0,1,1],"turn":4,"audio_only":false}]]
+        }"#
+            )
+            .unwrap()
+            .validate()
+            .is_err()
+        );
+
+        for expected in [1, 2, 3, 0] {
+            p.edit(0, 10, Edit::Rotate)?;
+            assert_eq!(p.tracks[0][0].turn, expected);
+        }
+        p.edit(0, 20, Edit::Split)?;
+        p.edit(0, 20, Edit::Rotate)?;
+        assert_eq!(p.active(0, 20).unwrap().turn, 1);
+        assert!(p.edit(0, 10, Edit::Join).is_err());
+        for _ in 0..3 {
+            p.edit(0, 20, Edit::Rotate)?;
+        }
+        p.edit(0, 10, Edit::Join)?;
+        assert_eq!(p, project());
+
+        let mut audio_only = project();
+        audio_only.tracks[0][0].audio_only = true;
+        assert!(audio_only.edit(0, 10, Edit::Rotate).is_err());
+        audio_only.tracks[0][0].turn = 1;
+        assert!(audio_only.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn detach_audio_reuses_audio_lane_avoids_overlaps_and_silences_source() -> Result<()> {
+        let mut p = project();
+        p.edit(0, 20, Edit::Split)?;
+        // Add a video overlay on lane 1 so detach must skip it.
+        let mut overlay = p.tracks[0][0].clone();
+        overlay.at = 10;
+        overlay.length = 5;
+        p.tracks.push(vec![overlay]);
+        assert!(p.can_detach_audio(0, 10));
+
+        // First detach creates a new audio-only lane 2 (skipping video lane 1).
+        assert_eq!(p.detach_audio(0, 10)?, 2);
+        assert_eq!(p.tracks[0][0].gain, 0.);
+        assert!(!p.tracks[0][0].muted);
+        assert!(!p.can_detach_audio(0, 10));
+        assert!(p.detach_audio(0, 10).is_err());
+        let a0 = &p.tracks[2][0];
+        assert!(a0.audio_only);
+        assert_eq!((a0.at, a0.source, a0.length, a0.turn), (10, 7, 10, 0));
+        assert_eq!(a0.gain, 1.);
+
+        // Second non-overlapping clip reuses audio lane 2.
+        assert_eq!(p.detach_audio(0, 20)?, 2);
+        assert_eq!(p.tracks.len(), 3);
+        assert_eq!(p.tracks[2].len(), 2);
+
+        // An overlapping video clip on lane 1 creates a new audio lane 3.
+        p.tracks[1][0].gain = 0.5;
+        assert_eq!(p.detach_audio(1, 10)?, 3);
+        assert_eq!(p.tracks.len(), 4);
+        assert_eq!(p.tracks[3][0].gain, 0.5);
+        assert_eq!(p.tracks[1][0].gain, 0.);
+
+        // Audio-only clip cannot be detached again.
+        assert!(!p.can_detach_audio(2, 10));
+        assert!(p.detach_audio(2, 10).is_err());
+
+        // Enforce MAX_TRACKS when all following tracks are occupied video tracks.
+        let mut full = project();
+        let tmpl = full.tracks[0][0].clone();
+        for _ in 1..MAX_TRACKS {
+            full.tracks.push(vec![tmpl.clone()]);
+        }
+        assert!(!full.can_detach_audio(0, 10));
+        assert!(full.detach_audio(0, 10).is_err());
         Ok(())
     }
 }
