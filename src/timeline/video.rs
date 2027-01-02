@@ -215,6 +215,23 @@ impl UploadSlot {
     }
 }
 
+// These dedicated workers feed the active editor's presentation deadline.
+// Avoid changing priorities for exports, scrubbing or the software default.
+#[cfg(target_os = "macos")]
+fn request_display_priority() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+    }
+    // QOS_CLASS_USER_INTERACTIVE from the Darwin sys/qos.h header.
+    const INTERACTIVE: u32 = 0x21;
+    // SAFETY: both arguments are valid scalar values. The request affects
+    // only this worker. A denied hint leaves the system policy in place.
+    let status = unsafe { pthread_set_qos_class_self_np(INTERACTIVE, 0) };
+    if status != 0 {
+        eprintln!("Display priority unavailable for timeline worker (error {status})");
+    }
+}
+
 struct Layer {
     native: Option<NativeInput>,
     high_rate: bool,
@@ -233,6 +250,7 @@ impl Layer {
         lanes: usize,
         cancel: Option<Arc<AtomicBool>>,
         native: bool,
+        mixed: bool,
         partner: Option<&Layer>,
     ) -> Result<Self> {
         let (start, work) = mpsc::channel::<(crate::gpu::Upload, UploadSlot, bool)>();
@@ -263,6 +281,10 @@ impl Layer {
                     && info.fps() >= 50.
                     && info.width * info.height >= 3840 * 2160
                     && lanes >= 8;
+                #[cfg(target_os = "macos")]
+                if mixed && high_rate {
+                    request_display_priority();
+                }
                 if init.send(Ok((info, high_rate))).is_err() {
                     return;
                 }
@@ -617,6 +639,7 @@ impl Compositor {
                     n,
                     self.cancel.clone(),
                     lane < self.native_lanes,
+                    self.native_lanes > 0 && self.native_lanes < n,
                     if self.native_lanes > 0
                         && lane > self.native_lanes
                         && (lane - self.native_lanes) % 2 == 1
