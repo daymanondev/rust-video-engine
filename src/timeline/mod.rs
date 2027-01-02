@@ -448,6 +448,16 @@ impl Project {
         self.captions.clear();
     }
 
+    pub fn apply_transcribed_captions(&mut self, captions: Vec<Caption>) -> Result<usize> {
+        let mut draft = self.clone();
+        let count = captions.len();
+        draft.captions = captions;
+        draft.hide_captions = false;
+        draft.validate()?;
+        *self = draft;
+        Ok(count)
+    }
+
     pub fn import_srt(&mut self, path: &Path) -> Result<usize> {
         let imported = srt::read_srt(path, self.rate)?;
         let count = imported.len();

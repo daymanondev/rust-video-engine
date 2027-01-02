@@ -185,8 +185,13 @@ pub fn parse_srt(input: &str, rate: [i32; 2]) -> Result<Vec<Caption>> {
         }
     }
     flush(&mut block)?;
+    resolve_overlaps(cues)
+}
 
-    // Stable sort by start frame so simultaneous cues keep their original SRT line order.
+/// Deterministically sort cues by start frame, merge same-start cues in order,
+/// and trim staggered overlaps so consecutive cues hand off cleanly.
+pub fn resolve_overlaps(mut cues: Vec<Caption>) -> Result<Vec<Caption>> {
+    // Stable sort by start frame so simultaneous cues keep their original order.
     cues.sort_by_key(|c| c.at);
     let mut resolved: Vec<Caption> = Vec::with_capacity(cues.len());
     for cue in cues {

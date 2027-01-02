@@ -207,6 +207,25 @@ impl Batch {
             Operation::ImportSrt { asset_id, path } => {
                 self.import_srt(asset_id.as_deref(), path.as_deref())
             }
+            Operation::TranscribeCaptions {
+                clip_id,
+                track,
+                language,
+                model,
+                translate,
+                max_chars,
+                vad,
+                replace,
+            } => self.transcribe_captions(
+                clip_id.as_deref(),
+                *track,
+                language.as_deref(),
+                model.as_deref(),
+                *translate,
+                *max_chars,
+                *vad,
+                *replace,
+            ),
             Operation::SetCaptionsVisible { visible } => self.set_captions_visible(*visible),
             Operation::RelinkMedia {
                 target,
@@ -700,6 +719,56 @@ impl Batch {
     fn import_srt(&mut self, asset_id: Option<&str>, path: Option<&Path>) -> Result<()> {
         let resolved = resolve_asset_path(&self.assets, asset_id, path)?;
         self.draft.import_srt(&resolved)?;
+        self.rebuild_caption_ids();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transcribe_captions(
+        &mut self,
+        clip_id: Option<&str>,
+        track: Option<usize>,
+        language: Option<&str>,
+        model: Option<&str>,
+        translate: Option<bool>,
+        max_chars: Option<usize>,
+        vad: Option<bool>,
+        replace: Option<bool>,
+    ) -> Result<()> {
+        ensure!(
+            clip_id.is_none() || track.is_none(),
+            "Provide either clipId or track, not both"
+        );
+        let scope = if let Some(id) = clip_id {
+            let (lane, idx) = find_clip_by_id(&self.clip_ids, id)?;
+            crate::whisper::Scope::Clip(lane, idx)
+        } else if let Some(t) = track {
+            let lane = t.checked_sub(1).context("Tracks start at 1")?;
+            crate::whisper::Scope::Track(lane)
+        } else {
+            crate::whisper::Scope::Auto
+        };
+        let model_spec = match model {
+            Some(m) => crate::whisper::ModelSpec::parse(m)?,
+            None => crate::whisper::ModelSpec::from_env_or_default()?,
+        };
+        let opts = crate::whisper::TranscribeOptions {
+            language: language.unwrap_or("auto").to_owned(),
+            model: model_spec,
+            translate: translate.unwrap_or(false),
+            max_chars: max_chars.unwrap_or(42),
+            vad: vad.unwrap_or(true),
+            scope,
+            replace,
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let report = crate::whisper::transcribe_project(&self.draft, &opts, &cancel, |_, _| {})?;
+        self.draft.apply_transcribed_captions(report.captions)?;
+        self.rebuild_caption_ids();
+        Ok(())
+    }
+
+    fn rebuild_caption_ids(&mut self) {
         self.caption_ids.clear();
         self.used_caption_ids.clear();
         self.caption_counter = 0;
@@ -710,7 +779,6 @@ impl Batch {
                 &mut self.used_caption_ids,
             ));
         }
-        Ok(())
     }
 
     fn set_captions_visible(&mut self, visible: bool) -> Result<()> {

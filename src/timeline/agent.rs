@@ -351,6 +351,15 @@ impl Patch {
                 } => {
                     *replacement_path = resolve_relative_to(base_dir, replacement_path);
                 }
+                Operation::TranscribeCaptions { model, .. } => {
+                    if let Some(m) = model.as_mut()
+                        && (m.ends_with(".bin") || m.contains('/') || m.contains('\\'))
+                    {
+                        *m = resolve_relative_to(base_dir, Path::new(m))
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                }
                 _ => {}
             }
         }
@@ -563,6 +572,26 @@ pub enum Operation {
         #[serde(default)]
         path: Option<PathBuf>,
     },
+    #[serde(alias = "transcribe_captions")]
+    TranscribeCaptions {
+        #[serde(default, alias = "clip_id")]
+        clip_id: Option<String>,
+        /// 1-based track filter.
+        #[serde(default)]
+        track: Option<usize>,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        translate: Option<bool>,
+        #[serde(default, alias = "max_chars")]
+        max_chars: Option<usize>,
+        #[serde(default)]
+        vad: Option<bool>,
+        #[serde(default)]
+        replace: Option<bool>,
+    },
     #[serde(alias = "set_captions_visible")]
     SetCaptionsVisible { visible: bool },
     #[serde(alias = "relink_media")]
@@ -678,6 +707,13 @@ fn operation_label(op: &Operation) -> String {
         Operation::RemoveCaption { caption_id } => format!("removeCaption {caption_id}"),
         Operation::ClearCaptions => "clearCaptions".into(),
         Operation::ImportSrt { .. } => "importSrt".into(),
+        Operation::TranscribeCaptions {
+            language, model, ..
+        } => format!(
+            "transcribeCaptions lang={} model={}",
+            language.as_deref().unwrap_or("auto"),
+            model.as_deref().unwrap_or("turbo")
+        ),
         Operation::SetCaptionsVisible { visible } => format!("setCaptionsVisible {visible}"),
         Operation::RelinkMedia { target, .. } => format!("relinkMedia {target}"),
     }

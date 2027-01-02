@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -140,6 +140,7 @@ fn tool_err(err: &anyhow::Error) -> Value {
 enum Tool {
     InspectProject,
     ReadTranscript,
+    TranscribeCaptions,
     RenderThumbnail,
     RenderAudioSample,
     ProposeEdits,
@@ -172,6 +173,31 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "projectPath": { "type": "string" },
                     "clipId": { "type": "string", "description": "Optional clip ID from inspect_project (e.g. c1)." }
+                }
+            }
+        },
+        {
+            "name": Tool::TranscribeCaptions,
+            "description": "Transcribe dialogue audio locally using whisper.cpp (Metal on macOS) into frame-aligned caption cues. Defaults to dry-run analysis without modifying projectPath; pass outputSrtPath, outputProjectPath, or inPlace=true (with optional baseRevision) to write results.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "required": ["projectPath"],
+                "additionalProperties": false,
+                "properties": {
+                    "projectPath": { "type": "string" },
+                    "clipId": { "type": "string", "description": "Optional clip ID from inspect_project (e.g. c1)." },
+                    "track": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Optional 1-based track filter." },
+                    "language": { "type": "string", "default": "auto", "description": "Spoken language code (e.g. auto, vi, en)." },
+                    "model": { "type": "string", "default": "turbo", "description": "Model preset (base, small, turbo) or path to a local GGML .bin file." },
+                    "translate": { "type": "boolean", "default": false },
+                    "maxChars": { "type": "integer", "minimum": 0, "maximum": 200, "default": 42 },
+                    "vad": { "type": "boolean", "default": true },
+                    "replace": { "type": "boolean" },
+                    "outputSrtPath": { "type": "string", "description": "Optional new .srt file path." },
+                    "outputProjectPath": { "type": "string", "description": "Optional new .rvt destination path." },
+                    "inPlace": { "type": "boolean", "default": false },
+                    "baseRevision": { "type": "string", "description": "Expected project revision token (required when overwriting safely)." }
                 }
             }
         },
@@ -316,6 +342,37 @@ struct TranscriptArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TranscribeArgs {
+    #[serde(alias = "project_path")]
+    project_path: PathBuf,
+    #[serde(default, alias = "clip_id")]
+    clip_id: Option<String>,
+    #[serde(default)]
+    track: Option<usize>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    translate: Option<bool>,
+    #[serde(default, alias = "max_chars")]
+    max_chars: Option<usize>,
+    #[serde(default)]
+    vad: Option<bool>,
+    #[serde(default)]
+    replace: Option<bool>,
+    #[serde(default, alias = "output_srt_path")]
+    output_srt_path: Option<PathBuf>,
+    #[serde(default, alias = "output_project_path")]
+    output_project_path: Option<PathBuf>,
+    #[serde(default, alias = "in_place")]
+    in_place: bool,
+    #[serde(default, alias = "base_revision")]
+    base_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ThumbnailArgs {
     #[serde(alias = "project_path")]
     project_path: PathBuf,
@@ -402,6 +459,152 @@ fn call_tool(name: &str, args: Value, raw: &[u8]) -> std::result::Result<Value, 
                 Ok(serde_json::to_value(
                     p.inspect_transcript(a.clip_id.as_deref())?,
                 )?)
+            }
+            Tool::TranscribeCaptions => {
+                let a: TranscribeArgs = serde_json::from_value(args)?;
+                ensure!(
+                    a.clip_id.is_none() || a.track.is_none(),
+                    "Provide either clipId or track, not both"
+                );
+                ensure!(
+                    a.output_project_path.is_none() || !a.in_place,
+                    "Provide either outputProjectPath or inPlace, not both"
+                );
+                let source_canon = a.project_path.canonicalize()?;
+                let base = Project::open(&source_canon)?;
+                let base_rev = base.revision();
+                if let Some(expected) = a.base_revision.as_deref() {
+                    ensure!(
+                        base_rev == expected,
+                        "Revision mismatch: expected {expected}, current project is {base_rev}"
+                    );
+                }
+                let scope = if let Some(id) = a.clip_id.as_deref() {
+                    let snap = base.inspect();
+                    let found = snap
+                        .tracks
+                        .iter()
+                        .enumerate()
+                        .find_map(|(lane, t)| {
+                            t.clips.iter().find(|c| c.id == id).map(|c| (lane, c.index))
+                        })
+                        .with_context(|| format!("Unknown clip ID: {id}"))?;
+                    crate::whisper::Scope::Clip(found.0, found.1)
+                } else if let Some(t) = a.track {
+                    let lane = t.checked_sub(1).context("Tracks start at 1")?;
+                    crate::whisper::Scope::Track(lane)
+                } else {
+                    crate::whisper::Scope::Auto
+                };
+                let model_spec = match a.model.as_deref() {
+                    Some(m) => {
+                        let resolved = if m.ends_with(".bin") || m.contains('/') || m.contains('\\')
+                        {
+                            let p = PathBuf::from(m);
+                            if p.is_absolute() {
+                                m.to_owned()
+                            } else {
+                                source_canon
+                                    .parent()
+                                    .unwrap_or(Path::new("."))
+                                    .join(p)
+                                    .to_string_lossy()
+                                    .into_owned()
+                            }
+                        } else {
+                            m.to_owned()
+                        };
+                        crate::whisper::ModelSpec::parse(&resolved)?
+                    }
+                    None => crate::whisper::ModelSpec::from_env_or_default()?,
+                };
+                let opts = crate::whisper::TranscribeOptions {
+                    language: a.language.unwrap_or_else(|| "auto".into()),
+                    model: model_spec,
+                    translate: a.translate.unwrap_or(false),
+                    max_chars: a.max_chars.unwrap_or(42),
+                    vad: a.vad.unwrap_or(true),
+                    scope,
+                    replace: a.replace,
+                };
+                if let Some(out_rvt) = a.output_project_path.as_deref() {
+                    ensure!(
+                        out_rvt
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("rvt")),
+                        "Expected a .rvt output file"
+                    );
+                    ensure!(
+                        !out_rvt.try_exists()?,
+                        "Output already exists: {}",
+                        out_rvt.display()
+                    );
+                    let parent = out_rvt
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
+                    let dest_canon = parent
+                        .canonicalize()?
+                        .join(out_rvt.file_name().context("Invalid output filename")?);
+                    ensure!(
+                        dest_canon != source_canon,
+                        "outputProjectPath matches projectPath; pass inPlace=true to overwrite"
+                    );
+                }
+                if let Some(srt_out) = a.output_srt_path.as_deref() {
+                    ensure!(
+                        srt_out
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("srt")),
+                        "Expected a .srt output file"
+                    );
+                    ensure!(
+                        !srt_out.try_exists()?,
+                        "Cannot write SRT to an existing file: {}",
+                        srt_out.display()
+                    );
+                }
+
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let report = crate::whisper::transcribe_project(&base, &opts, &cancel, |_, _| {})?;
+                let mut draft = base.clone();
+                let count = draft.apply_transcribed_captions(report.captions.clone())?;
+                let proposed_rev = draft.revision();
+                let srt_text = crate::timeline::srt::format_srt(&draft.captions, draft.rate);
+
+                let (applied_to_disk, output_project_path) = if a.in_place {
+                    crate::timeline::ProjectFile::new(&source_canon, &base)?.save(&draft)?;
+                    (true, Some(source_canon.clone()))
+                } else if let Some(out_rvt) = a.output_project_path.as_deref() {
+                    draft.save(out_rvt, false)?;
+                    (true, Some(out_rvt.canonicalize()?))
+                } else {
+                    (false, None)
+                };
+
+                let written_srt = if let Some(srt_out) = a.output_srt_path.as_deref() {
+                    crate::timeline::srt::write_srt(srt_out, &draft.captions, draft.rate, false)?;
+                    Some(srt_out.canonicalize()?)
+                } else {
+                    None
+                };
+
+                Ok(json!({
+                    "projectPath": source_canon,
+                    "baseRevision": base_rev,
+                    "proposedRevision": proposed_rev,
+                    "appliedToDisk": applied_to_disk,
+                    "outputProjectPath": output_project_path,
+                    "outputSrtPath": written_srt,
+                    "detectedLanguage": report.detected_language,
+                    "model": report.model,
+                    "clipsProcessed": report.clips_processed,
+                    "cacheHits": report.cache_hits,
+                    "elapsedMs": report.elapsed_ms,
+                    "captionCount": count,
+                    "captions": draft.inspect().captions,
+                    "srt": srt_text,
+                }))
             }
             Tool::RenderThumbnail => {
                 let a: ThumbnailArgs = serde_json::from_value(args)?;
@@ -660,7 +863,7 @@ mod tests {
         assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "bee-editor");
         assert_eq!(lines[1]["id"], 2);
-        assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 8);
         assert_eq!(
             lines[3]["result"]["structuredContent"]["clipCount"],
             json!(1)

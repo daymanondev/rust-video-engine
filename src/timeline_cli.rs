@@ -19,6 +19,21 @@ pub fn run(args: &[String]) -> Result<()> {
             println!("Removed {removed} cached proxy file(s)");
             return Ok(());
         }
+        if cmd == "clear-whisper-cache" {
+            let removed = rust_video_engine::whisper::clear_cache()?;
+            println!("Removed {removed} cached transcript file(s)");
+            return Ok(());
+        }
+        if cmd == "whisper-models" {
+            let payload = serde_json::json!({
+                "whisperCli": rust_video_engine::whisper::find_binary().ok(),
+                "modelDir": rust_video_engine::whisper::model_dir(),
+                "cacheDir": rust_video_engine::whisper::cache_dir(),
+                "models": rust_video_engine::whisper::model_statuses(),
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            return Ok(());
+        }
         if cmd == "mcp" {
             return rust_video_engine::mcp::serve_stdio();
         }
@@ -188,6 +203,64 @@ pub fn run(args: &[String]) -> Result<()> {
             "off" => p.hide_captions = true,
             _ => bail!("Expected on or off"),
         },
+        ("transcribe", params @ ([] | [_] | [_, _] | [_, _, _])) => {
+            let language = match params.first() {
+                Some(l) => l.as_str(),
+                None => "auto",
+            };
+            let model = match params.get(1) {
+                Some(m) => rust_video_engine::whisper::ModelSpec::parse(m)?,
+                None => rust_video_engine::whisper::ModelSpec::from_env_or_default()?,
+            };
+            let scope = match params.get(2) {
+                Some(t) => rust_video_engine::whisper::Scope::Track(lane(t)?),
+                None => rust_video_engine::whisper::Scope::Auto,
+            };
+            let opts = rust_video_engine::whisper::TranscribeOptions {
+                language: language.into(),
+                model,
+                scope,
+                ..Default::default()
+            };
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut last = (255u8, u32::MAX);
+            let report = rust_video_engine::whisper::transcribe_project(
+                &p,
+                &opts,
+                &cancel,
+                |stage, pct| {
+                    let key = (stage as u8, pct / 5);
+                    if key != last {
+                        last = key;
+                        let label = match stage {
+                            rust_video_engine::whisper::ProgressStage::PreparingAudio => {
+                                "Preparing audio"
+                            }
+                            rust_video_engine::whisper::ProgressStage::DownloadingModel => {
+                                "Downloading model"
+                            }
+                            rust_video_engine::whisper::ProgressStage::Transcribing => {
+                                "Transcribing"
+                            }
+                        };
+                        eprintln!("{label}: {pct}%");
+                    }
+                },
+            )?;
+            let count = p.apply_transcribed_captions(report.captions)?;
+            println!(
+                "Transcribed {count} caption(s) (language={}, model={}, cached={}/{}, elapsed={}ms)",
+                if report.detected_language.is_empty() {
+                    "none"
+                } else {
+                    report.detected_language.as_str()
+                },
+                report.model,
+                report.cache_hits,
+                report.clips_processed,
+                report.elapsed_ms
+            );
+        }
         ("wav", [out]) => return TimelineMix::open(&p, EXPORT_RATE)?.export(Path::new(out)),
         ("sample-wav", [start, end, out]) => {
             let artifact = rust_video_engine::timeline::agent::render_audio_sample_wav(
@@ -286,7 +359,7 @@ pub fn run(args: &[String]) -> Result<()> {
             p.edit(lane(track)?, frame.parse()?, edit)?;
         }
         _ => bail!(
-            "Expected new, demo, inspect, propose, patch, mcp, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, duck, unduck, envelope, levels, srt-import, srt-export, caption-add, caption-edit, caption-retime, caption-remove, captions, recover, relink, proxy, clear-proxies, frame, poster, wav, sample-wav, mp4, show, scrub or bench"
+            "Expected new, demo, inspect, propose, patch, mcp, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, duck, unduck, envelope, srt-import, srt-export, transcribe, whisper-models, clear-whisper-cache, caption-add, caption-edit, caption-retime, caption-remove, captions, recover, relink, proxy, clear-proxies, levels, frame, poster, wav, sample-wav, mp4, show, scrub or bench"
         ),
     }
     file.save(&p)

@@ -137,7 +137,7 @@ fn p80_agent_mcp_stdio_propose_preview_apply_and_export_round_trip() -> Result<(
     mcp.notify("notifications/initialized")?;
 
     let list = mcp.call("tools/list", json!({}))?;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
 
     // 1. Inspect project to get revision and clip ID.
     let inspected = mcp.tool("inspect_project", json!({ "projectPath": rvt }))?;

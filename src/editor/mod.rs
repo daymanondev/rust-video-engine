@@ -10,6 +10,7 @@ mod replay;
 use diagnostics::{Mode, Trace};
 pub(crate) mod scrub;
 mod snap;
+mod transcribe;
 mod trim;
 mod typeface;
 mod view;
@@ -298,6 +299,9 @@ struct Editor {
     captions_scroll: f32,
     caption_edit: Option<captions::CaptionEdit>,
     captions_panel: captions::CaptionsPanel,
+    transcribe: Option<transcribe::Job>,
+    whisper_lang: captions::WhisperLang,
+    whisper_model: captions::WhisperModelUi,
     export: Option<export::Job>,
     history: History,
     modifiers: ModifiersState,
@@ -425,6 +429,9 @@ impl Editor {
             captions_scroll: 0.0,
             caption_edit: None,
             captions_panel,
+            transcribe: None,
+            whisper_lang: captions::WhisperLang::default(),
+            whisper_model: captions::WhisperModelUi::default(),
             export: None,
             modifiers: ModifiersState::empty(),
             smoke,
@@ -630,6 +637,11 @@ impl Editor {
                 shown,
                 &self.project,
                 self.caption_edit.as_ref(),
+                captions::WhisperUiState {
+                    lang: self.whisper_lang,
+                    model: self.whisper_model,
+                    active_progress: self.transcribe.as_ref().map(transcribe::Job::ui_progress),
+                },
             );
         }
         if self.mode.panel() {
@@ -839,6 +851,63 @@ impl Editor {
                 }
             } else {
                 schedule(due);
+            }
+        }
+        if let Some(job) = &self.transcribe {
+            let status = job.status();
+            let finished = job.finished();
+            if finished {
+                let job = self.transcribe.take().unwrap();
+                let matches = job.matches_project(&self.project);
+                let pos = job.cursor;
+                match job.finish() {
+                    Ok(report) => {
+                        if !matches {
+                            self.note =
+                                "Captions or clips changed during transcription     |     Click Auto to retry"
+                                    .into();
+                        } else if report.captions.is_empty() {
+                            self.note = "No speech detected in active clips".into();
+                        } else {
+                            let count = report.captions.len();
+                            let lang = if report.detected_language.is_empty() {
+                                self.whisper_lang.code().to_uppercase()
+                            } else {
+                                report.detected_language.to_uppercase()
+                            };
+                            let mut draft = self.project.clone();
+                            draft.captions = report.captions;
+                            draft.hide_captions = false;
+                            if let Some(next) =
+                                self.history.record(&mut self.project, pos, pos, draft)
+                            {
+                                self.captions_open = true;
+                                self.captions_scroll = 0.0;
+                                self.changed(
+                                    next,
+                                    &format!("Generated {count} caption(s) ({lang})"),
+                                );
+                            } else {
+                                self.note = format!("Captions already match ({lang})");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.note = if msg.contains("canceled") {
+                            "Canceled automatic captions".into()
+                        } else {
+                            typeface::ascii_label(&msg)
+                        };
+                    }
+                }
+                self.window.request_redraw();
+            } else {
+                schedule(Instant::now() + Duration::from_millis(100));
+                if self.note != status {
+                    self.note = status;
+                    self.window.request_redraw();
+                }
             }
         }
         match wake_by {
@@ -1123,6 +1192,7 @@ impl Editor {
         self.pause();
         if key == KeyE {
             ensure!(self.missing.is_empty(), "{}", missing_note(&self.project));
+            self.transcribe = None;
             self.drag = Drag::Idle;
             self.scrub = None;
             let job = export::Job::start(
@@ -1414,10 +1484,41 @@ impl Editor {
         Ok(())
     }
 
+    fn start_transcribe(&mut self) -> Result<()> {
+        self.pause();
+        self.commit_caption_edit()?;
+        self.captions_open = true;
+        if let Some(job) = &self.transcribe {
+            self.note = job.status();
+            self.window.request_redraw();
+            return Ok(());
+        }
+        let cursor = Position {
+            lane: self.lane,
+            frame: self.frame,
+        };
+        let job = transcribe::Job::start(
+            self.project.clone(),
+            cursor,
+            self.whisper_lang,
+            self.whisper_model,
+        )?;
+        self.note = job.status();
+        self.transcribe = Some(job);
+        self.replay = None;
+        self.window.request_redraw();
+        Ok(())
+    }
+
     fn sidebar_click(&mut self, sx: f32, sy: f32) -> Result<()> {
         let [win_w, win_h] = self.size();
         let sw = captions::sidebar_width(win_w);
         let sh = (win_h - panel::height(self.project.tracks.len())).max(1.0);
+        let whisper_ui = captions::WhisperUiState {
+            lang: self.whisper_lang,
+            model: self.whisper_model,
+            active_progress: self.transcribe.as_ref().map(transcribe::Job::ui_progress),
+        };
         let hit = captions::hit_test(
             [sx, sy],
             [sw, sh],
@@ -1425,12 +1526,31 @@ impl Editor {
             self.frame,
             &self.project,
             self.caption_edit.as_ref(),
+            whisper_ui,
         );
         match hit {
             captions::SidebarHit::Close => self.toggle_captions_sidebar()?,
             captions::SidebarHit::Add => self.begin_add_caption()?,
             captions::SidebarHit::ToggleBurn => self.toggle_burn_captions()?,
             captions::SidebarHit::ExportSrt => self.export_project_srt()?,
+            captions::SidebarHit::AutoTranscribe => self.start_transcribe()?,
+            captions::SidebarHit::CycleLanguage => {
+                self.whisper_lang = self.whisper_lang.next();
+                self.note = format!("Auto-captions language: {}", self.whisper_lang.pill_label());
+                self.window.request_redraw();
+            }
+            captions::SidebarHit::CycleModel => {
+                self.whisper_model = self.whisper_model.next();
+                self.note = format!("Auto-captions model: {}", self.whisper_model.pill_label());
+                self.window.request_redraw();
+            }
+            captions::SidebarHit::CancelTranscribe => {
+                if let Some(job) = &self.transcribe {
+                    job.cancel();
+                    self.note = job.status();
+                    self.window.request_redraw();
+                }
+            }
             captions::SidebarHit::DeleteCue(idx) => self.delete_caption_index(idx)?,
             captions::SidebarHit::Cue(at) => {
                 let Some((idx, _)) = self.project.active_caption(at) else {
@@ -1722,6 +1842,13 @@ impl Editor {
             }
             return Ok(());
         }
+        if key == KeyT
+            && !self.modifiers.super_key()
+            && !self.modifiers.control_key()
+            && !self.modifiers.alt_key()
+        {
+            return self.start_transcribe();
+        }
         if key == KeyC
             && !self.modifiers.super_key()
             && !self.modifiers.control_key()
@@ -1875,6 +2002,7 @@ impl Editor {
             self.captions_open = !self.smoke && !self.project.captions.is_empty();
             self.captions_scroll = 0.0;
             self.caption_edit = None;
+            self.transcribe = None;
             self.window.set_ime_allowed(false);
             self.autosave_due = None;
             if let Some(wf) = &mut self.waveforms {
@@ -2015,6 +2143,15 @@ impl ApplicationHandler for App {
                     e.window.request_redraw();
                     return;
                 }
+                if let Some(job) = &e.transcribe
+                    && matches!(event, WindowEvent::KeyboardInput { .. })
+                {
+                    job.cancel();
+                    e.note = job.status();
+                    e.window.request_redraw();
+                    return;
+                }
+                e.transcribe = None;
                 if e.history.dirty(&e.project) && !self.confirming {
                     e.pause();
                     e.note = match e.flush_autosave() {

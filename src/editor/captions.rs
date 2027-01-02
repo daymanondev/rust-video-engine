@@ -30,7 +30,7 @@ use winit::{
     keyboard::{KeyCode, ModifiersState, PhysicalKey},
 };
 
-const HEADER_H: f32 = 64.0;
+const HEADER_H: f32 = 94.0;
 const PAD: f32 = 10.0;
 const BTN_GAP: f32 = 6.0;
 const CARD_GAP: f32 = 8.0;
@@ -47,12 +47,93 @@ pub(super) fn sidebar_width(window_w: f32) -> f32 {
     (window_w * 0.30).round().clamp(250.0, 320.0)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WhisperLang {
+    #[default]
+    Auto,
+    Vi,
+    En,
+}
+
+impl WhisperLang {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vi => "vi",
+            Self::En => "en",
+        }
+    }
+
+    pub fn pill_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Lang: Auto",
+            Self::Vi => "Lang: VI",
+            Self::En => "Lang: EN",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Vi,
+            Self::Vi => Self::En,
+            Self::En => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WhisperModelUi {
+    #[default]
+    Turbo,
+    Small,
+    Base,
+}
+
+impl WhisperModelUi {
+    pub fn preset(self) -> rust_video_engine::whisper::ModelPreset {
+        use rust_video_engine::whisper::ModelPreset;
+        match self {
+            Self::Turbo => ModelPreset::Turbo,
+            Self::Small => ModelPreset::Small,
+            Self::Base => ModelPreset::Base,
+        }
+    }
+
+    pub fn pill_label(self) -> &'static str {
+        match self {
+            Self::Turbo => "Turbo",
+            Self::Small => "Small",
+            Self::Base => "Base",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Turbo => Self::Small,
+            Self::Small => Self::Base,
+            Self::Base => Self::Turbo,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct WhisperUiState {
+    pub lang: WhisperLang,
+    pub model: WhisperModelUi,
+    /// `Some((stage_u8, percent))` while a background transcription job is active.
+    pub active_progress: Option<(u8, u32)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SidebarHit {
     Close,
     Add,
     ToggleBurn,
     ExportSrt,
+    AutoTranscribe,
+    CycleLanguage,
+    CycleModel,
+    CancelTranscribe,
     DeleteCue(usize),
     // Start frames remain stable when committing another cue shifts its index.
     Cue(u32),
@@ -523,6 +604,39 @@ fn header_rects(width: f32) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
     (close, add, burn, export)
 }
 
+struct WhisperRowRects {
+    auto: [f32; 4],
+    lang: [f32; 4],
+    model: [f32; 4],
+    progress: [f32; 4],
+    cancel: [f32; 4],
+}
+
+fn whisper_row_rects(width: f32) -> WhisperRowRects {
+    let inner = (width - PAD * 2.0 - BTN_GAP * 2.0).max(120.0);
+    let y = 62.0;
+    let h = 24.0;
+    let auto_w = (inner * 0.44).round();
+    let lang_w = (inner * 0.32).round();
+    let model_w = (inner - auto_w - lang_w).max(38.0);
+    let auto = [PAD, y, auto_w, h];
+    let lang = [PAD + auto_w + BTN_GAP, y, lang_w, h];
+    let model = [PAD + auto_w + BTN_GAP + lang_w + BTN_GAP, y, model_w, h];
+
+    let active_inner = (width - PAD * 2.0 - BTN_GAP).max(120.0);
+    let cancel_w = (active_inner * 0.28).round().max(52.0);
+    let bar_w = (active_inner - cancel_w).max(60.0);
+    let progress = [PAD, y, bar_w, h];
+    let cancel = [PAD + bar_w + BTN_GAP, y, cancel_w, h];
+    WhisperRowRects {
+        auto,
+        lang,
+        model,
+        progress,
+        cancel,
+    }
+}
+
 fn in_rect(x: f32, y: f32, r: [f32; 4]) -> bool {
     x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]
 }
@@ -609,6 +723,7 @@ pub(super) fn max_scroll(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn hit_test(
     [x, y]: [f32; 2],
     [width, height]: [f32; 2],
@@ -616,6 +731,7 @@ pub(super) fn hit_test(
     frame: u32,
     project: &Project,
     edit: Option<&CaptionEdit>,
+    whisper: WhisperUiState,
 ) -> SidebarHit {
     if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
         return SidebarHit::Body;
@@ -632,6 +748,18 @@ pub(super) fn hit_test(
     }
     if in_rect(x, y, export) {
         return SidebarHit::ExportSrt;
+    }
+    let wrow = whisper_row_rects(width);
+    if whisper.active_progress.is_some() {
+        if in_rect(x, y, wrow.cancel) {
+            return SidebarHit::CancelTranscribe;
+        }
+    } else if in_rect(x, y, wrow.auto) {
+        return SidebarHit::AutoTranscribe;
+    } else if in_rect(x, y, wrow.lang) {
+        return SidebarHit::CycleLanguage;
+    } else if in_rect(x, y, wrow.model) {
+        return SidebarHit::CycleModel;
     }
     if y < HEADER_H {
         return SidebarHit::Body;
@@ -668,6 +796,7 @@ struct RenderKey {
     captions: Vec<Caption>,
     hide_captions: bool,
     edit: Option<CaptionEdit>,
+    whisper: WhisperUiState,
 }
 
 pub(super) struct CaptionsPanel {
@@ -735,6 +864,7 @@ impl CaptionsPanel {
         frame: u32,
         project: &Project,
         edit: Option<&CaptionEdit>,
+        whisper: WhisperUiState,
     ) {
         let [px, py, pw, ph] = rect;
         if pw < 2.0 || ph < 2.0 {
@@ -751,6 +881,7 @@ impl CaptionsPanel {
             captions: project.captions.clone(),
             hide_captions: project.hide_captions,
             edit: edit.cloned(),
+            whisper,
         };
         if self.cached.as_ref().is_none_or(|(k, _)| k != &key) {
             let rgba = rasterize_sidebar(
@@ -761,6 +892,7 @@ impl CaptionsPanel {
                 active_idx,
                 project,
                 edit,
+                whisper,
             );
             let tex = gpu.device.create_texture_with_data(
                 &gpu.upload.queue,
@@ -824,6 +956,7 @@ impl CaptionsPanel {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rasterize_sidebar(
     [width, height]: [f32; 2],
     [tex_w, tex_h]: [u32; 2],
@@ -832,6 +965,7 @@ fn rasterize_sidebar(
     active_idx: Option<usize>,
     project: &Project,
     edit: Option<&CaptionEdit>,
+    whisper: WhisperUiState,
 ) -> Vec<u8> {
     with_autorelease_pool(|| {
         let stride = tex_w as usize * 4;
@@ -874,12 +1008,17 @@ fn rasterize_sidebar(
             &CGSize::new(f64::from(width), f64::from((height - HEADER_H).max(0.0))),
         ));
         if cards.is_empty() {
+            let (headline, subline) = if whisper.active_progress.is_some() {
+                ("Transcribing speech...", "Press Esc or Cancel to stop")
+            } else {
+                ("No captions yet", "Click Auto, + Add, or drop .srt")
+            };
             draw_centered_text(
                 &ctx,
                 h,
                 width * 0.5,
                 HEADER_H + 56.0,
-                "No captions yet",
+                headline,
                 &title_font,
                 0x8995a6,
             );
@@ -888,7 +1027,7 @@ fn rasterize_sidebar(
                 h,
                 width * 0.5,
                 HEADER_H + 78.0,
-                "Click + Add or drop a .srt file",
+                subline,
                 &small_font,
                 0x6f7c91,
             );
@@ -1119,6 +1258,103 @@ fn rasterize_sidebar(
             if exp_enabled { 0xffffff } else { 0x6f7c91 },
         );
 
+        let WhisperRowRects {
+            auto,
+            lang,
+            model,
+            progress,
+            cancel,
+        } = whisper_row_rects(width);
+        if let Some((stage, pct)) = whisper.active_progress {
+            rgb(&ctx, 0x1b2636, 1.0);
+            fill_rounded_top(
+                &ctx,
+                h,
+                progress[0],
+                progress[1],
+                progress[2],
+                progress[3],
+                4.0,
+            );
+            let fill_ratio = (pct.clamp(4, 100) as f32) / 100.0;
+            rgb(&ctx, 0x2d6a78, 1.0);
+            fill_rounded_top(
+                &ctx,
+                h,
+                progress[0],
+                progress[1],
+                progress[2] * fill_ratio,
+                progress[3],
+                4.0,
+            );
+            let label = match rust_video_engine::whisper::ProgressStage::from_u8(stage) {
+                rust_video_engine::whisper::ProgressStage::PreparingAudio => "Audio...".into(),
+                rust_video_engine::whisper::ProgressStage::DownloadingModel => {
+                    format!("Model {pct}%")
+                }
+                rust_video_engine::whisper::ProgressStage::Transcribing => {
+                    format!("Whisper {pct}%")
+                }
+            };
+            draw_centered_text(
+                &ctx,
+                h,
+                progress[0] + progress[2] * 0.5,
+                progress[1] + progress[3] * 0.5,
+                &label,
+                &small_font,
+                0xffffff,
+            );
+
+            rgb(&ctx, 0x5a2630, 1.0);
+            fill_rounded_top(&ctx, h, cancel[0], cancel[1], cancel[2], cancel[3], 4.0);
+            draw_centered_text(
+                &ctx,
+                h,
+                cancel[0] + cancel[2] * 0.5,
+                cancel[1] + cancel[3] * 0.5,
+                "Cancel",
+                &small_font,
+                0xffccd5,
+            );
+        } else {
+            rgb(&ctx, 0x244866, 1.0);
+            fill_rounded_top(&ctx, h, auto[0], auto[1], auto[2], auto[3], 4.0);
+            draw_centered_text(
+                &ctx,
+                h,
+                auto[0] + auto[2] * 0.5,
+                auto[1] + auto[3] * 0.5,
+                "Auto Captions",
+                &btn_font,
+                0xffffff,
+            );
+
+            rgb(&ctx, 0x222c3c, 1.0);
+            fill_rounded_top(&ctx, h, lang[0], lang[1], lang[2], lang[3], 4.0);
+            draw_centered_text(
+                &ctx,
+                h,
+                lang[0] + lang[2] * 0.5,
+                lang[1] + lang[3] * 0.5,
+                whisper.lang.pill_label(),
+                &small_font,
+                0x9fe8e2,
+            );
+
+            rgb(&ctx, 0x222c3c, 1.0);
+            fill_rounded_top(&ctx, h, model[0], model[1], model[2], model[3], 4.0);
+            draw_centered_text(
+                &ctx,
+                h,
+                model[0] + model[2] * 0.5,
+                model[1] + model[3] * 0.5,
+                whisper.model.pill_label(),
+                &small_font,
+                0xffd480,
+            );
+        }
+
         ctx.set_line_join(CGLineJoin::CGLineJoinMiter);
         ctx.data().to_vec()
     })
@@ -1182,10 +1418,23 @@ mod tests {
         }"#,
         )
         .unwrap();
+        let idle = WhisperUiState::default();
+        let active = WhisperUiState {
+            lang: WhisperLang::Vi,
+            model: WhisperModelUi::Small,
+            active_progress: Some((2, 42)),
+        };
         for [win_w, win_h] in [[800.0_f32, 620.0_f32], [1000.0, 820.0]] {
             let sw = sidebar_width(win_w);
             let sh = win_h - super::super::panel::height(1);
             let (close, add, burn, export) = header_rects(sw);
+            let WhisperRowRects {
+                auto,
+                lang,
+                model,
+                cancel,
+                ..
+            } = whisper_row_rects(sw);
             assert_eq!(
                 hit_test(
                     [close[0] + 4.0, close[1] + 4.0],
@@ -1193,16 +1442,33 @@ mod tests {
                     0.0,
                     10,
                     &p,
-                    None
+                    None,
+                    idle
                 ),
                 SidebarHit::Close
             );
             assert_eq!(
-                hit_test([add[0] + 4.0, add[1] + 4.0], [sw, sh], 0.0, 10, &p, None),
+                hit_test(
+                    [add[0] + 4.0, add[1] + 4.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    idle
+                ),
                 SidebarHit::Add
             );
             assert_eq!(
-                hit_test([burn[0] + 4.0, burn[1] + 4.0], [sw, sh], 0.0, 10, &p, None),
+                hit_test(
+                    [burn[0] + 4.0, burn[1] + 4.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    idle
+                ),
                 SidebarHit::ToggleBurn
             );
             assert_eq!(
@@ -1212,12 +1478,69 @@ mod tests {
                     0.0,
                     10,
                     &p,
-                    None
+                    None,
+                    idle
                 ),
                 SidebarHit::ExportSrt
             );
             assert_eq!(
-                hit_test([sw * 0.5, HEADER_H + 30.0], [sw, sh], 0.0, 10, &p, None),
+                hit_test(
+                    [auto[0] + 4.0, auto[1] + 4.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    idle
+                ),
+                SidebarHit::AutoTranscribe
+            );
+            assert_eq!(
+                hit_test(
+                    [lang[0] + 4.0, lang[1] + 4.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    idle
+                ),
+                SidebarHit::CycleLanguage
+            );
+            assert_eq!(
+                hit_test(
+                    [model[0] + 4.0, model[1] + 4.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    idle
+                ),
+                SidebarHit::CycleModel
+            );
+            assert_eq!(
+                hit_test(
+                    [cancel[0] + 4.0, cancel[1] + 4.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    active
+                ),
+                SidebarHit::CancelTranscribe
+            );
+            assert_eq!(
+                hit_test(
+                    [sw * 0.5, HEADER_H + 30.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    idle
+                ),
                 SidebarHit::Cue(0)
             );
             // The target must survive a pending delete or insert above it.
@@ -1231,6 +1554,7 @@ mod tests {
                 0,
                 &edited,
                 Some(&pending),
+                idle,
             );
             let SidebarHit::Cue(at) = hit else {
                 panic!("Expected the second cue")
@@ -1249,12 +1573,24 @@ mod tests {
                 Some(0),
                 &p,
                 Some(&ed),
+                idle,
             );
             assert_eq!(rgba.len(), sw as usize * sh as usize * 4);
             assert!(
                 rgba.chunks_exact(4)
                     .any(|px| px[0] > 200 && px[1] > 200 && px[2] > 200)
             );
+            let rgba_active = rasterize_sidebar(
+                [sw, sh],
+                [sw as u32, sh as u32],
+                1.0,
+                0.0,
+                Some(0),
+                &p,
+                None,
+                active,
+            );
+            assert_eq!(rgba_active.len(), sw as usize * sh as usize * 4);
             p.hide_captions = true;
             p.hide_captions = false;
         }
