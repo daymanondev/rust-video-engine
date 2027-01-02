@@ -88,9 +88,24 @@ Click a clip to select its track and set the playhead. Drag the clip horizontall
 | G | Arrange video clips by track in a grid on the existing canvas and reset opacity to 100% |
 | Delete / Backspace | Remove the selected clip, leaving a gap |
 | S | Save the current project |
+| E or Export | Export the current timeline to MP4. Press Escape to cancel |
 | Escape or close | Exit. When there are unsaved edits, close again to discard them |
 
 Drop a supported video to add it at the playhead on a new track. A new video initially covers the canvas. Adjust opacity or press G to see earlier tracks. Dropping a standalone WAV, MP3, M4A, FLAC or AAC adds an audio-only clip through the end of the timeline with 20% gain. Save before dropping another project. There is no undo history. Keep a copy before editing a project you want to preserve.
+
+## Export an MP4
+
+Click **Export** or press **E**. Playback pauses and the status line shows progress. The editor uses the current timeline, including unsaved edits. Other edits are disabled during export. Escape or closing the window requests cancellation and keeps the project open. Cancellation can take a moment during audio preparation or file finalization.
+
+For `cut.rvt`, the video appears beside the project as `cut-export.mp4`, then `cut-export-2.mp4` and so on. Press **S** separately to save the editable project. To choose an exact output path for a saved project, run the command below with an unused filename.
+
+```sh
+target/release/rust-video-engine timeline mp4 cut.rvt finished.mp4
+```
+
+The [exporter](../src/timeline/mp4.rs) uses original media, the canvas size and the project frame rate. Every timeline frame goes through the compositor. Empty video ranges become black. Audio follows the timeline mix, including clip gain, mute and silence. The output is H.264 video in limited-range BT.709 with stereo 48 kHz AAC.
+
+Export needs the FFmpeg executable with VideoToolbox H.264 and AAC encoders. The app also checks the standard Homebrew binary directories. Allow space in the destination folder for the movie and a temporary stereo PCM16 WAV. The existing timeline audio memory and WAV limits apply. The exporter publishes a new file only after encoding succeeds.
 
 ## Build an edit from the command line
 
@@ -124,6 +139,7 @@ Run `timeline COMMAND PROJECT.rvt` followed by the arguments below. Tracks start
 | `levels` | `TRACK FRAME OPACITY GAIN` | Set both values in the range 0–1 |
 | `frame`, `poster` | `FRAME OUTPUT.png` | Export a full-canvas composite or a 1000 × 820 editor preview |
 | `wav` | `OUTPUT.wav` | Export a stereo 48 kHz PCM16 mix |
+| `mp4` | `OUTPUT.mp4` | Export the full timeline with H.264 video and AAC audio |
 | `scrub` | None | Measure preview requests, a rapid burst and exact release on a stacked demo |
 | `bench`, `smoke` | None | Collect offscreen or silent window metrics on a [benchmark project](p5.md) |
 
@@ -133,4 +149,4 @@ Run `timeline COMMAND PROJECT.rvt` followed by the arguments below. Tracks start
 - Video must match the project frame rate and the [decoder format](../README.md#try-a-local-clip). Clip rectangles stretch to fit normalized canvas coordinates. The grid command uses the existing canvas. The demo creator adjusts the canvas width for rectangular grids. The [compositor](../src/timeline/video.rs) uses original media for settled frames. Repeated jumps can reuse packed YUV frames. The active decoder group splits a 32 MiB RAM budget and a 192 MiB temporary file budget across lanes. A frame larger than its lane allowance bypasses the cache. Continuous playback does not populate it.
 - [Replay](../src/editor/replay.rs) can save one short sequence of rendered video after a costly seek on four or more eligible software-decoded tracks. The texture payload has its own 48 MiB limit. Starting again at the same position with the same project and viewport lets the active decoders catch up behind those pictures. The controls and audio remain live. When a sequence cannot fit, the editor keeps the earlier per-lane replay policy where available.
 - The [timeline mixer](../src/audio/timeline.rs) prepares PCM before playback and rebuilds it on the next play after an edit. It packs the union of referenced sample ranges per file, omitting gaps, with a 256 MiB combined PCM limit. Decoding still traverses intervening samples. Short audio ends in silence. Summed samples clamp to the output range. Lower gains to avoid clipping. Preview requires a supported stereo float device unless you set `RVE_AUDIO=0`.
-- Projects store paths relative to the project directory and can refer to files outside it. Keep private project files local. The timeline exports PNG and WAV. It has no encoded timeline video export.
+- Projects store paths relative to the project directory and can refer to files outside it. Keep private project files local. The timeline exports MP4, PNG and WAV.
