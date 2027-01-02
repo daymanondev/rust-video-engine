@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="618" viewBox="0 0 1080 618">
+<title>Five minutes of 4K60 playback per process</title>
+<desc>CPU and peak resident memory bars start at zero. FPS and skipped frames are listed for each track count.</desc>
+<rect width="1080" height="618" fill="white"/>
+<g fill="#192F47" font-family="Helvetica Neue, Arial, sans-serif">
+<text x="34" y="46" font-size="28" font-weight="700" text-anchor="start" fill="#192F47">4K60 playback over five minutes</text>
+<text x="34" y="76" font-size="16" font-weight="400" text-anchor="start" fill="#192F47">Apple M4 Pro    /    2160 × 3840 H.264    /    One run per build and track count</text>
+<rect x="842" y="34" width="18.00" height="15" rx="2" fill="#485F80"/>
+<text x="867" y="48" font-size="17" font-weight="600" text-anchor="start" fill="#192F47">P5.5</text>
+<rect x="946" y="34" width="18.00" height="15" rx="2" fill="#007669"/>
+<text x="971" y="48" font-size="17" font-weight="600" text-anchor="start" fill="#192F47">P5.6</text>
+<text x="34" y="130" font-size="17" font-weight="600" text-anchor="start" fill="#192F47">Tracks</text>
+<text x="126" y="130" font-size="17" font-weight="600" text-anchor="start" fill="#192F47">Process CPU</text>
+<text x="483" y="130" font-size="17" font-weight="600" text-anchor="start" fill="#192F47">Peak RSS (MiB)</text>
+<text x="906" y="130" font-size="17" font-weight="600" text-anchor="end" fill="#192F47">FPS</text>
+<text x="1042" y="130" font-size="17" font-weight="600" text-anchor="end" fill="#192F47">Skipped</text>
+<path d="M34 147H1044" stroke="#DFE5EC"/>
+<text x="57" y="199" font-size="22" font-weight="600" text-anchor="middle" fill="#192F47">1</text>
+<rect x="126" y="171" width="32.49" height="15" rx="2" fill="#485F80"/>
+<text x="167" y="184" font-size="16" font-weight="600" text-anchor="start" fill="#485F80">52.6%</text>
+<rect x="483" y="171" width="112.45" height="15" rx="2" fill="#485F80"/>
+<text x="604" y="184" font-size="16" font-weight="600" text-anchor="start" fill="#485F80">364.2</text>
+<text x="906" y="184" font-size="17" font-weight="600" text-anchor="end" fill="#485F80">59.66</text>
+<text x="1042" y="184" font-size="17" font-weight="600" text-anchor="end" fill="#485F80">99</text>
+<rect x="126" y="201" width="11.75" height="15" rx="2" fill="#007669"/>
+<text x="147" y="214" font-size="16" font-weight="600" text-anchor="start" fill="#007669">19.0%</text>
+<rect x="483" y="201" width="47.42" height="15" rx="2" fill="#007669"/>
+<text x="539" y="214" font-size="16" font-weight="600" text-anchor="start" fill="#007669">153.6</text>
+<text x="906" y="214" font-size="17" font-weight="600" text-anchor="end" fill="#007669">59.99</text>
+<text x="1042" y="214" font-size="17" font-weight="600" text-anchor="end" fill="#007669">0</text>
+<path d="M34 245H1044" stroke="#DFE5EC"/>
+<text x="57" y="297" font-size="22" font-weight="600" text-anchor="middle" fill="#192F47">2</text>
+<rect x="126" y="269" width="63.05" height="15" rx="2" fill="#485F80"/>
+<text x="198" y="282" font-size="16" font-weight="600" text-anchor="start" fill="#485F80">102.1%</text>
+<rect x="483" y="269" width="190.85" height="15" rx="2" fill="#485F80"/>
+<text x="683" y="282" font-size="16" font-weight="600" text-anchor="start" fill="#485F80">618.1</text>
+<text x="906" y="282" font-size="17" font-weight="600" text-anchor="end" fill="#485F80">59.74</text>
+<text x="1042" y="282" font-size="17" font-weight="600" text-anchor="end" fill="#485F80">77</text>
+<rect x="126" y="299" width="16.43" height="15" rx="2" fill="#007669"/>
+<text x="151" y="312" font-size="16" font-weight="600" text-anchor="start" fill="#007669">26.6%</text>
+<rect x="483" y="299" width="56.64" height="15" rx="2" fill="#007669"/>
+<text x="549" y="312" font-size="16" font-weight="600" text-anchor="start" fill="#007669">183.5</text>
+<text x="906" y="312" font-size="17" font-weight="600" text-anchor="end" fill="#007669">59.99</text>
+<text x="1042" y="312" font-size="17" font-weight="600" text-anchor="end" fill="#007669">0</text>
+<path d="M34 343H1044" stroke="#DFE5EC"/>
+<text x="57" y="395" font-size="22" font-weight="600" text-anchor="middle" fill="#192F47">4</text>
+<rect x="126" y="367" width="123.26" height="15" rx="2" fill="#485F80"/>
+<text x="258" y="380" font-size="16" font-weight="600" text-anchor="start" fill="#485F80">199.6%</text>
+<rect x="483" y="367" width="245.08" height="15" rx="2" fill="#485F80"/>
+<text x="737" y="380" font-size="16" font-weight="600" text-anchor="start" fill="#485F80">793.8</text>
+<text x="906" y="380" font-size="17" font-weight="600" text-anchor="end" fill="#485F80">59.66</text>
+<text x="1042" y="380" font-size="17" font-weight="600" text-anchor="end" fill="#485F80">59</text>
+<rect x="126" y="397" width="13.75" height="15" rx="2" fill="#007669"/>
+<text x="149" y="410" font-size="16" font-weight="600" text-anchor="start" fill="#007669">22.3%</text>
+<rect x="483" y="397" width="73.86" height="15" rx="2" fill="#007669"/>
+<text x="566" y="410" font-size="16" font-weight="600" text-anchor="start" fill="#007669">239.2</text>
+<text x="906" y="410" font-size="17" font-weight="600" text-anchor="end" fill="#007669">59.93</text>
+<text x="1042" y="410" font-size="17" font-weight="600" text-anchor="end" fill="#007669">20</text>
+<path d="M34 441H1044" stroke="#DFE5EC"/>
+<text x="57" y="493" font-size="22" font-weight="600" text-anchor="middle" fill="#192F47">8</text>
+<rect x="126" y="465" width="234.47" height="15" rx="2" fill="#485F80"/>
+<text x="369" y="478" font-size="16" font-weight="600" text-anchor="start" fill="#485F80">379.7%</text>
+<rect x="483" y="465" width="186.49" height="15" rx="2" fill="#485F80"/>
+<text x="678" y="478" font-size="16" font-weight="600" text-anchor="start" fill="#485F80">604.0</text>
+<text x="906" y="478" font-size="17" font-weight="600" text-anchor="end" fill="#485F80">59.89</text>
+<text x="1042" y="478" font-size="17" font-weight="600" text-anchor="end" fill="#485F80">32</text>
+<rect x="126" y="495" width="122.67" height="15" rx="2" fill="#007669"/>
+<text x="258" y="508" font-size="16" font-weight="600" text-anchor="start" fill="#007669">198.7%</text>
+<rect x="483" y="495" width="150.67" height="15" rx="2" fill="#007669"/>
+<text x="643" y="508" font-size="16" font-weight="600" text-anchor="start" fill="#007669">488.0</text>
+<text x="906" y="508" font-size="17" font-weight="600" text-anchor="end" fill="#007669">59.69</text>
+<text x="1042" y="508" font-size="17" font-weight="600" text-anchor="end" fill="#007669">93</text>
+<path d="M34 539H1044" stroke="#DFE5EC"/>
+<text x="34" y="571" font-size="15" font-weight="400" text-anchor="start" fill="#192F47">CPU uses 100% per core. Both bar scales start at zero. Lower CPU and RSS are better.</text>
+<text x="34" y="596" font-size="15" font-weight="400" text-anchor="start" fill="#192F47">Each timeline repeats 12-second sections from a 30 FPS source scaled and converted to 60 FPS.</text>
+</g></svg>

@@ -15,6 +15,18 @@ The demo uses 300 frames from each of eight different positions in a single clip
 
 For a local, ad hoc signed macOS app, run `scripts/timeline_bundle.sh "$VIDEO_SAMPLE"` with an absolute input filename. Open `Rust Timeline.app` inside `.local/p5-demo/`. Keep the folder together. The app starts paused on `demo.rvt`, a copy of the eight-track grid. Drop `grid-2.rvt` or `grid-4.rvt` onto the window to switch projects. The script accepts a new destination directory as its second argument and refuses to replace an existing directory. The app uses the local FFmpeg libraries. The bundle script also prepares a half-size proxy for the sample.
 
+## Try VideoToolbox layers on macOS
+
+The timeline uses software decoding by default. To try the [P5.6 configuration](p56.md), leave `RVE_DECODER` unset and specify how many track slots should use VideoToolbox.
+
+```sh
+env -u RVE_DECODER RVE_TIMELINE_NATIVE=4 "$engine" timeline preview grid.rvt
+```
+
+The first four slots use VideoToolbox when active. Any remaining slots use software. The limit can range from 0 to 16. A value of 0 disables native layers. The option applies to the editor and its playback traces. It leaves project files and exports unchanged. Remove the variable to restore the default.
+
+Native layers require IOSurface-backed, video-range NV12. Unsupported frames return an error. The compositor skips its HD rendered-replay cache when using native layers. In the [short selection runs](p56/measurements.md#short-selection-runs), eight simultaneous native tracks fell far behind the playback clock. Start with a lower limit if playback stalls.
+
 ## Measure playback on a stacked project
 
 The [P5.5 report](p55.md) compares eight-track 4K60 traces and includes an interval chart for the two 30-second timelines. For playback with at least eight project tracks and a source at or above 3840 × 2160 pixels and 50 FPS, the compositor waits for the preceding plane copies before requesting another batch. This allows workers to reuse their mapped upload buffers. A slow transfer can delay the next batch. Paused seeks and transient scrubs do not take this wait.
