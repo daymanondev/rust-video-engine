@@ -16,7 +16,7 @@ Click the video or press Space to play/pause. Drag the waveform to seek. Left/Ri
 
 ## Edit multiple tracks
 
-[Open the timeline guide](docs/timeline.md) for drag-and-drop editing, keyboard controls, relative-path projects and MP4, PNG or WAV export. Click **Export** or press **E** to [save the current edit as MP4](docs/timeline.md#export-an-mp4).
+[Open the timeline guide](docs/timeline.md) for drag-and-drop editing, keyboard controls, relative-path projects and MP4, PNG or WAV export. Use [Undo and Redo](docs/timeline.md#undo-and-redo) with **Command+Z** and **Command+Shift+Z**. Click **Export** or press **E** to [save the current edit as MP4](docs/timeline.md#export-an-mp4).
 
 ```sh
 cargo build --release --locked

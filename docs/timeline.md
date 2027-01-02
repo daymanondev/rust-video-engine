@@ -79,6 +79,8 @@ Click a clip to select its track and set the playhead. Drag the clip horizontall
 | Space or video click | Play or pause from the playhead |
 | Left / Right, Home / End | Step one frame or jump to a project boundary |
 | Up / Down | Select a track |
+| Command+Z or Undo | Undo the last change |
+| Command+Shift+Z or Redo | Reapply the last undone change |
 | X | Split just before the current frame |
 | J | Join the selected clip to its next contiguous piece. Select the left piece first |
 | I / O | Keep frames from the playhead onward or through the playhead, inclusive |
@@ -91,7 +93,15 @@ Click a clip to select its track and set the playhead. Drag the clip horizontall
 | E or Export | Export the current timeline to MP4. Press Escape to cancel |
 | Escape or close | Exit. When there are unsaved edits, close again to discard them |
 
-Drop a supported video to add it at the playhead on a new track. A new video initially covers the canvas. Adjust opacity or press G to see earlier tracks. Dropping a standalone WAV, MP3, M4A, FLAC or AAC adds an audio-only clip through the end of the timeline with 20% gain. Save before dropping another project. There is no undo history. Keep a copy before editing a project you want to preserve.
+Drop a supported video to add it at the playhead on a new track. A new video initially covers the canvas. Adjust opacity or press G to see earlier tracks. Dropping a standalone WAV, MP3, M4A, FLAC or AAC adds an audio-only clip through the end of the timeline with 20% gain. Save before dropping another project. Opening a different project starts a new history.
+
+## Undo and redo
+
+Click **Undo** or press **Command+Z**. Use **Redo** or **Command+Shift+Z** to reapply the change. The same shortcuts work with Control in place of Command. A dimmed button means there is no step available in that direction.
+
+The editor remembers up to 100 changes in the current session. Each split, join, trim, deletion, clip move, level adjustment, mute toggle, grid arrangement or media drop counts as one step. Undo and redo pause playback and restore the selected track and playhead. Seeking and playback leave history alone. After undo, making a new change clears redo. Rejected edits and edits that leave the timeline unchanged preserve it.
+
+**Save** keeps history available. Undoing back to the last saved version clears the unsaved indicator. To keep an earlier edit on disk, undo and save again. Closing the editor or opening another project clears history. The project file contains the saved edit only. Undo and redo leave source files and exported videos untouched.
 
 ## Export an MP4
 
