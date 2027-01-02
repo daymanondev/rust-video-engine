@@ -148,12 +148,16 @@ pub(super) fn select_sources(
                     .push(video.source..video.source.saturating_add(video.length));
             }
             let mut dialogue_candidates = Vec::new();
+            let mut has_explicit_dialogue = false;
             let mut non_ducked_audio = Vec::new();
             let mut all_audio = Vec::new();
             for (lane, track) in project.tracks.iter().enumerate() {
                 for (idx, c) in track.iter().enumerate() {
                     if c.muted || c.gain <= 0.0 || !c.path.is_file() {
                         continue;
+                    }
+                    if c.dialogue {
+                        has_explicit_dialogue = true;
                     }
                     let detached = c.audio_only
                         && (c.dialogue
@@ -192,6 +196,9 @@ pub(super) fn select_sources(
                 }
                 if !audible_dialogue.is_empty() {
                     return Ok(audible_dialogue);
+                }
+                if has_explicit_dialogue && silent && decode_error.is_none() {
+                    return Ok(Vec::new());
                 }
             }
             if !non_ducked_audio.is_empty() {

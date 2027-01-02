@@ -700,15 +700,7 @@ fn call_tool(name: &str, args: Value, raw: &[u8]) -> std::result::Result<Value, 
                         anyhow::bail!("Provide both track and frame together")
                     }
                     (None, None, None) => base
-                        .tracks
-                        .iter()
-                        .enumerate()
-                        .find_map(|(l, t)| {
-                            t.iter()
-                                .enumerate()
-                                .find(|(_, c)| base.can_isolate_dialogue(l, c.at))
-                                .map(|(idx, _)| (l, idx))
-                        })
+                        .first_isolatable_clip()
                         .context("No eligible clip with audio to isolate")?,
                 };
                 let target_clip = &base.tracks[lane][clip_index];
@@ -756,20 +748,23 @@ fn call_tool(name: &str, args: Value, raw: &[u8]) -> std::result::Result<Value, 
                 } else {
                     None
                 };
-                let check_new_wav = |p: &Path| -> Result<()> {
+                let is_commit = a.in_place || destination.is_some();
+                base.validate_isolate_target(lane, clip_at, is_commit)?;
+                let validated_wav = a
+                    .output_wav_path
+                    .as_deref()
+                    .map(crate::dialogue::PublishedWavs::validate_new_wav_target)
+                    .transpose()?;
+                let validated_orig = a
+                    .output_original_wav_path
+                    .as_deref()
+                    .map(crate::dialogue::PublishedWavs::validate_new_wav_target)
+                    .transpose()?;
+                if let (Some(w), Some(o)) = (validated_wav.as_ref(), validated_orig.as_ref()) {
                     ensure!(
-                        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")),
-                        "Expected a .wav output file: {}",
-                        p.display()
+                        w != o,
+                        "outputOriginalWavPath and outputWavPath must be distinct"
                     );
-                    ensure!(!p.try_exists()?, "Output already exists: {}", p.display());
-                    Ok(())
-                };
-                if let Some(wav) = a.output_wav_path.as_deref() {
-                    check_new_wav(wav)?;
-                }
-                if let Some(orig) = a.output_original_wav_path.as_deref() {
-                    check_new_wav(orig)?;
                 }
 
                 let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -783,7 +778,8 @@ fn call_tool(name: &str, args: Value, raw: &[u8]) -> std::result::Result<Value, 
                     |_, _| {},
                 )?;
 
-                let written_orig = if let Some(orig_dest) = a.output_original_wav_path.as_deref() {
+                let mut wavs = crate::dialogue::PublishedWavs::default();
+                let written_orig = if let Some(orig_dest) = validated_orig.as_deref() {
                     let (s0, s1) = crate::dialogue::clip_sample_range_48k(
                         &base,
                         target_clip,
@@ -794,67 +790,51 @@ fn call_tool(name: &str, args: Value, raw: &[u8]) -> std::result::Result<Value, 
                         crate::dialogue::extract_stereo_48k(&target_clip.path, s0, s1, &cancel)?;
                     let tmp = tempfile::Builder::new().suffix(".wav").tempfile()?;
                     crate::dialogue::write_stereo_wav_48k(tmp.path(), &pcm)?;
-                    Some(crate::dialogue::publish_wav_noclobber(
-                        tmp.path(),
-                        orig_dest,
-                    )?)
+                    Some(wavs.publish_noclobber(tmp.path(), orig_dest)?)
                 } else {
                     None
                 };
 
                 let (output_project_path, written_wav, proposed_rev, applied_to_disk) =
-                    if a.preview_seconds.is_some() {
-                        let out_wav = match a.output_wav_path.as_deref() {
-                            Some(dest) => Some(crate::dialogue::publish_wav_noclobber(
-                                &report.wav_path,
-                                dest,
-                            )?),
+                    if a.preview_seconds.is_some() || !is_commit {
+                        let out_wav = match validated_wav.as_deref() {
+                            Some(dest) => Some(wavs.publish_noclobber(&report.wav_path, dest)?),
                             None => Some(report.wav_path.clone()),
                         };
-                        (None, out_wav, base_rev.clone(), false)
-                    } else {
-                        let mut draft = base.clone();
-                        let mut apply_and_save =
-                            |wav_for_project: &Path| -> Result<(Option<PathBuf>, String)> {
-                                draft.apply_isolated_dialogue(
-                                    lane,
-                                    clip_at,
-                                    wav_for_project.to_path_buf(),
-                                    None,
-                                )?;
-                                let rev = draft.revision();
-                                if a.in_place {
-                                    crate::timeline::ProjectFile::new(&source_canon, &base)?
-                                        .save(&draft)?;
-                                    Ok((Some(source_canon.clone()), rev))
-                                } else if let Some(dest_rvt) = destination.as_deref() {
-                                    draft.save(dest_rvt, false)?;
-                                    Ok((Some(dest_rvt.to_path_buf()), rev))
-                                } else {
-                                    Ok((None, rev))
-                                }
-                            };
-                        if let Some(dest_wav) = a.output_wav_path.as_deref() {
-                            let ((out_rvt, rev), saved_wav) = crate::dialogue::with_new_wav(
-                                &report.wav_path,
-                                dest_wav,
-                                apply_and_save,
-                            )?;
-                            (
-                                out_rvt,
-                                Some(saved_wav),
-                                rev,
-                                a.in_place || destination.is_some(),
-                            )
+                        let rev = if a.preview_seconds.is_some() {
+                            base_rev.clone()
                         } else {
-                            let (out_rvt, rev) = apply_and_save(&report.wav_path)?;
-                            (
-                                out_rvt,
-                                Some(report.wav_path.clone()),
-                                rev,
-                                a.in_place || destination.is_some(),
-                            )
+                            let mut draft = base.clone();
+                            draft.apply_isolated_dialogue(
+                                lane,
+                                clip_at,
+                                out_wav.clone().unwrap(),
+                                None,
+                            )?;
+                            draft.revision()
+                        };
+                        wavs.commit();
+                        (None, out_wav, rev, false)
+                    } else {
+                        let chosen_wav = match validated_wav.as_deref() {
+                            Some(dest) => wavs.publish_noclobber(&report.wav_path, dest)?,
+                            None => report.wav_path.clone(),
+                        };
+                        let mut draft = base.clone();
+                        let dest_lane =
+                            draft.apply_isolated_dialogue(lane, clip_at, chosen_wav, None)?;
+                        let target_rvt = destination.as_deref().unwrap_or(&source_canon);
+                        wavs.materialize_project_dialogue(&mut draft, target_rvt)?;
+                        let final_wav = draft.active(dest_lane, clip_at).map(|c| c.path.clone());
+                        let rev = draft.revision();
+                        if a.in_place {
+                            crate::timeline::ProjectFile::new(&source_canon, &base)?
+                                .save(&draft)?;
+                        } else {
+                            draft.save(target_rvt, false)?;
                         }
+                        wavs.commit();
+                        (Some(target_rvt.to_path_buf()), final_wav, rev, true)
                     };
 
                 Ok(json!({

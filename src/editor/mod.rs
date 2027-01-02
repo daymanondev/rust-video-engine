@@ -729,8 +729,9 @@ impl Editor {
             self.window.request_redraw();
             return Ok(());
         }
+        self.sync_dialogue_preview_selection();
         if let Some(ab) = &self.dialogue_preview
-            && ab.matches(&self.project)
+            && ab.matches_clip(&self.project, self.lane, self.frame)
             && (self.frame < ab.start_frame || self.frame >= ab.end_frame)
         {
             self.frame = ab.start_frame;
@@ -743,7 +744,7 @@ impl Editor {
             let active_project = self
                 .dialogue_preview
                 .as_ref()
-                .filter(|ab| ab.mode_b && ab.matches(&self.project))
+                .filter(|ab| ab.mode_b && ab.matches_clip(&self.project, self.lane, self.frame))
                 .map_or(&self.project, |ab| &ab.project_b);
             if !self.smoke && !self.missing.is_empty() {
                 let online = without_missing(active_project, &self.missing);
@@ -913,29 +914,43 @@ impl Editor {
                     Ok(dialogue::Completion::Ready { kind, report }) => match kind {
                         dialogue::Kind::Preview10s {
                             lane, clip_index, ..
-                        } => match dialogue::AbPreview::from_report(
-                            &self.project,
-                            lane,
-                            clip_index,
-                            model,
-                            report,
-                        ) {
-                            Ok(ab) => {
-                                self.frame = ab.start_frame;
-                                self.view
-                                    .ensure_visible(self.frame, self.project.info().frames);
-                                self.prepared = None;
-                                self.audio = None;
-                                self.note = ab.status();
-                                self.dialogue_preview = Some(ab);
-                                if !self.smoke && self.toggle().is_err() {
-                                    self.pause();
+                        } => {
+                            let still_selected = self.lane == lane
+                                && self
+                                    .project
+                                    .tracks
+                                    .get(lane)
+                                    .and_then(|t| t.get(clip_index))
+                                    .is_some_and(|c| c.contains(self.frame));
+                            if !still_selected {
+                                self.dialogue_preview = None;
+                                self.note = "Preview cached for previous clip     |     Press V to preview selected clip".into();
+                            } else {
+                                match dialogue::AbPreview::from_report(
+                                    &self.project,
+                                    lane,
+                                    clip_index,
+                                    model,
+                                    report,
+                                ) {
+                                    Ok(ab) => {
+                                        self.frame = ab.start_frame;
+                                        self.view
+                                            .ensure_visible(self.frame, self.project.info().frames);
+                                        self.prepared = None;
+                                        self.audio = None;
+                                        self.note = ab.status();
+                                        self.dialogue_preview = Some(ab);
+                                        if !self.smoke && self.toggle().is_err() {
+                                            self.pause();
+                                        }
+                                    }
+                                    Err(err) => {
+                                        self.note = typeface::ascii_label(&err.to_string());
+                                    }
                                 }
                             }
-                            Err(err) => {
-                                self.note = typeface::ascii_label(&err.to_string());
-                            }
-                        },
+                        }
                         dialogue::Kind::FullClip { lane, frame, .. } => {
                             let before = Position {
                                 lane: self.lane,
@@ -1087,7 +1102,7 @@ impl Editor {
         };
         let info = self.project.info();
         if let Some(ab) = &self.dialogue_preview
-            && ab.matches(&self.project)
+            && ab.matches_clip(&self.project, self.lane, self.frame)
             && self.frame + 1 >= ab.end_frame
         {
             self.frame = ab.start_frame;
@@ -1356,12 +1371,32 @@ impl Editor {
         Ok(())
     }
 
+    fn dismiss_dialogue_preview(&mut self) {
+        if self.dialogue_preview.take().is_some() {
+            self.audio = None;
+            if self.note.contains("Preview [") {
+                self.note = HELP.into();
+            }
+            self.window.request_redraw();
+        }
+    }
+
+    fn sync_dialogue_preview_selection(&mut self) {
+        let keep = self
+            .dialogue_preview
+            .as_ref()
+            .is_some_and(|ab| ab.matches_clip(&self.project, self.lane, self.frame));
+        if !keep {
+            self.dismiss_dialogue_preview();
+        }
+    }
+
     fn toggle_dialogue_ab(&mut self) -> Result<()> {
         let Some(ab) = self.dialogue_preview.as_mut() else {
             return Ok(());
         };
-        if !ab.matches(&self.project) {
-            self.dialogue_preview = None;
+        if !ab.matches_clip(&self.project, self.lane, self.frame) {
+            self.dismiss_dialogue_preview();
             return Ok(());
         }
         let was_playing = self.start.is_some();
@@ -1441,7 +1476,19 @@ impl Editor {
             return Ok(());
         }
         if key == KeyS {
-            self.file.save(&self.project)?;
+            let mut to_save = self.project.clone();
+            let mut wavs = rust_video_engine::dialogue::PublishedWavs::default();
+            let rewrites = wavs.materialize_project_dialogue(&mut to_save, self.file.path())?;
+            self.file.save(&to_save)?;
+            wavs.commit();
+            if !rewrites.is_empty() {
+                self.project = to_save;
+                self.history.rewrite_clip_paths(&rewrites);
+                self.audio = None;
+                if let Some(wf) = &mut self.waveforms {
+                    wf.sync(&self.project);
+                }
+            }
             self.autosave_due = None;
             self.history.mark_saved(&self.project);
             self.window.set_title(TITLE_SAVED);
@@ -1794,11 +1841,13 @@ impl Editor {
                 self.commit_caption_edit()?;
                 if let Some((idx, cue)) = self.project.active_caption(at) {
                     let target_frame = cue.at.min(self.project.info().frames.saturating_sub(1));
+                    let edit = captions::CaptionEdit::existing(idx, cue);
                     self.frame = target_frame;
+                    self.sync_dialogue_preview_selection();
                     self.view
                         .ensure_visible(self.frame, self.project.info().frames);
                     self.prepared = None;
-                    self.caption_edit = Some(captions::CaptionEdit::existing(idx, cue));
+                    self.caption_edit = Some(edit);
                     self.window.set_ime_allowed(true);
                     self.note = "Editing caption     |     Enter  Apply     |     Shift+Enter  New line     |     Esc  Cancel".into();
                 }
@@ -1845,6 +1894,7 @@ impl Editor {
                 } else {
                     self.lane = after.lane;
                     self.frame = after.frame;
+                    self.sync_dialogue_preview_selection();
                     self.view
                         .ensure_visible(self.frame, self.project.info().frames);
                 }
@@ -1853,6 +1903,7 @@ impl Editor {
                 if !drag.moved {
                     self.lane = drag.from_lane;
                     self.frame = drag.grab_frame;
+                    self.sync_dialogue_preview_selection();
                     self.view
                         .ensure_visible(self.frame, self.project.info().frames);
                     return Ok(());
@@ -1891,6 +1942,7 @@ impl Editor {
         if !pressed {
             if self.scrub.take().is_some() {
                 self.frame = frame;
+                self.sync_dialogue_preview_selection();
                 return Ok(());
             }
             return self.release_drag(x, w);
@@ -2034,9 +2086,11 @@ impl Editor {
                     } else {
                         self.lane = lane;
                         self.frame = frame;
+                        self.sync_dialogue_preview_selection();
                     }
                 } else {
                     self.lane = lane;
+                    self.sync_dialogue_preview_selection();
                 }
             }
         }
@@ -2136,22 +2190,32 @@ impl Editor {
         match key {
             ArrowLeft => {
                 self.frame = self.frame.saturating_sub(1);
+                self.sync_dialogue_preview_selection();
                 self.view.ensure_visible(self.frame, total);
             }
             ArrowRight => {
                 self.frame = (self.frame + 1).min(total - 1);
+                self.sync_dialogue_preview_selection();
                 self.view.ensure_visible(self.frame, total);
             }
             Home => {
                 self.frame = 0;
+                self.sync_dialogue_preview_selection();
                 self.view.ensure_visible(self.frame, total);
             }
             End => {
                 self.frame = total - 1;
+                self.sync_dialogue_preview_selection();
                 self.view.ensure_visible(self.frame, total);
             }
-            ArrowUp => self.lane = self.lane.saturating_sub(1),
-            ArrowDown => self.lane = (self.lane + 1).min(self.project.tracks.len() - 1),
+            ArrowUp => {
+                self.lane = self.lane.saturating_sub(1);
+                self.sync_dialogue_preview_selection();
+            }
+            ArrowDown => {
+                self.lane = (self.lane + 1).min(self.project.tracks.len() - 1);
+                self.sync_dialogue_preview_selection();
+            }
             KeyG => self.change(Change::Grid)?,
             Minus | Equal | BracketLeft | BracketRight => {
                 let c = self

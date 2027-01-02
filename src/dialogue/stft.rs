@@ -159,13 +159,13 @@ pub fn fft_complex(re: &mut [f64], im: &mut [f64], inverse: bool) {
     }
 }
 
-/// Center reflection padding matching `torch.nn.functional.pad(..., (pad, pad), mode="reflect")`.
-fn reflect_pad(signal: &[f32], pad: usize) -> Vec<f32> {
+/// Reflection padding matching `torch.nn.functional.pad(..., (front_pad, end_pad), mode="reflect")`.
+fn reflect_pad_bounds(signal: &[f32], front_pad: usize, end_pad: usize) -> Vec<f32> {
     let n = signal.len();
     if n == 0 {
-        return vec![0.0; pad * 2];
+        return vec![0.0; front_pad + end_pad];
     }
-    let mut out = vec![0.0; n + 2 * pad];
+    let mut out = vec![0.0; front_pad + n + end_pad];
     if n == 1 {
         out.fill(signal[0]);
         return out;
@@ -178,14 +178,19 @@ fn reflect_pad(signal: &[f32], pad: usize) -> Vec<f32> {
         }
         r
     };
-    for i in 0..pad {
-        out[i] = signal[reflect_idx(i as isize - pad as isize)];
+    for (i, dst) in out[..front_pad].iter_mut().enumerate() {
+        *dst = signal[reflect_idx(i as isize - front_pad as isize)];
     }
-    out[pad..pad + n].copy_from_slice(signal);
-    for i in 0..pad {
-        out[pad + n + i] = signal[reflect_idx((n + i) as isize)];
+    out[front_pad..front_pad + n].copy_from_slice(signal);
+    for (i, dst) in out[front_pad + n..].iter_mut().enumerate() {
+        *dst = signal[reflect_idx((n + i) as isize)];
     }
     out
+}
+
+/// Center reflection padding matching `torch.nn.functional.pad(..., (pad, pad), mode="reflect")`.
+fn reflect_pad(signal: &[f32], pad: usize) -> Vec<f32> {
+    reflect_pad_bounds(signal, pad, pad)
 }
 
 /// Forward centered STFT using periodic Hann window and reflection padding.
@@ -319,26 +324,7 @@ pub fn process_bandit_chunked(
     let total_padded = (n_chunks - 1) * hop_samples + chunk_samples;
     let end_pad = total_padded - front_pad - n;
 
-    let mut padded = vec![0.0_f32; total_padded];
-    let period = if n > 1 { 2 * (n - 1) } else { 1 };
-    let reflect = |pos: isize| -> usize {
-        if n == 1 {
-            0
-        } else {
-            let mut r = pos.rem_euclid(period as isize) as usize;
-            if r >= n {
-                r = period - r;
-            }
-            r
-        }
-    };
-    for i in 0..front_pad {
-        padded[i] = signal[reflect(i as isize - front_pad as isize)];
-    }
-    padded[front_pad..front_pad + n].copy_from_slice(signal);
-    for i in 0..end_pad {
-        padded[front_pad + n + i] = signal[reflect((n + i) as isize)];
-    }
+    let padded = reflect_pad_bounds(signal, front_pad, end_pad);
 
     let cola = periodic_hann(chunk_samples);
     let mut accum = vec![0.0_f32; total_padded];

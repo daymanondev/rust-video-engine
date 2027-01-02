@@ -6,7 +6,6 @@ use rust_video_engine::{
     timeline::Project,
 };
 use std::{
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
@@ -203,7 +202,6 @@ pub(super) struct AbPreview {
     pub start_frame: u32,
     pub end_frame: u32,
     pub model: DialoguePreset,
-    pub _wav_path: PathBuf,
     pub project_b: Project,
     pub mode_b: bool,
 }
@@ -221,7 +219,7 @@ impl AbPreview {
             clip_index,
             report.start_frame,
             report.end_frame,
-            report.wav_path.clone(),
+            report.wav_path,
         )?;
         Ok(Self {
             base_revision: project.revision(),
@@ -230,7 +228,6 @@ impl AbPreview {
             start_frame: report.start_frame,
             end_frame: report.end_frame,
             model,
-            _wav_path: report.wav_path,
             project_b,
             mode_b: true,
         })

@@ -280,6 +280,362 @@ fn p82_mock_dialogue_cli_agent_mcp_and_rollback() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn p82_regression_propose_rollback_sidecar_double_isolate_and_env() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache_dir = dir.path().join("dialogue-cache");
+    let mock_dialogue = dir.path().join("mock-dialogue.sh");
+    let onnx_path = dir.path().join("dummy-bandit.onnx");
+    let voice_wav = dir.path().join("voice.wav");
+    let rvt_path = dir.path().join("demo.rvt");
+    let proposed_wav = dir.path().join("proposed.wav");
+    let leaked_wav = dir.path().join("leaked.wav");
+    let orig_rollback_wav = dir.path().join("orig-rollback.wav");
+    let iso_rollback_wav = dir.path().join("iso-rollback.wav");
+
+    mock_dialogue_bin(&mock_dialogue)?;
+    let mut dummy_onnx = vec![0x08u8, 0x07u8];
+    dummy_onnx.resize(64, 0);
+    fs::write(&onnx_path, dummy_onnx)?;
+    write_sine_wav(&voice_wav, 4, 220.0, 0.4)?;
+
+    let p: Project = serde_json::from_str(&format!(
+        r#"{{
+            "version": 1,
+            "size": [640, 360],
+            "rate": [30, 1],
+            "tracks": [[{{
+                "path": "{}",
+                "at": 0, "source": 0, "length": 120,
+                "gain": 1.0, "opacity": 0.0, "rect": [0, 0, 1, 1],
+                "audio_only": true
+            }}]]
+        }}"#,
+        voice_wav.canonicalize()?.display()
+    ))?;
+    p.save(&rvt_path, false)?;
+    let rev = p.revision();
+    let bin = env!("CARGO_BIN_EXE_rust-video-engine");
+
+    // 1. RVE_ORT_DYLIB and RVE_ORT_LIB overrides are honored by dialogue-models.
+    let missing_lib = dir.path().join("does-not-exist.dylib");
+    let env_dylib = Command::new(bin)
+        .env("RVE_ORT_DYLIB", &missing_lib)
+        .env_remove("RVE_ORT_LIB")
+        .args(["timeline", "dialogue-models"])
+        .output()?;
+    ensure!(env_dylib.status.success());
+    let env_json: Value = serde_json::from_slice(&env_dylib.stdout)?;
+    assert!(env_json["ortLibrary"].is_null(), "{env_json}");
+
+    let env_legacy = Command::new(bin)
+        .env_remove("RVE_ORT_DYLIB")
+        .env("RVE_ORT_LIB", &missing_lib)
+        .args(["timeline", "dialogue-models"])
+        .output()?;
+    ensure!(env_legacy.status.success());
+    let env_legacy_json: Value = serde_json::from_slice(&env_legacy.stdout)?;
+    assert!(env_legacy_json["ortLibrary"].is_null(), "{env_legacy_json}");
+
+    // 2. Dry-run propose leaves outputPath untouched so subsequent patch succeeds.
+    let patch_ok = dir.path().join("patch-ok.json");
+    fs::write(
+        &patch_ok,
+        serde_json::to_vec(&json!({
+            "baseRevision": rev,
+            "operations": [{
+                "op": "isolateDialogue",
+                "clipId": "c1",
+                "model": onnx_path,
+                "outputPath": proposed_wav
+            }]
+        }))?,
+    )?;
+    let prop = Command::new(bin)
+        .env("RVE_DIALOGUE_BIN", &mock_dialogue)
+        .env("RVE_DIALOGUE_CACHE_DIR", &cache_dir)
+        .args([
+            "timeline",
+            "propose",
+            rvt_path.to_str().unwrap(),
+            patch_ok.to_str().unwrap(),
+        ])
+        .output()?;
+    ensure!(
+        prop.status.success(),
+        "propose failed: {}",
+        String::from_utf8_lossy(&prop.stderr)
+    );
+    assert!(
+        !proposed_wav.exists(),
+        "propose must not publish outputPath"
+    );
+
+    let applied_rvt = dir.path().join("applied.rvt");
+    let apply = Command::new(bin)
+        .env("RVE_DIALOGUE_BIN", &mock_dialogue)
+        .env("RVE_DIALOGUE_CACHE_DIR", &cache_dir)
+        .args([
+            "timeline",
+            "patch",
+            rvt_path.to_str().unwrap(),
+            patch_ok.to_str().unwrap(),
+            applied_rvt.to_str().unwrap(),
+        ])
+        .output()?;
+    ensure!(
+        apply.status.success(),
+        "patch after propose failed: {}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(proposed_wav.is_file());
+
+    // 3. Failed 2-op batch leaves no leaked WAV on disk.
+    let patch_fail = dir.path().join("patch-fail.json");
+    fs::write(
+        &patch_fail,
+        serde_json::to_vec(&json!({
+            "baseRevision": rev,
+            "operations": [
+                {
+                    "op": "isolateDialogue",
+                    "clipId": "c1",
+                    "model": onnx_path,
+                    "outputPath": leaked_wav
+                },
+                {
+                    "op": "split",
+                    "clipId": "c1",
+                    "at": 0
+                }
+            ]
+        }))?,
+    )?;
+    let fail = Command::new(bin)
+        .env("RVE_DIALOGUE_BIN", &mock_dialogue)
+        .env("RVE_DIALOGUE_CACHE_DIR", &cache_dir)
+        .args([
+            "timeline",
+            "patch",
+            rvt_path.to_str().unwrap(),
+            patch_fail.to_str().unwrap(),
+            dir.path().join("should-not-exist.rvt").to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(!fail.status.success());
+    assert!(!leaked_wav.exists(), "failed batch must not leak WAV");
+
+    // 4. MCP isolate_dialogue with pending autosave rejects before publishing either WAV.
+    let mut edited = p.clone();
+    edited.tracks[0][0].muted = true;
+    Project::write_autosave(&rvt_path, &p, &edited, 0, 0)?;
+    let mut mcp = McpClient::spawn_with_env(&[
+        ("RVE_DIALOGUE_BIN", &mock_dialogue),
+        ("RVE_DIALOGUE_CACHE_DIR", &cache_dir),
+    ])?;
+    let blocked = mcp.tool(
+        "isolate_dialogue",
+        json!({
+            "projectPath": rvt_path,
+            "clipId": "c1",
+            "model": onnx_path,
+            "inPlace": true,
+            "outputOriginalWavPath": orig_rollback_wav,
+            "outputWavPath": iso_rollback_wav
+        }),
+    )?;
+    assert_eq!(blocked["isError"], true);
+    assert!(!orig_rollback_wav.exists());
+    assert!(!iso_rollback_wav.exists());
+    Project::remove_autosave(&rvt_path)?;
+
+    // 5. Default CLI isolate materializes a durable sidecar that survives clear-dialogue-cache,
+    //    and a second isolate call on the same clip is rejected.
+    let sidecar_rvt = dir.path().join("sidecar.rvt");
+    p.save(&sidecar_rvt, false)?;
+    let iso1 = Command::new(bin)
+        .env("RVE_DIALOGUE_BIN", &mock_dialogue)
+        .env("RVE_DIALOGUE_CACHE_DIR", &cache_dir)
+        .args([
+            "timeline",
+            "isolate",
+            sidecar_rvt.to_str().unwrap(),
+            "1",
+            "0",
+            onnx_path.to_str().unwrap(),
+        ])
+        .output()?;
+    ensure!(
+        iso1.status.success(),
+        "iso1 failed: {}",
+        String::from_utf8_lossy(&iso1.stderr)
+    );
+    let sidecar_proj = Project::open(&sidecar_rvt)?;
+    let sidecar_wav = &sidecar_proj.tracks[0][0].path;
+    assert!(!sidecar_wav.starts_with(&cache_dir));
+    assert!(
+        sidecar_wav
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("sidecar-dialogue-"),
+        "unexpected sidecar name: {}",
+        sidecar_wav.display()
+    );
+
+    let cleared = Command::new(bin)
+        .env("RVE_DIALOGUE_CACHE_DIR", &cache_dir)
+        .args(["timeline", "clear-dialogue-cache"])
+        .output()?;
+    ensure!(cleared.status.success());
+    let reopened = Project::open(&sidecar_rvt)?;
+    assert!(reopened.missing_media().is_empty());
+
+    // Double-isolation rejected on both CLI and MCP.
+    let iso2 = Command::new(bin)
+        .env("RVE_DIALOGUE_BIN", &mock_dialogue)
+        .env("RVE_DIALOGUE_CACHE_DIR", &cache_dir)
+        .args([
+            "timeline",
+            "isolate",
+            sidecar_rvt.to_str().unwrap(),
+            "1",
+            "0",
+            onnx_path.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(!iso2.status.success());
+    let mcp_iso2 = mcp.tool(
+        "isolate_dialogue",
+        json!({
+            "projectPath": sidecar_rvt,
+            "clipId": "c1",
+            "model": onnx_path,
+            "inPlace": true
+        }),
+    )?;
+    assert_eq!(mcp_iso2["isError"], true);
+    mcp.shutdown()?;
+
+    // 6. Flexible CLI isolate optional argument forms: `isolate p.rvt out.wav` and `isolate p.rvt 1 0 out.wav`.
+    let opt1_rvt = dir.path().join("opt1.rvt");
+    let opt1_wav = dir.path().join("opt1.wav");
+    p.save(&opt1_rvt, false)?;
+    let opt1 = Command::new(bin)
+        .env("RVE_DIALOGUE_BIN", &mock_dialogue)
+        .env("RVE_DIALOGUE_CACHE_DIR", &cache_dir)
+        .env("RVE_DIALOGUE_MODEL", &onnx_path)
+        .args([
+            "timeline",
+            "isolate",
+            opt1_rvt.to_str().unwrap(),
+            opt1_wav.to_str().unwrap(),
+        ])
+        .output()?;
+    ensure!(
+        opt1.status.success(),
+        "opt1 failed: {}",
+        String::from_utf8_lossy(&opt1.stderr)
+    );
+    assert!(opt1_wav.is_file());
+
+    let opt2_rvt = dir.path().join("opt2.rvt");
+    let opt2_wav = dir.path().join("opt2.wav");
+    p.save(&opt2_rvt, false)?;
+    let opt2 = Command::new(bin)
+        .env("RVE_DIALOGUE_BIN", &mock_dialogue)
+        .env("RVE_DIALOGUE_CACHE_DIR", &cache_dir)
+        .env("RVE_DIALOGUE_MODEL", &onnx_path)
+        .args([
+            "timeline",
+            "isolate",
+            opt2_rvt.to_str().unwrap(),
+            "1",
+            "0",
+            opt2_wav.to_str().unwrap(),
+        ])
+        .output()?;
+    ensure!(
+        opt2.status.success(),
+        "opt2 failed: {}",
+        String::from_utf8_lossy(&opt2.stderr)
+    );
+    assert!(opt2_wav.is_file());
+
+    // 7. Warm cache hit reports identical inputRmsDbfs distinct from outputRmsDbfs.
+    let quiet_worker = dir.path().join("quiet-worker.sh");
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(
+        &quiet_worker,
+        r#"#!/bin/sh
+IN=""; OUT=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in --input) IN="$2"; shift 2;; --output) OUT="$2"; shift 2;; *) shift;; esac
+done
+ffmpeg -v error -y -i "$IN" -af "volume=0.25" -ar 48000 -ac 2 -c:a pcm_s16le "$OUT"
+"#,
+    )?;
+    fs::set_permissions(&quiet_worker, fs::Permissions::from_mode(0o700))?;
+    let rms_rvt = dir.path().join("rms.rvt");
+    p.save(&rms_rvt, false)?;
+    let cold_out = Command::new(bin)
+        .env("RVE_DIALOGUE_BIN", &quiet_worker)
+        .env("RVE_DIALOGUE_CACHE_DIR", &cache_dir)
+        .args([
+            "timeline",
+            "isolate-preview",
+            rms_rvt.to_str().unwrap(),
+            "1",
+            "0",
+            dir.path().join("rms-cold.wav").to_str().unwrap(),
+            "2",
+            onnx_path.to_str().unwrap(),
+        ])
+        .output()?;
+    ensure!(
+        cold_out.status.success(),
+        "rms cold failed: {}",
+        String::from_utf8_lossy(&cold_out.stderr)
+    );
+    let cold_json: Value = serde_json::from_slice(&cold_out.stdout)?;
+    let warm_out = Command::new(bin)
+        .env("RVE_DIALOGUE_BIN", &quiet_worker)
+        .env("RVE_DIALOGUE_CACHE_DIR", &cache_dir)
+        .args([
+            "timeline",
+            "isolate-preview",
+            rms_rvt.to_str().unwrap(),
+            "1",
+            "0",
+            dir.path().join("rms-warm.wav").to_str().unwrap(),
+            "2",
+            onnx_path.to_str().unwrap(),
+        ])
+        .output()?;
+    ensure!(
+        warm_out.status.success(),
+        "rms warm failed: {}",
+        String::from_utf8_lossy(&warm_out.stderr)
+    );
+    let warm_json: Value = serde_json::from_slice(&warm_out.stdout)?;
+    assert_eq!(cold_json["cacheHit"], false);
+    assert_eq!(warm_json["cacheHit"], true);
+    let cold_in = cold_json["inputRmsDbfs"].as_f64().unwrap();
+    let cold_out_db = cold_json["outputRmsDbfs"].as_f64().unwrap();
+    let warm_in = warm_json["inputRmsDbfs"].as_f64().unwrap();
+    let warm_out_db = warm_json["outputRmsDbfs"].as_f64().unwrap();
+    assert!((cold_in - cold_out_db).abs() > 6.0, "{cold_json}");
+    assert!(
+        (warm_in - cold_in).abs() < 1e-4,
+        "cold={cold_json} warm={warm_json}"
+    );
+    assert!(
+        (warm_out_db - cold_out_db).abs() < 1e-4,
+        "cold={cold_json} warm={warm_json}"
+    );
+    Ok(())
+}
+
 fn tone_energy_db(stereo: &[[f32; 2]], freq_hz: f64) -> f64 {
     // Goertzel power for exact narrowband tone measurement at 48 kHz.
     let n = stereo.len();

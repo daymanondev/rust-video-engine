@@ -337,10 +337,8 @@ pub fn run(args: &[String]) -> Result<()> {
                 Some(m) => rust_video_engine::dialogue::ModelSpec::parse(m)?,
                 None => rust_video_engine::dialogue::ModelSpec::from_env_or_default()?,
             };
-            let clip_index = p.tracks[l]
-                .iter()
-                .position(|c| c.contains(f))
-                .context("No clip at playhead")?;
+            let clip_index = p.validate_isolate_target(l, f, false)?;
+            rust_video_engine::dialogue::PublishedWavs::validate_new_wav_target(Path::new(out))?;
             let (start, end) = rust_video_engine::dialogue::preview_window(
                 &p.tracks[l][clip_index],
                 f,
@@ -394,55 +392,44 @@ pub fn run(args: &[String]) -> Result<()> {
             );
             return Ok(());
         }
-        ("isolate", params @ ([] | [_] | [_, _] | [_, _, _] | [_, _, _, _])) => {
-            let (l, f, model_arg, wav_out) = match params {
-                [] => {
-                    let found = p
-                        .tracks
-                        .iter()
-                        .enumerate()
-                        .find_map(|(lane_i, track)| {
-                            track
-                                .iter()
-                                .find(|c| p.can_isolate_dialogue(lane_i, c.at))
-                                .map(|c| (lane_i, c.at))
-                        })
-                        .context("No eligible clip with audio to isolate")?;
-                    (found.0, found.1, None, None)
+        ("isolate", params) if params.len() <= 4 => {
+            let is_wav = |s: &str| {
+                Path::new(s)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            };
+            let auto_clip = || -> Result<(usize, u32)> {
+                p.first_isolatable_clip()
+                    .map(|(l, idx)| (l, p.tracks[l][idx].at))
+                    .context("No eligible clip with audio to isolate")
+            };
+            let ((l, f), model_arg, wav_out) = match params {
+                [] => (auto_clip()?, None, None),
+                [a] if is_wav(a) => (auto_clip()?, None, Some(Path::new(a.as_str()))),
+                [m] => (auto_clip()?, Some(m.as_str()), None),
+                [a, b] if !is_wav(a) && is_wav(b) && a.parse::<usize>().is_err() => {
+                    (auto_clip()?, Some(a.as_str()), Some(Path::new(b.as_str())))
                 }
-                [m] => {
-                    let found = p
-                        .tracks
-                        .iter()
-                        .enumerate()
-                        .find_map(|(lane_i, track)| {
-                            track
-                                .iter()
-                                .find(|c| p.can_isolate_dialogue(lane_i, c.at))
-                                .map(|c| (lane_i, c.at))
-                        })
-                        .context("No eligible clip with audio to isolate")?;
-                    (found.0, found.1, Some(m.as_str()), None)
+                [tr, fr] => ((lane(tr)?, fr.parse()?), None, None),
+                [tr, fr, c] if is_wav(c) => {
+                    ((lane(tr)?, fr.parse()?), None, Some(Path::new(c.as_str())))
                 }
-                [tr, fr] => (lane(tr)?, fr.parse()?, None, None),
-                [tr, fr, m] => (lane(tr)?, fr.parse()?, Some(m.as_str()), None),
+                [tr, fr, m] => ((lane(tr)?, fr.parse()?), Some(m.as_str()), None),
                 [tr, fr, m, out] => (
-                    lane(tr)?,
-                    fr.parse()?,
+                    (lane(tr)?, fr.parse()?),
                     Some(m.as_str()),
-                    Some(Path::new(out)),
+                    Some(Path::new(out.as_str())),
                 ),
-                _ => bail!("Invalid isolate arguments"),
+                _ => bail!("Usage: timeline isolate PROJECT.rvt [TRACK FRAME] [MODEL] [OUT.wav]"),
             };
             let model = match model_arg {
                 Some(m) => rust_video_engine::dialogue::ModelSpec::parse(m)?,
                 None => rust_video_engine::dialogue::ModelSpec::from_env_or_default()?,
             };
-            let clip_index = p
-                .tracks
-                .get(l)
-                .and_then(|t| t.iter().position(|c| c.contains(f)))
-                .context("No clip at playhead")?;
+            let clip_index = p.validate_isolate_target(l, f, true)?;
+            if let Some(out) = wav_out {
+                rust_video_engine::dialogue::PublishedWavs::validate_new_wav_target(out)?;
+            }
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let mut last = (255u8, u32::MAX);
             let report = rust_video_engine::dialogue::isolate_clip_range(
@@ -471,30 +458,26 @@ pub fn run(args: &[String]) -> Result<()> {
                     }
                 },
             )?;
-            let dest = if let Some(out) = wav_out {
-                let (dest_lane, saved_wav) = rust_video_engine::dialogue::with_new_wav(
-                    &report.wav_path,
-                    out,
-                    |published| {
-                        let dest_lane =
-                            p.apply_isolated_dialogue(l, f, published.to_path_buf(), None)?;
-                        file.save(&p)?;
-                        Ok(dest_lane)
-                    },
-                )?;
-                (dest_lane, saved_wav)
-            } else {
-                let dest_lane = p.apply_isolated_dialogue(l, f, report.wav_path.clone(), None)?;
-                file.save(&p)?;
-                (dest_lane, report.wav_path.clone())
+            let mut wavs = rust_video_engine::dialogue::PublishedWavs::default();
+            let chosen_wav = match wav_out {
+                Some(out) => wavs.publish_noclobber(&report.wav_path, out)?,
+                None => report.wav_path.clone(),
             };
+            let dest_lane = p.apply_isolated_dialogue(l, f, chosen_wav, None)?;
+            wavs.materialize_project_dialogue(&mut p, path)?;
+            let final_wav = p
+                .active(dest_lane, f)
+                .map(|c| c.path.clone())
+                .unwrap_or_else(|| report.wav_path.clone());
+            file.save(&p)?;
+            wavs.commit();
             println!(
                 "Isolated dialogue onto track {} (model={}, cached={}, elapsed={}ms, wav={})",
-                dest.0 + 1,
+                dest_lane + 1,
                 report.model,
                 report.cache_hit,
                 report.elapsed_ms,
-                dest.1.display()
+                final_wav.display()
             );
             return Ok(());
         }

@@ -356,3 +356,32 @@ fn auto_selection_prefers_isolated_dialogue_over_music_bed() -> Result<()> {
     assert_eq!(selected, vec![(1, 0)]);
     Ok(())
 }
+
+#[test]
+fn silent_explicit_dialogue_does_not_fall_back_to_music_bed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let video = dir.path().join("talk.mp4");
+    let voice = dir.path().join("silent-voice.wav");
+    let music = dir.path().join("music.wav");
+    fs::write(&video, b"v")?;
+    write_mono_wav_16k(&voice, &vec![0.0; 16_000], 0.0)?;
+    write_mono_wav_16k(&music, &vec![0.25; 16_000], 0.25)?;
+    let mut v_clip = dummy_clip(&video, 0, 30, false);
+    v_clip.gain = 0.0;
+    let mut d_clip = dummy_clip(&voice, 0, 30, true);
+    d_clip.dialogue = true;
+    let mut m_clip = dummy_clip(&music, 0, 30, true);
+    m_clip.gain = 0.2;
+    let p: Project = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "size": [640, 360],
+        "rate": [30, 1],
+        "tracks": [[v_clip], [d_clip], [m_clip]],
+    }))?;
+    let selected = select_dialogue_clips(&p, &Scope::Auto)?;
+    assert!(
+        selected.is_empty(),
+        "expected no fallback to music bed, got {selected:?}"
+    );
+    Ok(())
+}

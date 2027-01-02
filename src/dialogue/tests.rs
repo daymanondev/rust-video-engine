@@ -2,7 +2,7 @@ use super::{
     cache::{clear_cache_in, dialogue_cache_path, is_cache_wav, prune_cache_in},
     models::ort_library_path,
     ort::OrtSessionHandle,
-    preview_window, read_stereo_wav_48k,
+    preview_window,
     stft::{istft_centered, process_bandit_chunked, resample_stereo, stft_centered},
     write_stereo_wav_48k,
 };
@@ -95,6 +95,9 @@ fn preview_window_anchors_and_shifts_near_clip_end() {
 
 #[test]
 fn cache_key_pruning_protection_and_wav_round_trip() -> Result<()> {
+    use super::{PublishedWavs, read_cached_wav_48k, write_wav_48k_internal};
+    use std::time::{Duration, SystemTime};
+
     let dir = tempfile::tempdir()?;
     let k1 = dialogue_cache_path(dir.path(), Path::new("/a.mp4"), 100, 1, 0, 48_000, "m1");
     let k2 = dialogue_cache_path(dir.path(), Path::new("/a.mp4"), 100, 1, 0, 48_000, "m1");
@@ -105,24 +108,54 @@ fn cache_key_pruning_protection_and_wav_round_trip() -> Result<()> {
     assert!(!is_cache_wav(&dir.path().join("unrelated.wav")));
 
     let sample = vec![[0.25, -0.5], [0.0, 0.75], [-0.125, 0.125]];
-    write_stereo_wav_48k(&k1, &sample)?;
-    let back = read_stereo_wav_48k(&k1)?;
+    write_wav_48k_internal(&k1, &sample, Some(-9.75))?;
+    let (back, meta_in_db) = read_cached_wav_48k(&k1)?;
+    assert_eq!(meta_in_db, Some(-9.75));
     assert_eq!(back.len(), sample.len());
     for (a, b) in sample.iter().zip(&back) {
         assert!((a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4);
     }
 
+    // Published WAV strips internal `rved` chunk and rolls back when uncommitted.
+    let stripped = dir.path().join("stripped.wav");
+    {
+        let mut wavs = PublishedWavs::default();
+        let published = wavs.publish_noclobber(&k1, &stripped)?;
+        assert_eq!(
+            fs::metadata(&published)?.len(),
+            44 + sample.len() as u64 * 4
+        );
+        assert_eq!(read_cached_wav_48k(&published)?.1, None);
+    }
+    assert!(
+        !stripped.exists(),
+        "uncommitted PublishedWavs must roll back"
+    );
+
     let unmanaged = dir.path().join("keep-me.wav");
     fs::write(&unmanaged, vec![0u8; 64])?;
+    // Protect by aliased directory prefix (matching filename, as on macOS /var vs /private/var).
     let mut protected = HashSet::new();
-    protected.insert(k1.clone());
+    protected.insert(Path::new("/aliased-prefix").join(k1.file_name().unwrap()));
     write_stereo_wav_48k(&k3, &vec![[0.0, 0.0]; 128])?;
-    let removed = prune_cache_in(dir.path(), 10, &protected)?;
+    let k4 = dialogue_cache_path(dir.path(), Path::new("/a.mp4"), 100, 1, 0, 48_000, "m3");
+    write_stereo_wav_48k(&k4, &vec![[0.0, 0.0]; 128])?;
+    // Make k3 newer than k4 so LRU pruning evicts k4 first.
+    let older = SystemTime::now() - Duration::from_secs(60);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&k4)?
+        .set_modified(older)?;
+    let removed = prune_cache_in(dir.path(), 700, &protected)?;
     assert_eq!(removed, 1);
     assert!(k1.is_file());
-    assert!(!k3.exists());
+    assert!(
+        k3.is_file(),
+        "more recently modified entry must survive LRU"
+    );
+    assert!(!k4.exists(), "oldest entry must be evicted first");
     assert!(unmanaged.is_file());
-    assert_eq!(clear_cache_in(dir.path())?, 1);
+    assert_eq!(clear_cache_in(dir.path())?, 2);
     assert!(unmanaged.is_file());
     Ok(())
 }

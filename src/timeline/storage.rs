@@ -260,7 +260,11 @@ impl Project {
         let rec = file
             .recovery(&saved)?
             .with_context(|| format!("No matching autosave for {}", path.display()))?;
-        file.save(&rec.project)?;
+        let mut recovered_proj = rec.project;
+        let mut wavs = crate::dialogue::PublishedWavs::default();
+        wavs.materialize_project_dialogue(&mut recovered_proj, file.path())?;
+        file.save(&recovered_proj)?;
+        wavs.commit();
         Ok(())
     }
 

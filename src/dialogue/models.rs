@@ -195,14 +195,12 @@ pub fn model_statuses() -> Vec<ModelStatus> {
 }
 
 pub fn ort_library_path() -> Result<PathBuf> {
-    if let Some(override_lib) = std::env::var_os("RVE_ORT_LIB").filter(|s| !s.is_empty()) {
-        let path = PathBuf::from(override_lib);
-        ensure!(
-            path.is_file(),
-            "RVE_ORT_LIB does not exist: {}",
-            path.display()
-        );
-        return Ok(path);
+    for var in ["RVE_ORT_DYLIB", "RVE_ORT_LIB"] {
+        if let Some(override_lib) = std::env::var_os(var).filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(override_lib);
+            ensure!(path.is_file(), "{var} does not exist: {}", path.display());
+            return Ok(path);
+        }
     }
     for candidate in [
         "/opt/homebrew/lib/libonnxruntime.dylib",
@@ -216,7 +214,7 @@ pub fn ort_library_path() -> Result<PathBuf> {
         }
     }
     bail!(
-        "Cannot find libonnxruntime.dylib. Install ONNX Runtime with: brew install onnxruntime (or set RVE_ORT_LIB)"
+        "Cannot find libonnxruntime.dylib. Install ONNX Runtime with: brew install onnxruntime (or set RVE_ORT_DYLIB)"
     )
 }
 

@@ -20,16 +20,20 @@ pub fn cache_dir() -> PathBuf {
     std::env::temp_dir().join("rust-video-engine-dialogue-cache")
 }
 
-pub(super) fn is_cache_wav(path: &Path) -> bool {
+pub fn cache_hash_prefix(path: &Path) -> Option<&str> {
     path.file_name()
         .and_then(|n| n.to_str())
         .and_then(|n| n.strip_prefix("rve-dialogue-")?.strip_suffix(".wav"))
-        .is_some_and(|hash| {
+        .filter(|hash| {
             hash.len() == 32
                 && hash
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
+}
+
+pub fn is_cache_wav(path: &Path) -> bool {
+    cache_hash_prefix(path).is_some()
 }
 
 pub(super) fn dialogue_cache_path(
@@ -58,6 +62,11 @@ pub fn prune_cache_in(dir: &Path, max_bytes: u64, protected: &HashSet<PathBuf>) 
     if !dir.is_dir() {
         return Ok(0);
     }
+    let protected_names: HashSet<_> = protected
+        .iter()
+        .filter(|p| is_cache_wav(p))
+        .filter_map(|p| p.file_name().map(|n| n.to_os_string()))
+        .collect();
     let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     let mut total = 0u64;
     for entry in fs::read_dir(dir)? {
@@ -72,7 +81,11 @@ pub fn prune_cache_in(dir: &Path, max_bytes: u64, protected: &HashSet<PathBuf>) 
         };
         let len = meta.len();
         total = total.saturating_add(len);
-        if !protected.contains(&path) {
+        let is_protected = protected.contains(&path)
+            || path
+                .file_name()
+                .is_some_and(|n| protected_names.contains(n));
+        if !is_protected {
             entries.push((path, len, meta.modified().unwrap_or(UNIX_EPOCH)));
         }
     }

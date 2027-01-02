@@ -56,6 +56,28 @@ impl History {
         self.saved.clone_from(project);
     }
 
+    pub fn rewrite_clip_paths(
+        &mut self,
+        rewrites: &std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
+    ) {
+        if rewrites.is_empty() {
+            return;
+        }
+        for proj in self
+            .past
+            .iter_mut()
+            .map(|s| &mut s.other)
+            .chain(self.future.iter_mut().map(|s| &mut s.other))
+            .chain(std::iter::once(&mut self.saved))
+        {
+            for c in proj.tracks.iter_mut().flatten() {
+                if let Some(dest) = rewrites.get(&c.path) {
+                    c.path = dest.clone();
+                }
+            }
+        }
+    }
+
     pub fn saved(&self) -> &Project {
         &self.saved
     }
@@ -125,7 +147,13 @@ impl History {
                 draft.duck_clip(before.lane, before.frame, reduction_db)?;
             }
             Change::Patch(patch) => {
-                let outcome = project.apply_patch(&patch)?;
+                let mut outcome = project.apply_patch(&patch)?;
+                if !outcome.pending_dialogue_wavs.is_empty() {
+                    let mut wavs = rust_video_engine::dialogue::PublishedWavs::default();
+                    outcome.commit_dialogue_wavs(&mut wavs, None)?;
+                    TimelineMix::open(&outcome.project, EXPORT_RATE)?;
+                    wavs.commit();
+                }
                 if let Some((lane, frame)) = outcome.focus {
                     after = Position { lane, frame };
                 }
@@ -487,5 +515,52 @@ mod tests {
         assert_eq!(h.restore(&mut p, Redo), Some(after));
         assert_eq!(p, patched);
         Ok(())
+    }
+
+    #[test]
+    fn rewrite_clip_paths_keeps_history_and_saved_state_clean() -> Result<()> {
+        use std::{collections::HashMap, path::PathBuf};
+        let mut p = fixture();
+        let mut h = History::new(&p);
+        h.apply(&mut p, HERE, Clip(Edit::ToggleMute))?;
+        h.mark_saved(&p);
+        let old_path = p.tracks[0][0].path.clone();
+        let new_path = PathBuf::from("materialized-dialogue.wav");
+        p.tracks[0][0].path = new_path.clone();
+        let mut rewrites = HashMap::new();
+        rewrites.insert(old_path.clone(), new_path.clone());
+        h.rewrite_clip_paths(&rewrites);
+        h.mark_saved(&p);
+        assert!(!h.dirty(&p));
+        assert_eq!(h.restore(&mut p, Undo), Some(HERE));
+        assert_eq!(p.tracks[0][0].path, new_path);
+        assert!(h.dirty(&p));
+        assert_eq!(h.restore(&mut p, Redo), Some(HERE));
+        assert_eq!(p.tracks[0][0].path, new_path);
+        assert!(!h.dirty(&p));
+        Ok(())
+    }
+
+    #[test]
+    fn ab_preview_matches_only_selected_clip_range() {
+        let mut p = fixture();
+        let mut second = p.tracks[0][0].clone();
+        second.at = 30;
+        second.source = 33;
+        p.tracks[0].push(second);
+        p.tracks.push(vec![p.tracks[0][0].clone()]);
+        let ab = super::super::dialogue::AbPreview {
+            base_revision: p.revision(),
+            lane: 0,
+            clip_index: 0,
+            start_frame: 0,
+            end_frame: 30,
+            model: rust_video_engine::dialogue::DialoguePreset::Bandit,
+            project_b: p.clone(),
+            mode_b: true,
+        };
+        assert!(ab.matches_clip(&p, 0, 10));
+        assert!(!ab.matches_clip(&p, 0, 35));
+        assert!(!ab.matches_clip(&p, 1, 10));
     }
 }

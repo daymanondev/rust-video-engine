@@ -12,6 +12,7 @@ struct Batch {
     caption_counter: usize,
     focus: Option<(usize, u32)>,
     touched_audio: bool,
+    pending_dialogue_wavs: Vec<PendingDialogueWav>,
 }
 
 struct Media<'a> {
@@ -75,6 +76,7 @@ impl Batch {
             caption_counter,
             focus: None,
             touched_audio: false,
+            pending_dialogue_wavs: Vec::new(),
         })
     }
 
@@ -675,6 +677,36 @@ impl Batch {
         let (lane, index) = find_clip_by_id(&self.clip_ids, clip_id)?;
         let clip_at = self.draft.tracks[lane][index].at;
         let is_audio_only = self.draft.tracks[lane][index].audio_only;
+        self.draft.validate_isolate_target(lane, clip_at, true)?;
+        if let Some(g) = gain {
+            ensure!(
+                g.is_finite() && (0.0..=1.0).contains(&g),
+                "Invalid clip gain"
+            );
+        }
+        if let Some(custom) = audio_id {
+            validate_custom_id(custom)?;
+            ensure!(
+                !self.used_clip_ids.contains(custom)
+                    || (is_audio_only && self.clip_ids[lane][index] == custom),
+                "Duplicate clip ID in patch: {custom}"
+            );
+        }
+        let validated_target = match output_path {
+            Some(dest) => {
+                let target = crate::dialogue::PublishedWavs::validate_new_wav_target(dest)?;
+                ensure!(
+                    !self
+                        .pending_dialogue_wavs
+                        .iter()
+                        .any(|p| p.output_path == target),
+                    "Duplicate dialogue outputPath in patch: {}",
+                    target.display()
+                );
+                Some(target)
+            }
+            None => None,
+        };
         let model = match model_arg {
             Some(raw) => crate::dialogue::ModelSpec::parse(raw)?,
             None => crate::dialogue::ModelSpec::from_env_or_default()?,
@@ -689,10 +721,7 @@ impl Batch {
             &cancel,
             |_, _| {},
         )?;
-        let wav_path = match output_path {
-            Some(dest) => crate::dialogue::publish_wav_noclobber(&report.wav_path, dest)?,
-            None => report.wav_path,
-        };
+        let cache_wav = report.wav_path.canonicalize().unwrap_or(report.wav_path);
         let new_id = if !is_audio_only {
             Some(register_custom_or_auto_id(
                 audio_id,
@@ -703,16 +732,18 @@ impl Batch {
         } else {
             None
         };
-        let dest_lane = self
-            .draft
-            .apply_isolated_dialogue(lane, clip_at, wav_path, gain)?;
+        let dest_lane =
+            self.draft
+                .apply_isolated_dialogue(lane, clip_at, cache_wav.clone(), gain)?;
         if let Some(id) = new_id {
             let dest_idx = self.draft.tracks[dest_lane]
                 .iter()
                 .position(|c| c.at == clip_at)
                 .context("Isolated dialogue clip missing")?;
             sync_id_insert(&mut self.clip_ids, dest_lane, dest_idx, id);
-        } else if let Some(custom) = audio_id {
+        } else if let Some(custom) = audio_id
+            && self.clip_ids[lane][index] != custom
+        {
             let assigned = register_custom_or_auto_id(
                 Some(custom),
                 "c",
@@ -721,6 +752,12 @@ impl Batch {
             )?;
             let old = std::mem::replace(&mut self.clip_ids[lane][index], assigned);
             self.used_clip_ids.remove(&old);
+        }
+        if let Some(target) = validated_target {
+            self.pending_dialogue_wavs.push(PendingDialogueWav {
+                cache_wav,
+                output_path: target,
+            });
         }
         self.touched_audio = true;
         self.focus = Some((dest_lane, clip_at));
@@ -842,6 +879,7 @@ impl Batch {
             touched_audio,
             clip_ids,
             focus,
+            pending_dialogue_wavs,
             ..
         } = self;
         draft.check_present_media()?;
@@ -865,6 +903,7 @@ impl Batch {
             applied,
             focus,
             clip_aliases,
+            pending_dialogue_wavs,
         })
     }
 }

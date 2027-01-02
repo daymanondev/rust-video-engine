@@ -10,7 +10,10 @@ pub mod stft;
 #[cfg(test)]
 mod tests;
 
-pub use cache::{MAX_DIALOGUE_CACHE_BYTES, cache_dir, clear_cache, clear_cache_in, prune_cache_in};
+pub use cache::{
+    MAX_DIALOGUE_CACHE_BYTES, cache_dir, cache_hash_prefix, clear_cache, clear_cache_in,
+    is_cache_wav, prune_cache_in,
+};
 pub use models::{
     DialoguePreset, ModelSpec, ModelStatus, ensure_model, model_dir, model_statuses,
     ort_library_path,
@@ -26,13 +29,13 @@ type Stereo = [f32; 2];
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     fs::{self, File},
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const DEFAULT_PREVIEW_SECONDS: f64 = 10.0;
@@ -161,8 +164,9 @@ pub fn clip_sample_range_48k(
     (s0, s1)
 }
 
-/// Read a stereo 48 kHz PCM16 RIFF WAV file into `[f32; 2]` samples.
-pub fn read_stereo_wav_48k(path: &Path) -> Result<Vec<Stereo>> {
+/// Read a stereo 48 kHz PCM16 RIFF WAV file along with optional internal
+/// `rved` input RMS metadata stored in managed cache files.
+fn read_cached_wav_48k(path: &Path) -> Result<(Vec<Stereo>, Option<f32>)> {
     let mut r = BufReader::new(File::open(path)?);
     let mut riff = [0u8; 12];
     r.read_exact(&mut riff).context("Invalid WAV header")?;
@@ -174,6 +178,7 @@ pub fn read_stereo_wav_48k(path: &Path) -> Result<Vec<Stereo>> {
     let mut fmt_ok = false;
     let mut out = Vec::new();
     let mut got_data = false;
+    let mut cached_in_db = None;
     loop {
         let mut hdr = [0u8; 8];
         if r.read_exact(&mut hdr).is_err() {
@@ -194,6 +199,10 @@ pub fn read_stereo_wav_48k(path: &Path) -> Result<Vec<Stereo>> {
                 "Expected stereo 48 kHz PCM16 WAV (got format={format} ch={channels} rate={rate} bits={bits})"
             );
             fmt_ok = true;
+            if (size & 1) == 1 {
+                let mut pad = [0u8; 1];
+                let _ = r.read_exact(&mut pad);
+            }
         } else if id == b"data" {
             ensure!(fmt_ok, "WAV data chunk before fmt chunk");
             ensure!(
@@ -209,14 +218,17 @@ pub fn read_stereo_wav_48k(path: &Path) -> Result<Vec<Stereo>> {
                 out.push([l, rr]);
             }
             got_data = true;
-            break;
+        } else if id == b"rved" && size == 4 {
+            let mut raw = [0u8; 4];
+            if r.read_exact(&mut raw).is_ok() {
+                let val = f32::from_le_bytes(raw);
+                if val.is_finite() {
+                    cached_in_db = Some(val);
+                }
+            }
         } else {
             let skip = size + (size & 1);
             std::io::copy(&mut r.by_ref().take(skip as u64), &mut std::io::sink())?;
-        }
-        if id == b"fmt " && (size & 1) == 1 {
-            let mut pad = [0u8; 1];
-            let _ = r.read_exact(&mut pad);
         }
     }
     ensure!(
@@ -224,12 +236,29 @@ pub fn read_stereo_wav_48k(path: &Path) -> Result<Vec<Stereo>> {
         "Incomplete WAV file: {}",
         path.display()
     );
-    Ok(out)
+    Ok((out, cached_in_db))
 }
 
-/// Atomically write stereo 48 kHz PCM16 RIFF WAV to `path` (replacing `path` if it exists).
-pub fn write_stereo_wav_48k(path: &Path, stereo: &[Stereo]) -> Result<()> {
+/// Read a stereo 48 kHz PCM16 RIFF WAV file into `[f32; 2]` samples.
+pub fn read_stereo_wav_48k(path: &Path) -> Result<Vec<Stereo>> {
+    Ok(read_cached_wav_48k(path)?.0)
+}
+
+fn write_wav_48k_internal(
+    path: &Path,
+    stereo: &[Stereo],
+    trailing_input_rms: Option<f32>,
+) -> Result<()> {
     let data_bytes = u32::try_from(stereo.len().checked_mul(4).context("WAV size overflow")?)
+        .context("Audio slice exceeds RIFF WAV limit")?;
+    let extra = if trailing_input_rms.is_some() {
+        12u32
+    } else {
+        0u32
+    };
+    let riff_size = 36u32
+        .checked_add(data_bytes)
+        .and_then(|v| v.checked_add(extra))
         .context("Audio slice exceeds RIFF WAV limit")?;
     let parent = path
         .parent()
@@ -243,7 +272,7 @@ pub fn write_stereo_wav_48k(path: &Path, stereo: &[Stereo]) -> Result<()> {
     {
         let mut w = BufWriter::with_capacity(64 * 1024, &mut tmp);
         w.write_all(b"RIFF")?;
-        w.write_all(&(36 + data_bytes).to_le_bytes())?;
+        w.write_all(&riff_size.to_le_bytes())?;
         w.write_all(b"WAVEfmt ")?;
         w.write_all(&16u32.to_le_bytes())?;
         w.write_all(&1u16.to_le_bytes())?;
@@ -260,11 +289,21 @@ pub fn write_stereo_wav_48k(path: &Path, stereo: &[Stereo]) -> Result<()> {
             w.write_all(&ql.to_le_bytes())?;
             w.write_all(&qr.to_le_bytes())?;
         }
+        if let Some(in_db) = trailing_input_rms {
+            w.write_all(b"rved")?;
+            w.write_all(&4u32.to_le_bytes())?;
+            w.write_all(&in_db.to_le_bytes())?;
+        }
         w.flush()?;
     }
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     Ok(())
+}
+
+/// Atomically write stereo 48 kHz PCM16 RIFF WAV to `path` (replacing `path` if it exists).
+pub fn write_stereo_wav_48k(path: &Path, stereo: &[Stereo]) -> Result<()> {
+    write_wav_48k_internal(path, stereo, None)
 }
 
 /// Extract `[start_sample, end_sample)` at 48 kHz stereo f32 and compute peak amplitude.
@@ -345,13 +384,23 @@ pub fn isolate_clip_range(
     let cache_file =
         cache::dialogue_cache_path(&cdir, &canon_src, src_len, src_mtime, s0, s1, &model_fp);
 
-    let (cache_hit, in_db, out_db) = if let Ok(cached_pcm) = read_stereo_wav_48k(&cache_file)
+    let (cache_hit, in_db, out_db) = if let Ok((cached_pcm, cached_in_db)) =
+        read_cached_wav_48k(&cache_file)
         && cached_pcm.len() == expected_frames
     {
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(&cache_file) {
+            let _ = f.set_modified(SystemTime::now());
+        }
+        let in_db = match cached_in_db {
+            Some(v) => v,
+            None => {
+                let (src_pcm, _) = extract_stereo_48k(&canon_src, s0, s1, cancel)?;
+                rms_dbfs(&src_pcm)
+            }
+        };
         on_progress(ProgressStage::Isolating, 100);
         let out_db = rms_dbfs(&cached_pcm);
-        // Report input RMS without forcing a full decode when cache hits? Quick decode is cheap for short clips.
-        (true, f32::NAN, out_db)
+        (true, in_db, out_db)
     } else {
         on_progress(ProgressStage::PreparingAudio, 0);
         let (mut pcm, peak) = extract_stereo_48k(&canon_src, s0, s1, cancel)?;
@@ -393,17 +442,26 @@ pub fn isolate_clip_range(
         let out_pcm = read_stereo_wav_48k(&out_tmp)?;
         let out_db = rms_dbfs(&out_pcm);
         check_cancel(cancel)?;
-        cache::publish_cached_wav(&out_tmp, &cache_file)?;
+        fs::create_dir_all(&cdir)?;
+        let cache_tmp = scratch.path().join("cached.wav");
+        write_wav_48k_internal(&cache_tmp, &out_pcm, Some(in_db))?;
+        cache::publish_cached_wav(&cache_tmp, &cache_file)?;
         (false, in_db, out_db)
     };
 
     let mut protected = HashSet::new();
     protected.insert(cache_file.clone());
+    for c in project.tracks.iter().flatten() {
+        if is_cache_wav(&c.path) {
+            protected.insert(c.path.clone());
+        }
+    }
     let _ = prune_cache_in(&cdir, MAX_DIALOGUE_CACHE_BYTES, &protected);
 
     check_cancel(cancel)?;
+    let canon_cache = cache_file.canonicalize().unwrap_or(cache_file);
     Ok(IsolateReport {
-        wav_path: cache_file,
+        wav_path: canon_cache,
         model: model.label(),
         license: model.license().to_owned(),
         start_frame,
@@ -411,32 +469,206 @@ pub fn isolate_clip_range(
         stereo_frames: expected_frames,
         duration_sec,
         cache_hit,
-        input_rms_dbfs: if in_db.is_nan() { out_db } else { in_db },
+        input_rms_dbfs: in_db,
         output_rms_dbfs: out_db,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
 }
 
+fn copy_clean_wav(src_wav: &Path, tmp: &mut tempfile::NamedTempFile) -> Result<()> {
+    let mut src = File::open(src_wav)?;
+    let mut hdr = [0u8; 44];
+    let exact = src.read_exact(&mut hdr).is_ok()
+        && &hdr[0..4] == b"RIFF"
+        && &hdr[8..16] == b"WAVEfmt "
+        && u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) == 16
+        && &hdr[36..40] == b"data";
+    if exact {
+        let data_len = u32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]);
+        let riff_size = 36u32.checked_add(data_len).context("WAV size overflow")?;
+        hdr[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        tmp.write_all(&hdr)?;
+        let copied = std::io::copy(&mut src.take(u64::from(data_len)), tmp)?;
+        ensure!(
+            copied == u64::from(data_len),
+            "Truncated WAV data in {}",
+            src_wav.display()
+        );
+    } else {
+        src.seek(SeekFrom::Start(0))?;
+        std::io::copy(&mut src, tmp)?;
+    }
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    Ok(())
+}
+
+fn files_identical(a: &Path, b: &Path) -> Result<bool> {
+    let ma = fs::metadata(a)?;
+    let mb = fs::metadata(b)?;
+    if ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let mut fa = File::open(a)?;
+    let mut fb = File::open(b)?;
+    let mut ba = [0u8; 32 * 1024];
+    let mut bb = [0u8; 32 * 1024];
+    loop {
+        let na = fa.read(&mut ba)?;
+        let nb = fb.read(&mut bb)?;
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Transactional guard for newly published dialogue `.wav` files.
+/// Drops roll back every created file (verified by device/inode) unless `commit()` is called.
+#[derive(Default)]
+pub struct PublishedWavs {
+    created: Vec<(File, PathBuf)>,
+    committed: bool,
+}
+
+impl PublishedWavs {
+    pub fn validate_new_wav_target(dest: &Path) -> Result<PathBuf> {
+        ensure!(
+            dest.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("wav")),
+            "Expected a .wav output file: {}",
+            dest.display()
+        );
+        ensure!(
+            !dest.is_symlink() && !dest.try_exists()?,
+            "Output already exists: {}",
+            dest.display()
+        );
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let dir = parent.canonicalize()?;
+        Ok(dir.join(dest.file_name().context("Missing WAV filename")?))
+    }
+
+    pub fn publish_noclobber(&mut self, src_wav: &Path, dest: &Path) -> Result<PathBuf> {
+        let target = Self::validate_new_wav_target(dest)?;
+        let dir = target.parent().context("Missing WAV parent directory")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        copy_clean_wav(src_wav, &mut tmp)?;
+        let file = tmp.persist_noclobber(&target).with_context(|| {
+            format!("Cannot write WAV to an existing file: {}", target.display())
+        })?;
+        self.created.push((file, target.clone()));
+        Ok(target)
+    }
+
+    /// Materialize any volatile dialogue-cache clip paths referenced by `project`
+    /// into durable `<stem>-dialogue-<hash>.wav` sidecars beside `project_dest`.
+    pub fn materialize_project_dialogue(
+        &mut self,
+        project: &mut Project,
+        project_dest: &Path,
+    ) -> Result<HashMap<PathBuf, PathBuf>> {
+        let mut unique_cache_paths: Vec<PathBuf> = Vec::new();
+        let mut seen = HashSet::new();
+        for c in project.tracks.iter().flatten() {
+            if is_cache_wav(&c.path) && seen.insert(c.path.clone()) {
+                unique_cache_paths.push(c.path.clone());
+            }
+        }
+        if unique_cache_paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let parent = project_dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let dest_dir = parent.canonicalize()?;
+        let stem = project_dest
+            .file_stem()
+            .context("Missing project name")?
+            .to_string_lossy();
+        let mut mapping: HashMap<PathBuf, PathBuf> = HashMap::new();
+        for cache_path in unique_cache_paths {
+            let hash = cache_hash_prefix(&cache_path).context("Invalid dialogue cache filename")?;
+            let short_hash = &hash[..12];
+            let mut tmp = tempfile::NamedTempFile::new_in(&dest_dir)?;
+            copy_clean_wav(&cache_path, &mut tmp)?;
+            let mut placed = None;
+            for n in 1..=9999 {
+                let name = if n == 1 {
+                    format!("{stem}-dialogue-{short_hash}.wav")
+                } else {
+                    format!("{stem}-dialogue-{short_hash}-{n}.wav")
+                };
+                let cand = dest_dir.join(name);
+                if !cand.is_symlink() && cand.is_file() {
+                    if files_identical(tmp.path(), &cand)? {
+                        drop(tmp);
+                        placed = Some(cand);
+                        break;
+                    }
+                    continue;
+                }
+                if !cand.is_symlink() && !cand.try_exists()? {
+                    let file = tmp.persist_noclobber(&cand).with_context(|| {
+                        format!("Cannot materialize dialogue WAV to {}", cand.display())
+                    })?;
+                    self.created.push((file, cand.clone()));
+                    placed = Some(cand);
+                    break;
+                }
+            }
+            let final_path = placed.context("Too many dialogue sidecars in project folder")?;
+            mapping.insert(cache_path, final_path);
+        }
+        for c in project.tracks.iter_mut().flatten() {
+            if let Some(dest) = mapping.get(&c.path) {
+                c.path = dest.clone();
+            }
+        }
+        Ok(mapping)
+    }
+
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PublishedWavs {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        for (handle, path) in self.created.drain(..).rev() {
+            #[cfg(unix)]
+            {
+                if let (Ok(ours), Ok(current)) = (handle.metadata(), path.symlink_metadata())
+                    && (ours.dev(), ours.ino()) == (current.dev(), current.ino())
+                {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = handle;
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 /// Stage and publish a new `.wav` file without clobbering existing files.
 pub fn publish_wav_noclobber(src_wav: &Path, dest: &Path) -> Result<PathBuf> {
-    ensure!(
-        dest.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("wav")),
-        "Expected a .wav output file: {}",
-        dest.display()
-    );
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let dir = parent.canonicalize()?;
-    let target = dir.join(dest.file_name().context("Missing WAV filename")?);
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-    let mut src = File::open(src_wav)?;
-    std::io::copy(&mut src, &mut tmp)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(&target)
-        .with_context(|| format!("Cannot write WAV to an existing file: {}", target.display()))?;
+    let mut wavs = PublishedWavs::default();
+    let target = wavs.publish_noclobber(src_wav, dest)?;
+    wavs.commit();
     Ok(target)
 }
 
@@ -447,36 +679,9 @@ pub fn with_new_wav<T>(
     dest: &Path,
     commit: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<(T, PathBuf)> {
-    use std::os::unix::fs::MetadataExt;
-    ensure!(
-        dest.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("wav")),
-        "Expected a .wav output file: {}",
-        dest.display()
-    );
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let dir = parent.canonicalize()?;
-    let target = dir.join(dest.file_name().context("Missing WAV filename")?);
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-    let mut src = File::open(src_wav)?;
-    std::io::copy(&mut src, &mut tmp)?;
-    tmp.as_file().sync_all()?;
-    let ours = tmp.as_file().metadata()?;
-    let _open = tmp
-        .persist_noclobber(&target)
-        .with_context(|| format!("Cannot write WAV to an existing file: {}", target.display()))?;
-    match commit(&target) {
-        Ok(value) => Ok((value, target)),
-        Err(err) => {
-            if let Ok(current) = target.symlink_metadata()
-                && (ours.dev(), ours.ino()) == (current.dev(), current.ino())
-            {
-                fs::remove_file(&target).context("Project write failed and WAV cleanup failed")?;
-            }
-            Err(err)
-        }
-    }
+    let mut wavs = PublishedWavs::default();
+    let target = wavs.publish_noclobber(src_wav, dest)?;
+    let value = commit(&target)?;
+    wavs.commit();
+    Ok((value, target))
 }

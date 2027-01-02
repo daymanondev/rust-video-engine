@@ -719,6 +719,41 @@ impl Project {
         })
     }
 
+    pub fn first_isolatable_clip(&self) -> Option<(usize, usize)> {
+        self.tracks.iter().enumerate().find_map(|(l, track)| {
+            track
+                .iter()
+                .enumerate()
+                .find(|(_, c)| self.can_isolate_dialogue(l, c.at))
+                .map(|(idx, _)| (l, idx))
+        })
+    }
+
+    pub fn validate_isolate_target(&self, lane: usize, frame: u32, commit: bool) -> Result<usize> {
+        let track = self.tracks.get(lane).context("Missing lane")?;
+        let index = track
+            .iter()
+            .position(|c| c.contains(frame))
+            .context("No clip at playhead")?;
+        let clip = &track[index];
+        ensure!(!clip.dialogue, "Clip already contains isolated dialogue");
+        ensure!(
+            !self.has_isolated_dialogue(lane, frame),
+            "Clip already has isolated dialogue"
+        );
+        ensure!(
+            !clip.muted && clip.gain > 0.0,
+            "Clip is muted or has 0% volume"
+        );
+        if commit && !clip.audio_only {
+            ensure!(
+                self.find_detach_lane(lane, clip.at, clip.end()).is_some(),
+                "Maximum of 16 tracks reached"
+            );
+        }
+        Ok(index)
+    }
+
     /// Apply an isolated dialogue 48 kHz stereo WAV covering clip `[lane, frame]`.
     /// For video clips, places the dialogue clip on the first non-overlapping audio lane
     /// and zeroes the source video's gain to prevent audio doubling.
@@ -730,16 +765,10 @@ impl Project {
         gain_override: Option<f32>,
     ) -> Result<usize> {
         ensure!(wav_path.is_file(), "Missing media: {}", wav_path.display());
+        let index = self.validate_isolate_target(lane, frame, true)?;
         let canonical = wav_path.canonicalize()?;
         let mut draft = self.clone();
-        let (index, clip) = {
-            let track = draft.tracks.get(lane).context("Missing lane")?;
-            let index = track
-                .iter()
-                .position(|c| c.contains(frame))
-                .context("No clip at playhead")?;
-            (index, track[index].clone())
-        };
+        let clip = draft.tracks[lane][index].clone();
         let shift_envelope = |env: &[GainPoint], old_source: u32, len: u32| -> Vec<GainPoint> {
             let end_src = old_source.saturating_add(len);
             let mut out = Vec::with_capacity(env.len());

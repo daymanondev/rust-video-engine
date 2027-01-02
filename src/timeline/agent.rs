@@ -635,6 +635,12 @@ pub enum Operation {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDialogueWav {
+    pub cache_wav: PathBuf,
+    pub output_path: PathBuf,
+}
+
 #[derive(Clone, Debug)]
 pub struct PatchOutcome {
     pub project: Project,
@@ -645,6 +651,34 @@ pub struct PatchOutcome {
     pub focus: Option<(usize, u32)>,
     /// Maps IDs assigned during the patch (e.g. `rightId: "part2"`) to canonical snapshot IDs.
     pub clip_aliases: HashMap<String, String>,
+    /// Dialogue WAV outputs deferred until transactional persistence.
+    pub pending_dialogue_wavs: Vec<PendingDialogueWav>,
+}
+
+impl PatchOutcome {
+    /// Publish any deferred `isolateDialogue` `outputPath` WAVs and (when saving
+    /// to `project_dest`) materialize remaining volatile cache WAV paths as sidecars.
+    pub fn commit_dialogue_wavs(
+        &mut self,
+        wavs: &mut crate::dialogue::PublishedWavs,
+        project_dest: Option<&Path>,
+    ) -> Result<HashMap<PathBuf, PathBuf>> {
+        let mut rewrites = HashMap::new();
+        for pending in self.pending_dialogue_wavs.drain(..) {
+            let published = wavs.publish_noclobber(&pending.cache_wav, &pending.output_path)?;
+            for c in self.project.tracks.iter_mut().flatten() {
+                if c.path == pending.cache_wav {
+                    c.path = published.clone();
+                }
+            }
+            rewrites.insert(pending.cache_wav, published);
+        }
+        if let Some(dest) = project_dest {
+            let extra = wavs.materialize_project_dialogue(&mut self.project, dest)?;
+            rewrites.extend(extra);
+        }
+        Ok(rewrites)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1241,7 +1275,16 @@ pub fn propose_edits(
         None
     };
 
-    let saved_preview = previews.publish(&outcome.project, preview_project_path)?;
+    let mut wavs = crate::dialogue::PublishedWavs::default();
+    let preview_project = if let Some(preview_rvt) = preview_project_path {
+        let mut copy = outcome.project.clone();
+        wavs.materialize_project_dialogue(&mut copy, preview_rvt)?;
+        copy
+    } else {
+        outcome.project.clone()
+    };
+    let saved_preview = previews.publish(&preview_project, preview_project_path)?;
+    wavs.commit();
     let snapshot = outcome.project.inspect();
     Ok(ProposalSummary {
         source_project: source_canon,
@@ -1276,13 +1319,22 @@ pub fn apply_edits_to_disk(
     } else {
         default_patched_rvt_path(&source_canon)?
     };
+    if in_place {
+        ensure!(
+            !Project::autosave_path(&source_canon).try_exists()?,
+            "Pending or changed autosave. Reopen the project or use timeline recover before editing in place"
+        );
+    }
     let project = Project::open_allowing_missing(&source_canon)?;
-    let outcome = project.apply_patch(patch)?;
+    let mut outcome = project.apply_patch(patch)?;
+    let mut wavs = crate::dialogue::PublishedWavs::default();
+    outcome.commit_dialogue_wavs(&mut wavs, Some(&dest))?;
     if in_place {
         super::ProjectFile::new(&source_canon, &project)?.save(&outcome.project)?;
     } else {
         outcome.project.save(&dest, false)?;
     }
+    wavs.commit();
     let snapshot = outcome.project.inspect();
     Ok(ApplySummary {
         source_project: source_canon,
