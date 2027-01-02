@@ -85,6 +85,8 @@ Click a clip to select its track and set the playhead. Drag the center of the cl
 | J | Join the selected clip to its next contiguous piece. Select the left piece first |
 | I / O | Keep frames from the playhead onward or through the playhead, inclusive |
 | M | Toggle mute and retain the previous gain |
+| R | Rotate the selected video clip 90 degrees clockwise |
+| D | Detach the selected video clip's audio onto an audio-only track |
 | Minus / Equals | Decrease or increase clip gain by five percentage points |
 | Left / Right bracket | Decrease or increase opacity by five percentage points |
 | G | Arrange video clips by track in a grid on the existing canvas and reset opacity to 100% |
@@ -129,6 +131,14 @@ Each timeline clip displays its audio peak waveform directly inside its bar so y
 - Zooming in queries finer levels of the pyramid down to sub-frame precision. Clip labels sit in a header strip above the waveform trough for projects with up to eight tracks; larger timelines switch to a compact overlay layout.
 - Bar heights scale with clip gain (using square-root perceptual scaling). Audio-only clips render in bright mint-teal, video clips with audio in ice-white, muted clips in dimmed gray, and zero-gain clips show only the baseline.
 - `timeline poster` decodes waveforms synchronously so exported preview PNGs match the editor window.
+
+## Rotate, detach audio and level sliders
+
+The inspector strip directly below the toolbar acts on the clip selected at the playhead:
+
+- **Rotate 90 (`R`).** Rotates the selected video clip clockwise in 90-degree quarter-turns (`0`, `90`, `180`, `270`). The button and clip header show the current angle. Video frames fit inside the clip rectangle with black letterbox bars when rotated between portrait and landscape. Joining requires matching rotation angles.
+- **Detach Audio (`D`).** Moves the selected video clip's audio (preserving its source range, gain and mute state) onto the first non-overlapping audio-only track below it, creating a new track if needed (up to the 16-track limit). The original video clip's gain drops to `0%` to prevent audio doubling and clears its waveform. The operation checks that the media contains audio samples in that range and counts as one undo step.
+- **Volume and Opacity sliders.** Drag either slider for live visual feedback (waveform height updates immediately; video opacity updates live in the viewer). Releasing commits one undo step. Press **Escape** while dragging to cancel without changing the project or redo history. The **Minus / Equals** and **Left / Right bracket** shortcuts continue to adjust levels in 5% steps.
 
 ## Undo and redo
 
@@ -178,7 +188,7 @@ Run `timeline COMMAND PROJECT.rvt` followed by the arguments below. Tracks start
 | `demo` | `VIDEO COUNT grid` or `VIDEO COUNT stack` | Create staggered 300-frame clips with equal gains |
 | `preview`, `show` | None | Open the editor or print the saved JSON |
 | `add`, `audio` | `FILE TRACK AT SOURCE LENGTH` | Insert video with its sound or audio alone. Use `end` for AT to append to the chosen track |
-| `split`, `join`, `mute`, `remove` | `TRACK FRAME` | Select a clip by position and apply the edit |
+| `split`, `join`, `mute`, `rotate`, `detach`, `remove` | `TRACK FRAME` | Select a clip by position and apply the edit |
 | `ripple-delete` | `TRACK FRAME` | Remove a clip and shift later clips on the same track by its duration |
 | `move` | `TRACK FRAME DEST START` | Set the destination track and new start |
 | `trim` | `TRACK FRAME SKIP LENGTH` | Drop SKIP frames at the beginning and keep LENGTH. The start advances by SKIP |
