@@ -29,6 +29,10 @@ Native layers require IOSurface-backed, video-range NV12. Unsupported frames ret
 
 ## Measure playback on a stacked project
 
+[P5.7](p57.md) prepares a picture at playback start and can look ahead across contiguous cuts in the same source or a rewind to frame zero. This applies to high-rate UHD layers in projects with at least eight tracks. In mixed mode, pairs of software layers with matching dimensions can reuse one temporary upload buffer. The second group waits for the first transfer to finish.
+
+Run `scripts/p57.sh "$VIDEO_SAMPLE"` for three short comparisons with four native and four software layers on each build. The original P5.6 runner still uses a software-only P5.5 baseline.
+
 The [P5.5 report](p55.md) compares eight-track 4K60 traces and includes an interval chart for the two 30-second timelines. For playback with at least eight project tracks and a source at or above 3840 × 2160 pixels and 50 FPS, the compositor waits for the preceding plane copies before requesting another batch. This allows workers to reuse their mapped upload buffers. A slow transfer can delay the next batch. Paused seeks and transient scrubs do not take this wait.
 
 The [P5.2 report](p52.md) explains the timings and memory budgets. These opt-in commands write CSV to standard output. Use a stack with every lane visible throughout the measurement.

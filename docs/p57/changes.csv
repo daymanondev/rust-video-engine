@@ -1,0 +1,4 @@
+pair,tracks,native_tracks,cpu_reduction_pct,rss_reduction_pct,footprint_reduction_pct,fps_change,skipped_change
+1,8,4,4.796647,6.102897,3.549926,0.030433,0
+2,8,4,4.249296,1.697955,0.754665,-0.004298,0
+3,8,4,4.359313,4.082077,3.886813,0.740487,-11
