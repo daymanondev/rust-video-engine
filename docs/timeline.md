@@ -120,6 +120,16 @@ When zoomed in, pan horizontally with a trackpad swipe, **Shift+Scroll**, or by 
 
 Dragging a clip's center now draws a live target outline. A gold outline marks a valid placement, while red marks an overlap that will be rejected on release. Magnetic **Snap** starts enabled and pulls moving or trimmed edges within 8 pixels of the playhead, timeline boundaries, or clip edges on any track. A teal vertical guide appears when locked onto a target. Press **N** or click the **Snap** button to toggle snapping, or hold **Option (Alt)** while dragging to bypass it temporarily.
 
+## Audio waveforms
+
+Each timeline clip displays its audio peak waveform directly inside its bar so you can spot speech, music beats and silent gaps while splitting, trimming or lining up cuts.
+
+- Waveforms are decoded on a single background thread at 48 kHz using a multi-resolution peak pyramid (256-sample base blocks, absolute max across stereo channels so opposite-phase signals never cancel). Playback, scrubbing and frame presentation stay responsive while peaks load progressively.
+- Each unique source file is cached once across the session (up to 32 MiB). Splitting, trimming, moving, undoing and redoing reuse the cached peaks immediately without re-decoding.
+- Zooming in queries finer levels of the pyramid down to sub-frame precision. Clip labels sit in a header strip above the waveform trough for projects with up to eight tracks; larger timelines switch to a compact overlay layout.
+- Bar heights scale with clip gain (using square-root perceptual scaling). Audio-only clips render in bright mint-teal, video clips with audio in ice-white, muted clips in dimmed gray, and zero-gain clips show only the baseline.
+- `timeline poster` decodes waveforms synchronously so exported preview PNGs match the editor window.
+
 ## Undo and redo
 
 Click **Undo** or press **Command+Z**. Use **Redo** or **Command+Shift+Z** to reapply the change. The same shortcuts work with Control in place of Command. A dimmed button means there is no step available in that direction.
