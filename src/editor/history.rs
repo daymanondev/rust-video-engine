@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rust_video_engine::{
     audio::{EXPORT_RATE, timeline::TimelineMix},
-    timeline::{Clip, Edit, Project},
+    timeline::{Clip, Edit, Project, agent::Patch},
 };
 use std::collections::VecDeque;
 
@@ -21,6 +21,7 @@ pub(super) enum Change {
     Add(Clip),
     DetachAudio,
     Duck { reduction_db: f32 },
+    Patch(Box<Patch>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +111,13 @@ impl History {
             }
             Change::Duck { reduction_db } => {
                 draft.duck_clip(before.lane, before.frame, reduction_db)?;
+            }
+            Change::Patch(patch) => {
+                let outcome = project.apply_patch(&patch)?;
+                if let Some((lane, frame)) = outcome.focus {
+                    after = Position { lane, frame };
+                }
+                draft = outcome.project;
             }
         }
         Ok(self.record(project, before, after, draft))
@@ -384,6 +392,49 @@ mod tests {
         assert_eq!(h.restore(&mut p, Redo), Some(detached_pos));
         assert_eq!(p.tracks[0][0].gain, 0.);
         assert!(p.tracks[1][0].audio_only);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_operation_agent_patch_is_one_undo_step() -> Result<()> {
+        use rust_video_engine::timeline::agent::Operation;
+        let mut p = fixture();
+        let original = p.clone();
+        let mut h = History::new(&p);
+        let patch = Patch {
+            base_revision: p.revision(),
+            assets: Default::default(),
+            operations: vec![
+                Operation::Split {
+                    clip_id: "c1".into(),
+                    at: 15,
+                    right_id: Some("right".into()),
+                },
+                Operation::Rotate {
+                    clip_id: "right".into(),
+                    quarter_turns: Some(1),
+                },
+                Operation::AddCaption {
+                    id: None,
+                    at: 0,
+                    length: 15,
+                    text: "Agent cue".into(),
+                },
+            ],
+        };
+        let after = h
+            .apply(&mut p, HERE, Change::Patch(Box::new(patch)))?
+            .expect("expected applied patch");
+        let patched = p.clone();
+        assert_eq!(p.tracks[0].len(), 2);
+        assert_eq!(p.tracks[0][1].turn, 1);
+        assert_eq!(p.captions.len(), 1);
+        assert_eq!(after.frame, 15);
+
+        assert_eq!(h.restore(&mut p, Undo), Some(HERE));
+        assert_eq!(p, original);
+        assert_eq!(h.restore(&mut p, Redo), Some(after));
+        assert_eq!(p, patched);
         Ok(())
     }
 }

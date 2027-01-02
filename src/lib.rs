@@ -19,6 +19,7 @@ pub mod cache;
 pub mod decode;
 pub mod exact;
 pub mod gpu;
+pub mod mcp;
 pub mod proxy;
 mod spill;
 pub mod surface;

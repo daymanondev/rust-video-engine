@@ -13,18 +13,79 @@ fn lane(text: &str) -> Result<usize> {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    if let [cmd] = args
-        && cmd == "clear-proxies"
-    {
-        let removed = rust_video_engine::proxy::clear_cache()?;
-        println!("Removed {removed} cached proxy file(s)");
-        return Ok(());
+    if let [cmd] = args {
+        if cmd == "clear-proxies" {
+            let removed = rust_video_engine::proxy::clear_cache()?;
+            println!("Removed {removed} cached proxy file(s)");
+            return Ok(());
+        }
+        if cmd == "mcp" {
+            return rust_video_engine::mcp::serve_stdio();
+        }
     }
     let [cmd, file, rest @ ..] = args else {
         bail!("Expected timeline COMMAND PROJECT.rvt [arguments]")
     };
     let path = Path::new(file);
     match (cmd.as_str(), rest) {
+        ("inspect", []) => {
+            let p = Project::open_allowing_missing(path)?;
+            println!("{}", serde_json::to_string_pretty(&p.inspect())?);
+            return Ok(());
+        }
+        ("propose", [patch_file]) => {
+            let patch =
+                rust_video_engine::timeline::agent::Patch::load_file(Path::new(patch_file))?;
+            let summary = rust_video_engine::timeline::agent::propose_edits(
+                path,
+                &patch,
+                None,
+                None,
+                &[],
+                None,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            return Ok(());
+        }
+        ("propose", [patch_file, preview_rvt]) => {
+            let patch =
+                rust_video_engine::timeline::agent::Patch::load_file(Path::new(patch_file))?;
+            let summary = rust_video_engine::timeline::agent::propose_edits(
+                path,
+                &patch,
+                Some(Path::new(preview_rvt)),
+                None,
+                &[],
+                None,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            return Ok(());
+        }
+        ("patch", [patch_file]) => {
+            let patch =
+                rust_video_engine::timeline::agent::Patch::load_file(Path::new(patch_file))?;
+            let summary =
+                rust_video_engine::timeline::agent::apply_edits_to_disk(path, &patch, None, false)?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            return Ok(());
+        }
+        ("patch", [patch_file, out]) => {
+            let patch =
+                rust_video_engine::timeline::agent::Patch::load_file(Path::new(patch_file))?;
+            let (output_path, in_place) = if out == "--in-place" {
+                (None, true)
+            } else {
+                (Some(Path::new(out)), false)
+            };
+            let summary = rust_video_engine::timeline::agent::apply_edits_to_disk(
+                path,
+                &patch,
+                output_path,
+                in_place,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            return Ok(());
+        }
         ("recover", []) => return Project::recover(path),
         ("relink", [target, replacement]) => {
             let mut p = Project::open_allowing_missing(path)?;
@@ -126,6 +187,16 @@ pub fn run(args: &[String]) -> Result<()> {
             _ => bail!("Expected on or off"),
         },
         ("wav", [out]) => return TimelineMix::open(&p, EXPORT_RATE)?.export(Path::new(out)),
+        ("sample-wav", [start, end, out]) => {
+            let artifact = rust_video_engine::timeline::agent::render_audio_sample_wav(
+                &p,
+                start.parse()?,
+                end.parse()?,
+                Path::new(out),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&artifact)?);
+            return Ok(());
+        }
         ("frame" | "poster", [frame, out]) => {
             return snapshot(&p, frame.parse()?, Path::new(out), cmd == "poster");
         }
@@ -213,7 +284,7 @@ pub fn run(args: &[String]) -> Result<()> {
             p.edit(lane(track)?, frame.parse()?, edit)?;
         }
         _ => bail!(
-            "Expected new, demo, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, duck, unduck, envelope, levels, srt-import, srt-export, caption-add, caption-edit, caption-retime, caption-remove, captions, recover, relink, proxy, clear-proxies, frame, poster, wav, mp4, show, scrub or bench"
+            "Expected new, demo, inspect, propose, patch, mcp, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, duck, unduck, envelope, levels, srt-import, srt-export, caption-add, caption-edit, caption-retime, caption-remove, captions, recover, relink, proxy, clear-proxies, frame, poster, wav, sample-wav, mp4, show, scrub or bench"
         ),
     }
     p.save(path, true)

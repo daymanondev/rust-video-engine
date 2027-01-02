@@ -108,6 +108,7 @@ pub fn export(
         ])
         .arg(movie.path())
         .stdin(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(File::create(&errors)?)
         .spawn()
         .context("Cannot start FFmpeg. Install ffmpeg with VideoToolbox support")?;

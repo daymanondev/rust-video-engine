@@ -530,7 +530,7 @@ impl Project {
         self.tracks.iter().flatten().any(|c| !c.path.is_file())
     }
 
-    fn verify_clip_media(&self, clip: &Clip) -> Result<()> {
+    pub(crate) fn verify_clip_media(&self, clip: &Clip) -> Result<()> {
         ensure!(
             clip.path.is_file(),
             "Missing media: {}",
@@ -634,7 +634,7 @@ impl Project {
         Ok(())
     }
 
-    fn find_detach_lane(&self, lane: usize, at: u32, end: u32) -> Option<usize> {
+    pub(crate) fn find_detach_lane(&self, lane: usize, at: u32, end: u32) -> Option<usize> {
         ((lane + 1)..self.tracks.len())
             .find(|&t| {
                 let track = &self.tracks[t];
@@ -1451,6 +1451,7 @@ mod tests {
         Ok(())
     }
 }
+pub mod agent;
 pub mod caption_overlay;
 pub mod mp4;
 pub mod srt;

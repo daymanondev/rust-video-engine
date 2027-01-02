@@ -10,6 +10,7 @@ use std::path::Path;
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd] if cmd == "mcp" => rust_video_engine::mcp::serve_stdio(),
         [cmd, rest @ ..] if cmd == "timeline" => timeline_cli::run(rest),
         [cmd, file, out] if cmd == "extract" => {
             export(Path::new(file), None, Path::new(out), [1., 0.])
@@ -81,7 +82,7 @@ fn main() -> Result<()> {
             bench::stream(Path::new(file), first.parse()?, n.parse()?, turn.parse()?)
         }
         _ => bail!(
-            "Usage: rust-video-engine timeline ...  or  extract INPUT OUT.wav  or  mix INPUT BED OUT.wav [SOURCE_GAIN BED_GAIN]  or  regions INPUT OUT_DIR MODE  or  play|avsync INPUT [BED]  or  smoke|pace|gpu|prepare|prepare-compact INPUT  or  bench|verify|interaction|surfaces INPUT OUT_DIR  or  stream INPUT FIRST COUNT QUARTER_TURNS"
+            "Usage: rust-video-engine mcp  or  timeline ...  or  extract INPUT OUT.wav  or  mix INPUT BED OUT.wav [SOURCE_GAIN BED_GAIN]  or  regions INPUT OUT_DIR MODE  or  play|avsync INPUT [BED]  or  smoke|pace|gpu|prepare|prepare-compact INPUT  or  bench|verify|interaction|surfaces INPUT OUT_DIR  or  stream INPUT FIRST COUNT QUARTER_TURNS"
         ),
     }
 }

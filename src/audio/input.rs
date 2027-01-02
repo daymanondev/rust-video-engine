@@ -71,7 +71,7 @@ pub(super) fn load(path: &Path, rate: u32, limit: usize) -> Result<Vec<Stereo>> 
 
 /// Emit borrowed, project-aligned chunks. The sink can stop decoding by
 /// returning an error. No FFmpeg buffer or pointer crosses the thread boundary.
-pub(super) fn decode(
+pub(crate) fn decode(
     path: &Path,
     rate: u32,
     limit: usize,

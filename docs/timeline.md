@@ -107,7 +107,7 @@ Click a clip to select its track and set the playhead. Drag the center of the cl
 | E or Export | Export the current timeline to MP4. Press Escape to cancel |
 | Escape or close | Exit. When there are unsaved edits, close again to discard them |
 
-Drop a supported video to add it at the playhead on a new track. A new video initially covers the canvas. Adjust opacity or press G to see earlier tracks. Dropping a standalone WAV, MP3, M4A, FLAC or AAC adds an audio-only clip through the end of the timeline with 20% gain. Dropping a `.srt` subtitle file imports its cues (as one undo step) and opens the captions sidebar. Save before dropping another project. Opening a different project starts a new history.
+Drop a supported video to add it at the playhead on a new track. A new video initially covers the canvas. Adjust opacity or press G to see earlier tracks. Dropping a standalone WAV, MP3, M4A, FLAC or AAC adds an audio-only clip through the end of the timeline with 20% gain. Dropping a `.srt` subtitle file imports its cues (as one undo step) and opens the captions sidebar. Dropping a revision-checked `.json` [agent patch](#agent-patches-and-local-mcp-server) validates and applies the entire batch as one undo step (opening the captions sidebar if captions changed). Save before dropping another project. Opening a different project starts a new history.
 
 ## Trim and ripple delete
 
@@ -169,6 +169,15 @@ Projects store optional UTF-8 caption cues (`[at, at + length)` half-open frame 
 - **Shared Unicode burn-in.** Live preview, ruler scrubbing, `timeline frame`, `timeline poster` and `timeline mp4` all render captions through the same CoreText + CoreGraphics + Metal overlay with automatic font fallback (including Vietnamese NFC/NFD diacritics, CJK and emoji), word/character wrapping, rounded translucent pills and outlined glyphs sized proportionally to the video canvas.
 - **SRT import and export.** Importing `.srt` handles UTF-8 BOM, CRLF/LF line endings, comma or dot millisecond separators, optional trailing position tags, multi-line cues, exact rational frame conversion and deterministic overlap resolution (same-start cues merge; staggered overlaps hand off cleanly). Deleting caption text never alters video clips; cutting video remains a separate command.
 
+## Agent patches and local MCP server
+
+External scripts and local AI agents can inspect a project, preview proposed edits with thumbnails and listening WAV samples, and apply revision-checked batch edits without modifying the active `.rvt` file by default:
+
+- **Deterministic revisions and IDs.** `timeline inspect PROJECT.rvt` outputs JSON containing a SHA-256 `revision` token (`rev_...`), canvas and rate metadata, assets (`a1`, `a2`, ...), tracks and clips (`c1`, `c2`, ...), caption cues (`cap1`, `cap2`, ...), and any missing media paths.
+- **Transactional batch patches.** A JSON patch specifies `{ "baseRevision": "rev_...", "assets": { ... }, "operations": [ ... ] }` (up to 256 operations, 1 MiB limit). Supported operations include `split`, `join`, `trim`, `setClipRange`, `remove`, `rippleDelete`, `moveClip`, `rotate`, `setLevels`, `setMute`, `setRect`, `arrangeGrid`, `addClip`, `addMusic`, `replaceAudio`, `detachAudio`, `duckMusic`, `unduckMusic`, `setEnvelopePoint`, `addCaption`, `editCaption`, `retimeCaption`, `removeCaption`, `clearCaptions`, `importSrt`, `setCaptionsVisible`, and `relinkMedia`. Custom IDs (`id`, `rightId`, `audioId`) allow later operations in the same batch to target newly created clips or cues. Stale `baseRevision` values or any invalid operation reject the whole batch cleanly.
+- **Non-clobbering outputs.** `timeline patch PROJECT.rvt PATCH.json` writes a new `<stem>-edited.rvt` file by default (pass an unused output `.rvt` path or `--in-place` to overwrite atomically). Dropping a `.json` patch onto the editor window applies the entire multi-operation batch as a single undoable step (`Command+Z` reverts all operations at once).
+- **Local MCP server over stdio.** Run `rust-video-engine mcp` (or `rust-video-engine timeline mcp`) to expose seven JSON-RPC 2.0 MCP tools over stdio (newline-delimited framing, with `Content-Length` compatibility): `inspect_project`, `read_transcript`, `render_thumbnail`, `render_audio_sample`, `propose_edits`, `apply_edits`, and `export_mp4`. `propose_edits` refuses to overwrite the active project file and can generate preview `.rvt`, `.png` thumbnail, and stereo 48 kHz `.wav` listening sample artifacts before approval.
+
 ## Undo and redo
 
 Click **Undo** or press **Command+Z**. Use **Redo** or **Command+Shift+Z** to reapply the change. The same shortcuts work with Control in place of Command. A dimmed button means there is no step available in that direction.
@@ -215,6 +224,10 @@ Run `timeline COMMAND PROJECT.rvt` followed by the arguments below. Tracks start
 | --- | --- | --- |
 | `new` | `VIDEO` | Use the source frame rate, size and entire first clip |
 | `demo` | `VIDEO COUNT grid` or `VIDEO COUNT stack` | Create staggered 300-frame clips with equal gains |
+| `inspect` | None | Print JSON snapshot with revision token, stable IDs and missing media |
+| `propose` | `PATCH.json [PREVIEW.rvt]` | Validate a revision-checked batch patch without modifying the source project |
+| `patch` | `PATCH.json [OUT.rvt or --in-place]` | Apply a revision-checked batch patch (writes a new `<stem>-edited.rvt` by default) |
+| `mcp` | None | Run the local MCP JSON-RPC 2.0 server over stdio (no project argument) |
 | `preview`, `show` | None | Open the editor or print the saved JSON |
 | `add`, `audio` | `FILE TRACK AT SOURCE LENGTH` | Insert video with its sound or audio alone. Use `end` for AT to append to the chosen track |
 | `split`, `join`, `mute`, `rotate`, `detach`, `remove` | `TRACK FRAME` | Select a clip by position and apply the edit |
@@ -238,6 +251,7 @@ Run `timeline COMMAND PROJECT.rvt` followed by the arguments below. Tracks start
 | `clear-proxies` | None | Remove cached automatic proxy files (no project argument) |
 | `frame`, `poster` | `FRAME OUTPUT.png` | Export a full-canvas composite or a 1000 × 820 editor preview |
 | `wav` | `OUTPUT.wav` | Export a stereo 48 kHz PCM16 mix |
+| `sample-wav` | `START_FRAME END_FRAME OUTPUT.wav` | Export a short listening sample (`<= 60 s`) as stereo 48 kHz PCM16 WAV |
 | `mp4` | `OUTPUT.mp4` | Export the full timeline with H.264 video and AAC audio |
 | `scrub` | None | Measure preview requests, a rapid burst and exact release on a stacked demo |
 | `bench`, `smoke` | None | Collect offscreen or silent window metrics on a [benchmark project](p5.md) |

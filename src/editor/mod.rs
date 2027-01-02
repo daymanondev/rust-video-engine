@@ -1814,6 +1814,39 @@ impl Editor {
         self.pause();
         if path
             .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            self.commit_caption_edit()?;
+            let patch = rust_video_engine::timeline::agent::Patch::load_file(path)?;
+            let ops = patch.operations.len();
+            let had_captions = self.project.captions.clone();
+            let pos = Position {
+                lane: self.lane,
+                frame: self.frame,
+            };
+            if let Some(next) =
+                self.history
+                    .apply(&mut self.project, pos, Change::Patch(Box::new(patch)))?
+            {
+                if !self.smoke
+                    && !self.project.captions.is_empty()
+                    && self.project.captions != had_captions
+                {
+                    self.captions_open = true;
+                    self.captions_scroll = 0.0;
+                }
+                self.changed(
+                    next,
+                    &format!(
+                        "Applied agent patch ({ops} op{})",
+                        if ops == 1 { "" } else { "s" }
+                    ),
+                );
+            }
+            return Ok(());
+        }
+        if path
+            .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
         {
             self.commit_caption_edit()?;

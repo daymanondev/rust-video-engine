@@ -265,6 +265,36 @@ impl TimelineMix {
         }
         writer.finish()
     }
+
+    /// Export a half-open timeline frame range `[start_frame, end_frame)` as stereo PCM16 WAV.
+    pub fn export_frames(
+        &self,
+        project: &Project,
+        start_frame: u32,
+        end_frame: u32,
+        path: &Path,
+    ) -> Result<usize> {
+        let info = project.info();
+        ensure!(
+            start_frame < end_frame && end_frame <= info.frames,
+            "Audio sample frame range outside project"
+        );
+        let from = sample_at(start_frame, info, self.rate);
+        let to = sample_at(end_frame, info, self.rate);
+        ensure!(to > from, "Audio sample range is shorter than one sample");
+        let count = to - from;
+        let mut writer = Writer::new(path, self.rate, count, [1., 1.])?;
+        let mut block = vec![0f32; 16384];
+        for pos in (from..to).step_by(8192) {
+            let block = &mut block[..2 * (to - pos).min(8192)];
+            self.render(pos, block);
+            for pair in block.chunks_exact(2) {
+                writer.write([pair[0], pair[1]])?;
+            }
+        }
+        writer.finish()?;
+        Ok(count)
+    }
 }
 
 #[cfg(test)]

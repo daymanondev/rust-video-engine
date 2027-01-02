@@ -1,5 +1,5 @@
 //! Streaming playback and project-aligned WAV export.
-mod input;
+pub(crate) mod input;
 mod spool;
 mod wav;
 pub use wav::export_wav;
