@@ -1,6 +1,8 @@
 mod diagnostics;
 mod export;
+mod history;
 pub use diagnostics::stages;
+use history::{Change, Direction, History, Position};
 mod panel;
 mod replay;
 use diagnostics::{Mode, Trace};
@@ -22,7 +24,7 @@ use winit::{
     dpi::LogicalSize,
     event::{ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    keyboard::{KeyCode, PhysicalKey},
+    keyboard::{KeyCode, ModifiersState, PhysicalKey},
     window::{Window, WindowId},
 };
 
@@ -50,7 +52,8 @@ struct Editor {
     sample_after: Instant,
     drag: Option<(usize, u32, u32)>,
     export: Option<export::Job>,
-    dirty: bool,
+    history: History,
+    modifiers: ModifiersState,
     smoke: bool,
     mode: Mode,
     trace: Trace,
@@ -117,6 +120,7 @@ impl Editor {
             config,
             video,
             panel,
+            history: History::new(&project),
             project,
             path: path.to_owned(),
             audio: None,
@@ -134,7 +138,7 @@ impl Editor {
             sample_after: Instant::now(),
             drag: None,
             export: None,
-            dirty: false,
+            modifiers: ModifiersState::empty(),
             smoke,
             times: vec![],
         })
@@ -457,19 +461,55 @@ impl Editor {
         Ok(())
     }
 
-    fn changed(&mut self) {
+    fn changed(&mut self, position: Position, action: &str) {
+        self.pause();
         self.audio = None;
         self.prepared = None;
-        self.dirty = true;
-        self.note = "Unsaved changes     |     S  Save     |     X  Split     |     J  Join     |     I / O  Trim     |     Drag to move".into();
-        self.frame = self.frame.min(self.project.info().frames - 1);
-        self.window
-            .set_title("Rust Video Engine | Timeline | Unsaved");
+        self.replay = None;
+        self.scrub = None;
+        self.drag = None;
+        self.lane = position.lane;
+        self.frame = position.frame;
+        let state = if self.history.dirty(&self.project) {
+            self.window
+                .set_title("Rust Video Engine | Timeline | Unsaved");
+            "Unsaved changes     |     S  Save"
+        } else {
+            self.window.set_title("Rust Video Engine | Timeline");
+            "Matches saved project"
+        };
+        self.note =
+            format!("{action}     |     {state}     |     Cmd+Z  Undo     |     Cmd+Shift+Z  Redo");
+    }
+    fn change(&mut self, change: Change) -> Result<()> {
+        let position = Position {
+            lane: self.lane,
+            frame: self.frame,
+        };
+        if let Some(next) = self.history.apply(&mut self.project, position, change)? {
+            self.changed(next, "Edited");
+        }
+        Ok(())
     }
     fn edit(&mut self, op: Edit) -> Result<()> {
-        self.project.edit(self.lane, self.frame, op)?;
-        self.changed();
-        Ok(())
+        self.change(Change::Clip(op))
+    }
+    fn restore(&mut self, direction: Direction) {
+        if let Some(position) = self.history.restore(&mut self.project, direction) {
+            self.changed(
+                position,
+                match direction {
+                    Direction::Undo => "Undone",
+                    Direction::Redo => "Redone",
+                },
+            );
+        } else {
+            self.note = match direction {
+                Direction::Undo => "Nothing to undo",
+                Direction::Redo => "Nothing to redo",
+            }
+            .into();
+        }
     }
     fn action(&mut self, index: usize) -> Result<()> {
         if index == 0 {
@@ -486,7 +526,7 @@ impl Editor {
         }
         if index == 7 {
             self.project.save(&self.path, true)?;
-            self.dirty = false;
+            self.history.mark_saved(&self.project);
             self.window.set_title("Rust Video Engine | Timeline");
             self.note = "Saved     |     Space  Play / pause     |     X  Split     |     J  Join     |     G  Grid".into();
             return Ok(());
@@ -557,17 +597,12 @@ impl Editor {
             {
                 let pos = frame.saturating_sub(grab - at);
                 let dest = lane.min(self.project.tracks.len() - 1);
-                self.project.edit(
-                    from,
-                    grab,
-                    Edit::Move {
-                        lane: dest,
-                        at: pos,
-                    },
-                )?;
-                self.lane = dest;
-                self.frame = pos;
-                self.changed();
+                self.lane = from;
+                self.frame = grab;
+                self.edit(Edit::Move {
+                    lane: dest,
+                    at: pos,
+                })?;
             }
         } else if y < top {
             return self.toggle();
@@ -605,16 +640,7 @@ impl Editor {
             ArrowUp => self.lane = self.lane.saturating_sub(1),
             ArrowDown => self.lane = (self.lane + 1).min(self.project.tracks.len() - 1),
             Backspace => self.action(6)?,
-            KeyG => {
-                let n = self.project.tracks.len();
-                for (i, t) in self.project.tracks.iter_mut().enumerate() {
-                    for c in t.iter_mut().filter(|c| !c.audio_only) {
-                        c.rect = Project::grid_rect(n, i);
-                        c.opacity = 1.;
-                    }
-                }
-                self.changed();
-            }
+            KeyG => self.change(Change::Grid)?,
             Minus | Equal | BracketLeft | BracketRight => {
                 let c = self
                     .project
@@ -640,10 +666,15 @@ impl Editor {
     fn drop_media(&mut self, path: &Path) -> Result<()> {
         self.pause();
         if path.extension().is_some_and(|e| e == "rvt") {
-            ensure!(!self.dirty, "Save current project before switching");
+            ensure!(
+                !self.history.dirty(&self.project),
+                "Save current project before switching"
+            );
             let project = Project::open(path)?;
             self.replay = None;
             self.video = timeline_video(self.video.gpu.for_input(project.info()))?;
+            self.history = History::new(&project);
+            self.drag = None;
             self.project = project;
             self.path = path.to_owned();
             self.frame = 0;
@@ -653,7 +684,7 @@ impl Editor {
             self.note = HELP.into();
             return Ok(());
         }
-        let mut clip = match Project::from_video(path) {
+        let clip = match Project::from_video(path) {
             Ok(mut p) => p.tracks[0].remove(0),
             Err(_)
                 if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
@@ -677,15 +708,7 @@ impl Editor {
             }
             Err(e) => return Err(e),
         };
-        clip.at = self.frame;
-        let lane = self.project.tracks.len();
-        let mut draft = self.project.clone();
-        draft.add(lane, clip)?;
-        rust_video_engine::audio::timeline::TimelineMix::open(&draft, 48000)?;
-        self.project = draft;
-        self.lane = lane;
-        self.changed();
-        Ok(())
+        self.change(Change::Add(clip))
     }
 }
 
@@ -741,7 +764,7 @@ impl ApplicationHandler for App {
                     e.window.request_redraw();
                     return;
                 }
-                if e.dirty && !self.confirming {
+                if e.history.dirty(&e.project) && !self.confirming {
                     e.pause();
                     e.note = "Unsaved changes     |     Press S to save or close again to discard"
                         .into();
@@ -777,14 +800,22 @@ impl ApplicationHandler for App {
                 }
                 return;
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                e.modifiers = modifiers.state();
+                return;
+            }
+            WindowEvent::Focused(false) => {
+                e.modifiers = ModifiersState::empty();
+                e.drag = None;
+                if e.scrub.take().is_none() {
+                    return;
+                }
+                Ok(())
+            }
             _ if e.smoke || e.export.is_some() => return,
             WindowEvent::CursorMoved { position, .. } => {
                 e.mouse = position.to_logical::<f32>(e.window.scale_factor()).into();
                 return;
-            }
-            WindowEvent::Focused(false) if e.scrub.is_some() => {
-                e.scrub = None;
-                Ok(())
             }
             WindowEvent::MouseInput {
                 state,
@@ -807,7 +838,12 @@ impl ApplicationHandler for App {
                     return;
                 }
                 e.scrub = None;
-                e.key(key)
+                if let Some(direction) = history::shortcut(key, e.modifiers) {
+                    e.restore(direction);
+                    Ok(())
+                } else {
+                    e.key(key)
+                }
             }
             WindowEvent::DroppedFile(path) => {
                 e.scrub = None;
