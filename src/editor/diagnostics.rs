@@ -69,7 +69,6 @@ pub(super) struct Trace {
     cycles: usize,
     seek: Option<(Instant, Instant, Instant, u64)>,
     direct: usize,
-    prepacked: usize,
     uploads: usize,
 }
 
@@ -96,7 +95,6 @@ impl Trace {
         i.decode += stats.decode;
         i.upload += stats.upload;
         self.direct += stats.direct;
-        self.prepacked += stats.prepacked;
         self.uploads += count;
     }
 
@@ -134,7 +132,6 @@ impl Trace {
     }
 
     pub fn print(&self) {
-        eprintln!("Prepacked uploads={}", self.prepacked);
         eprintln!("Direct uploads={} total={}", self.direct, self.uploads);
         println!(
             "frame,skipped,lanes,attempts,gap_ms,wake_ms,prepare_ms,decode_max_ms,upload_max_ms,other_ms,acquire_ms,video_ms,panel_ms,present_ms,late_ms"

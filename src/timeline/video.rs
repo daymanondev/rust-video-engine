@@ -22,7 +22,6 @@ pub struct Stats {
     pub upload: Duration,
     pub hits: u64,
     pub direct: usize,
-    pub prepacked: usize,
     pub resident: usize,
     pub scratch: usize,
 }
@@ -36,7 +35,7 @@ enum Request {
     Picture {
         frame: u32,
         measure: bool,
-        remaining: u32,
+        playing: bool,
     },
     Remember(u32),
     CatchUp(u32),
@@ -128,60 +127,8 @@ impl Replay {
     }
 }
 
-// Each lane owns one staging buffer. It is either mapped here, in a reply,
-// in flight on Metal or back in the free queue, never in two places.
-#[derive(Default)]
-struct Lookahead {
-    packed: Option<(u32, Staging)>,
-    decode: Duration,
-    upload: Duration,
-}
-
-fn available(free: &mpsc::Receiver<Staging>, device: &Device, poll: bool) -> Option<Staging> {
-    free.try_recv().ok().or_else(|| {
-        if poll {
-            // A copy may have finished during decode. Never block on a mapping.
-            let _ = device.poll(PollType::Poll);
-            free.try_recv().ok()
-        } else {
-            None
-        }
-    })
-}
-
-impl Lookahead {
-    fn prime(&mut self, decoder: &mut CachedDecoder, frame: u32, measure: bool) -> bool {
-        let start = measure.then(Instant::now);
-        let ready = decoder.prime(frame);
-        if let Some(t) = start {
-            self.decode += t.elapsed();
-        }
-        ready
-    }
-
-    fn pack(
-        &mut self,
-        decoder: &mut CachedDecoder,
-        frame: u32,
-        buffer: Staging,
-        measure: bool,
-    ) -> Result<(), Staging> {
-        let start = measure.then(Instant::now);
-        // Only consume a successful software prime. A speculative error
-        // leaves the next explicit request responsible for a checked read.
-        let Ok(f) = decoder.timeline_frame(frame) else {
-            return Err(buffer);
-        };
-        buffer.write(&f);
-        self.packed = Some((frame, buffer));
-        if let Some(t) = start {
-            self.upload = t.elapsed();
-        }
-        Ok(())
-    }
-}
-
 struct Layer {
+    high_rate: bool,
     recycle: mpsc::Sender<Staging>,
     path: PathBuf,
     gpu: Gpu,
@@ -199,7 +146,6 @@ impl Layer {
         let source = path.to_owned();
         let reuse_uploads = cancel.is_none();
         let device = gpu.device.clone();
-        let unused = recycle.clone();
         thread::Builder::new()
             .name("timeline-video".into())
             .spawn(move || {
@@ -215,7 +161,7 @@ impl Layer {
                     && info.fps() >= 50.
                     && info.width * info.height >= 3840 * 2160
                     && lanes >= 8;
-                if init.send(Ok(info)).is_err() {
+                if init.send(Ok((info, high_rate))).is_err() {
                     return;
                 }
                 let Ok(upload) = work.recv() else {
@@ -228,10 +174,10 @@ impl Layer {
                     CachedDecoder::timeline(decoder, lanes)
                 };
                 let mut replay = Replay::default();
-                let mut ahead = Lookahead::default();
+                let mut ahead_time = Duration::ZERO;
                 let mut pending = None;
                 while let Some(request) = pending.take().or_else(|| replay.next(&frames)) {
-                    let (frame, measure, remaining) = match request {
+                    let (frame, measure, playing) = match request {
                         Request::Forget => {
                             replay = Replay::default();
                             continue;
@@ -247,31 +193,30 @@ impl Layer {
                         Request::Picture {
                             frame,
                             measure,
-                            remaining,
-                        } => (frame, measure, remaining),
+                            playing,
+                        } => (frame, measure, playing),
                     };
                     replay.activate(frame, &mut decoder);
                     let start = if measure { Some(Instant::now()) } else { None };
                     let result = (|| -> Result<Reply> {
-                        let queued = ahead.packed.take();
-                        let prepacked =
-                            usize::from(queued.as_ref().is_some_and(|(at, _)| *at == frame));
-                        let (staged, decoded) = match queued {
-                            Some((at, buffer)) if at == frame => (Some(buffer), start),
-                            other => {
-                                let f = decoder.timeline_frame(frame)?;
-                                let decoded = start.map(|_| Instant::now());
-                                let staged = other.map(|(_, b)| b).or_else(|| {
-                                    available(&free, &device, high_rate && remaining > 0)
-                                });
-                                if let Some(buffer) = &staged {
-                                    buffer.write(&f);
-                                } else {
-                                    upload.write(&f);
-                                }
-                                (staged, decoded)
+                        let f = decoder.timeline_frame(frame)?;
+                        let decoded = start.map(|_| Instant::now());
+                        // A busy or oversized buffer uses the original path.
+                        // Never wait for a mapping or omit a picture.
+                        let staged = free.try_recv().ok().or_else(|| {
+                            // A GPU copy can complete while FFmpeg is decoding.
+                            if high_rate && playing {
+                                let _ = device.poll(PollType::Poll);
+                                free.try_recv().ok()
+                            } else {
+                                None
                             }
-                        };
+                        });
+                        if let Some(buffer) = &staged {
+                            buffer.write(&f);
+                        } else {
+                            upload.write(&f);
+                        }
                         let (decode, upload) = match (start, decoded) {
                             (Some(a), Some(b)) => (b - a, b.elapsed()),
                             _ => Default::default(),
@@ -282,42 +227,32 @@ impl Layer {
                             stats: Stats {
                                 // Charge speculative decode to the next request,
                                 // even when a seek makes that work redundant.
-                                decode: decode + ahead.decode,
-                                prepacked,
+                                decode: decode + ahead_time,
                                 direct,
-                                upload: upload + ahead.upload,
+                                upload,
                                 hits: decoder.hits + decoder.disk_hits,
                                 resident: decoder.resident_bytes(),
                                 scratch: decoder.disk_bytes(),
                             },
                         })
                     })();
-                    let predict = remaining > 0 && high_rate && result.is_ok();
+                    let ahead = playing && high_rate && result.is_ok();
                     if done.send(result).is_err() {
                         break;
                     }
-                    ahead = Lookahead::default();
-                    if predict
-                        && ahead.prime(&mut decoder, frame + 1, measure)
-                        && let Some(buffer) = available(&free, &device, true)
-                    {
-                        // The mapped buffer can hold N+1 while FFmpeg prepares
-                        // N+2. Only the compositor can commit it to a texture.
-                        if let Err(buffer) = ahead.pack(&mut decoder, frame + 1, buffer, measure) {
-                            let _ = unused.send(buffer);
-                        } else if remaining > 1 {
-                            match frames.try_recv() {
-                                Ok(r) => pending = Some(r),
-                                Err(mpsc::TryRecvError::Disconnected) => break,
-                                Err(mpsc::TryRecvError::Empty) => {
-                                    ahead.prime(&mut decoder, frame + 2, measure);
-                                }
-                            }
+                    ahead_time = Duration::ZERO;
+                    if ahead {
+                        // The frame barrier has released this worker. Only decode
+                        // here: uploading would overwrite the current picture.
+                        let start = measure.then(Instant::now);
+                        decoder.prime(frame + 1);
+                        if let Some(t) = start {
+                            ahead_time = t.elapsed();
                         }
                     }
                 }
             })?;
-        let info = metadata.recv()??;
+        let (info, high_rate) = metadata.recv()??;
         ensure!(
             info.width.max(info.height) <= gpu.device.limits().max_texture_dimension_2d,
             "Source exceeds texture limit"
@@ -330,6 +265,7 @@ impl Layer {
             .send(gpu.upload.clone())
             .map_err(|_| anyhow::anyhow!("Video worker exited"))?;
         Ok(Self {
+            high_rate,
             path: path.to_owned(),
             gpu,
             recycle,
@@ -341,6 +277,8 @@ impl Layer {
 
 pub struct Compositor {
     pub gpu: Gpu,
+    // Only the last batch of plane copies. Never store a draw or a UI submission.
+    transfer: Option<SubmissionIndex>,
     layers: Vec<Option<Layer>>,
     visible: Vec<(usize, [f32; 4], f32)>,
     lanes: usize,
@@ -358,6 +296,7 @@ impl Compositor {
     pub fn new(gpu: Gpu) -> Self {
         Self {
             gpu,
+            transfer: None,
             layers: vec![],
             visible: vec![],
             lanes: 0,
@@ -439,8 +378,8 @@ impl Compositor {
         self.prepare_frame(p, frame, false)
     }
 
-    /// During UHD playback a worker may pack the next frame and prime one
-    /// more in FFmpeg. Both slots reuse existing storage within this clip.
+    /// During playback a worker may decode one more sequential picture
+    /// after handing off the requested frame. No extra texture is allocated.
     pub fn prepare_playback(&mut self, p: &Project, frame: u32) -> Result<usize> {
         self.prepare_frame(p, frame, true)
     }
@@ -459,8 +398,16 @@ impl Compositor {
 
     fn dispatch(&mut self, p: &Project, frame: u32, playing: bool) -> Result<()> {
         self.visible.clear();
+        let previous = self.transfer.take();
         if self.cancel.is_none() && !self.layers.is_empty() {
-            self.gpu.device.poll(PollType::Poll)?;
+            // Before workers race for the same staging slots, retire only the
+            // previous UHD transfer. This leaves the later video and UI passes
+            // free to overlap decoding. Seeks and scrubs never wait here.
+            let poll = match previous {
+                Some(copy) if playing => PollType::WaitForSubmissionIndex(copy),
+                _ => PollType::Poll,
+            };
+            self.gpu.device.poll(poll)?;
         }
         let n = p.tracks.len();
         if self.lanes != n {
@@ -483,7 +430,7 @@ impl Compositor {
             slot.as_ref().unwrap().request.send(Request::Picture {
                 frame: clip.source_frame(frame),
                 measure: self.measure,
-                remaining: if playing { clip.end() - frame - 1 } else { 0 },
+                playing: playing && frame + 1 < clip.end(),
             })?;
             self.visible.push((lane, clip.rect, clip.opacity));
         }
@@ -492,6 +439,7 @@ impl Compositor {
     fn finish(&mut self) -> Result<usize> {
         let mut result = Ok(());
         let mut copies = None;
+        let mut high_rate = false;
         let mut buffers = Vec::new();
         self.stats = Stats::default();
         for &(lane, _, _) in &self.visible {
@@ -505,6 +453,7 @@ impl Compositor {
                 Ok(Reply { stats: s, staged }) => {
                     if let Some(buffer) = staged {
                         let layer = self.layers[lane].as_ref().unwrap();
+                        high_rate |= layer.high_rate;
                         let encoder = copies.get_or_insert_with(|| {
                             self.gpu.device.create_command_encoder(&Default::default())
                         });
@@ -514,7 +463,6 @@ impl Compositor {
                     self.stats.decode = self.stats.decode.max(s.decode);
                     self.stats.upload = self.stats.upload.max(s.upload);
                     self.stats.direct += s.direct;
-                    self.stats.prepacked += s.prepacked;
                     self.stats.hits += s.hits;
                     self.stats.resident += s.resident;
                     self.stats.scratch += s.scratch;
@@ -523,7 +471,8 @@ impl Compositor {
             }
         }
         if let Some(encoder) = copies {
-            self.gpu.upload.queue.submit([encoder.finish()]);
+            let copy = self.gpu.upload.queue.submit([encoder.finish()]);
+            self.transfer = high_rate.then_some(copy);
             for (buffer, sender) in buffers {
                 buffer.recycle(sender);
             }
@@ -584,7 +533,7 @@ mod tests {
     use super::*;
     use crate::gpu;
     #[test]
-    #[ignore = "Requires VIDEO_SAMPLE and Metal. Use an eight-lane UHD60 input for lookahead."]
+    #[ignore = "Requires VIDEO_SAMPLE and Metal. Use UHD60 to exercise staging reuse."]
     fn playback_matches_checked_reads_across_seeks_and_cuts() -> Result<()> {
         let source = std::env::var_os("VIDEO_SAMPLE").unwrap();
         let mut project = Project::demo(Path::new(&source), 8, 150, false)?;
@@ -601,9 +550,22 @@ mod tests {
         let mut reference = Compositor::new(Gpu::new(&gpu::instance(), info, None)?);
         let expected = reference.gpu.target(0);
         let reference_view = expected.create_view(&Default::default());
-        for frame in [0, 1, 2, 3, 5, 6, 41, 42, 8, 9, 72, 73, 74, 75, 76, 149, 0] {
-            assert_eq!(playback.prepare_playback(&project, frame)?, 8);
-            playback.draw(&view, project.size, true)?;
+        let frames = [0, 1, 2, 3, 5, 6, 41, 42, 8, 9, 72, 73, 74, 75, 76, 149, 0];
+        let uhd = info.fps() >= 50. && info.width * info.height == 3840 * 2160;
+        assert_eq!(playback.prepare_playback(&project, frames[0])?, 8);
+        for (i, &frame) in frames.iter().enumerate() {
+            // Dispatch the next upload while this draw may still be in flight.
+            // Reading back first would hide the staging reuse race.
+            playback.draw(&view, project.size, false)?;
+            if let Some(&next) = frames.get(i + 1) {
+                if uhd {
+                    assert!(playback.transfer.is_some());
+                }
+                assert_eq!(playback.prepare_playback(&project, next)?, 8);
+                if uhd {
+                    assert_eq!(playback.stats.direct, 0);
+                }
+            }
             assert_eq!(reference.prepare(&project, frame)?, 8);
             reference.draw(&reference_view, project.size, true)?;
             assert!(
@@ -626,7 +588,7 @@ mod tests {
             tx.send(Request::Picture {
                 frame: next,
                 measure: false,
-                remaining: 1,
+                playing: true,
             })?;
             let Some(Request::Picture { frame, .. }) = Replay::catch_up(&mut live, end, &rx) else {
                 panic!("Lost a playback request");
@@ -663,14 +625,14 @@ mod tests {
         tx.send(Request::Picture {
             frame: 10,
             measure: false,
-            remaining: 0,
+            playing: false,
         })?;
         assert!(matches!(
             replay.next(&rx),
             Some(Request::Picture {
                 frame: 10,
                 measure: false,
-                remaining: 0
+                playing: false
             })
         ));
         assert!(replay.continuing && !replay.ready);

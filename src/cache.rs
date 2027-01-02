@@ -104,8 +104,8 @@ impl CachedDecoder {
         }
     }
 
-    pub(crate) fn prime(&mut self, index: u32) -> bool {
-        self.decoder.prime(index)
+    pub(crate) fn prime(&mut self, index: u32) {
+        self.decoder.prime(index);
     }
 
     pub fn resident_bytes(&self) -> usize {
