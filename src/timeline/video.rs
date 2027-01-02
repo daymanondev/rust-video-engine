@@ -42,8 +42,9 @@ enum Request {
     Picture {
         frame: u32,
         measure: bool,
-        playing: bool,
+        next: Option<u32>,
     },
+    Prime(u32, bool),
     Remember(u32),
     CatchUp(u32),
     Forget,
@@ -143,14 +144,21 @@ fn native_worker(
 ) {
     let mut ahead = Duration::ZERO;
     for request in frames {
-        let Request::Picture {
-            frame,
-            measure,
-            playing,
-        } = request
-        else {
-            // Replay history and prewarming are software-only.
-            continue;
+        let (frame, measure, next) = match request {
+            Request::Picture {
+                frame,
+                measure,
+                next,
+            } => (frame, measure, next),
+            Request::Prime(index, measure) => {
+                let start = measure.then(Instant::now);
+                decoder.prime_next(index);
+                if let Some(t) = start {
+                    ahead += t.elapsed();
+                }
+                continue;
+            }
+            _ => continue,
         };
         let start = measure.then(Instant::now);
         let result = decoder.read_surface(frame).map(|image| Reply {
@@ -161,19 +169,38 @@ fn native_worker(
                 ..Stats::default()
             },
         });
-        let prime = playing && result.is_ok();
+        let prime = next.filter(|_| result.is_ok());
         if done.send(result).is_err() {
             break;
         }
         ahead = Duration::ZERO;
-        if prime {
+        if let Some(index) = prime {
             let start = measure.then(Instant::now);
-            decoder.prime_next(frame + 1);
+            decoder.prime_next(index);
             if let Some(start) = start {
                 ahead = start.elapsed();
             }
         }
     }
+}
+
+// Keep one picture of lookahead. At a cut only continue the same source
+// or rewind it to frame zero. Arbitrary offsets can require a long preroll.
+fn playback_target(p: &Project, lane: usize, frame: u32, across_cut: bool) -> Option<u32> {
+    let clip = p.active(lane, frame)?;
+    let next = frame + 1;
+    if next < clip.end() {
+        return Some(clip.source_frame(next));
+    }
+    if !across_cut {
+        return None;
+    }
+    let following = p.active(lane, next)?;
+    (following.path == clip.path
+        && !following.audio_only
+        && following.opacity > 0.
+        && (following.source == 0 || following.source == clip.source_frame(frame) + 1))
+        .then_some(following.source)
 }
 
 struct Layer {
@@ -241,7 +268,15 @@ impl Layer {
                 let mut ahead_time = Duration::ZERO;
                 let mut pending = None;
                 while let Some(request) = pending.take().or_else(|| replay.next(&frames)) {
-                    let (frame, measure, playing) = match request {
+                    let (frame, measure, next) = match request {
+                        Request::Prime(index, measure) => {
+                            let start = measure.then(Instant::now);
+                            decoder.prime(index);
+                            if let Some(t) = start {
+                                ahead_time += t.elapsed();
+                            }
+                            continue;
+                        }
                         Request::Forget => {
                             replay = Replay::default();
                             continue;
@@ -257,8 +292,8 @@ impl Layer {
                         Request::Picture {
                             frame,
                             measure,
-                            playing,
-                        } => (frame, measure, playing),
+                            next,
+                        } => (frame, measure, next),
                     };
                     replay.activate(frame, &mut decoder);
                     let start = if measure { Some(Instant::now()) } else { None };
@@ -269,7 +304,7 @@ impl Layer {
                         // Never wait for a mapping or omit a picture.
                         let staged = free.try_recv().ok().or_else(|| {
                             // A GPU copy can complete while FFmpeg is decoding.
-                            if high_rate && playing {
+                            if high_rate && next.is_some() {
                                 let _ = device.poll(PollType::Poll);
                                 free.try_recv().ok()
                             } else {
@@ -301,16 +336,16 @@ impl Layer {
                             },
                         })
                     })();
-                    let ahead = playing && high_rate && result.is_ok();
+                    let ahead = next.filter(|_| high_rate && result.is_ok());
                     if done.send(result).is_err() {
                         break;
                     }
                     ahead_time = Duration::ZERO;
-                    if ahead {
+                    if let Some(index) = ahead {
                         // The frame barrier has released this worker. Only decode
                         // here: uploading would overwrite the current picture.
                         let start = measure.then(Instant::now);
-                        decoder.prime(frame + 1);
+                        decoder.prime(index);
                         if let Some(t) = start {
                             ahead_time = t.elapsed();
                         }
@@ -464,6 +499,19 @@ impl Compositor {
         }
     }
 
+    /// The paused picture is already uploaded. Start the next decode while
+    /// the editor presents it and starts the audio clock.
+    pub fn prime_start(&self, project: &Project, frame: u32) {
+        for &(lane, _, _) in &self.visible {
+            let layer = self.layers[lane].as_ref().unwrap();
+            if layer.high_rate
+                && let Some(index) = playback_target(project, lane, frame, true)
+            {
+                let _ = layer.request.send(Request::Prime(index, self.measure));
+            }
+        }
+    }
+
     /// Decode every visible layer, even when two clips use the same file.
     pub fn prepare(&mut self, p: &Project, frame: u32) -> Result<usize> {
         self.prepare_frame(p, frame, false)
@@ -524,10 +572,15 @@ impl Compositor {
                 )?);
             }
             // Earlier lanes can start preroll while later inputs are opening.
-            slot.as_ref().unwrap().request.send(Request::Picture {
+            let layer = slot.as_ref().unwrap();
+            layer.request.send(Request::Picture {
                 frame: clip.source_frame(frame),
                 measure: self.measure,
-                playing: playing && frame + 1 < clip.end(),
+                next: if playing {
+                    playback_target(p, lane, frame, layer.high_rate)
+                } else {
+                    None
+                },
             })?;
             self.visible.push((lane, clip.rect, clip.opacity));
         }
@@ -660,28 +713,87 @@ mod tests {
     use crate::gpu;
 
     #[test]
+    fn lookahead_respects_source_and_cut_boundaries() {
+        let clip = crate::timeline::Clip {
+            path: "first.mp4".into(),
+            at: 0,
+            source: 4,
+            length: 10,
+            gain: 1.,
+            muted: false,
+            opacity: 1.,
+            rect: [0., 0., 1., 1.],
+            audio_only: false,
+        };
+        let mut project = Project {
+            version: 1,
+            size: [2160, 3840],
+            rate: [60, 1],
+            tracks: vec![vec![
+                clip.clone(),
+                crate::timeline::Clip {
+                    at: 10,
+                    source: 0,
+                    ..clip
+                },
+            ]],
+        };
+        assert_eq!(playback_target(&project, 0, 8, false), Some(13));
+        assert_eq!(playback_target(&project, 0, 9, false), None);
+        assert_eq!(playback_target(&project, 0, 9, true), Some(0));
+        assert_eq!(playback_target(&project, 0, 19, true), None);
+        for (source, expected) in [(14, Some(14)), (11, None)] {
+            project.tracks[0][1].source = source;
+            assert_eq!(playback_target(&project, 0, 9, true), expected);
+        }
+        project.tracks[0][1].source = 0;
+        project.tracks[0][1].audio_only = true;
+        assert_eq!(playback_target(&project, 0, 9, true), None);
+        project.tracks[0][1].audio_only = false;
+        project.tracks[0][1].opacity = 0.;
+        assert_eq!(playback_target(&project, 0, 9, true), None);
+        project.tracks[0][1].opacity = 1.;
+        project.tracks[0][1].path = "second.mp4".into();
+        assert_eq!(playback_target(&project, 0, 9, true), None);
+        project.tracks[0][1].path = "first.mp4".into();
+        project.tracks[0][1].at = 11;
+        assert_eq!(playback_target(&project, 0, 9, true), None);
+    }
+
+    #[test]
     #[ignore = "Requires VIDEO_SAMPLE, Metal, VideoToolbox and an unset RVE_DECODER"]
     fn native_and_mixed_draws_match_software() -> Result<()> {
+        compare_native_draws(4, &[0, 1, 4])
+    }
+
+    #[test]
+    #[ignore = "Use UHD60 VIDEO_SAMPLE, Metal, VideoToolbox and an unset RVE_DECODER"]
+    fn mixed_playback_matches_after_rewinds() -> Result<()> {
+        compare_native_draws(8, &[0, 4])
+    }
+
+    fn compare_native_draws(lanes: usize, counts: &[usize]) -> Result<()> {
         use sha2::{Digest, Sha256};
 
         let source = std::env::var_os("VIDEO_SAMPLE").unwrap();
-        let mut project = Project::demo(Path::new(&source), 4, 150, false)?;
+        let mut project = Project::demo(Path::new(&source), lanes, 150, false)?;
         // Exercise full-canvas blending and positioned layers in one pass.
         project.tracks[2][0].rect = [0.125, 0.25, 0.5, 0.5];
-        for lane in 0..4 {
+        for lane in 0..lanes {
             project.edit(lane, 75, crate::timeline::Edit::Split)?;
-            project.tracks[lane][1].source = 10;
+            project.tracks[lane][1].source = if lanes == 8 { 0 } else { 10 };
         }
         let info = project.info();
         let gpu = Gpu::new(&gpu::instance(), info, None)?;
         let mut video = Compositor::new(gpu);
         let target = video.gpu.target(0);
         let view = target.create_view(&Default::default());
-        let frames = [0, 1, 2, 4, 41, 42, 8, 73, 74, 75, 76, 149, 0];
+        let frames = [0, 1, 2, 4, 41, 42, 8, 8, 9, 72, 73, 74, 75, 76, 149, 0];
         let mut expected = Vec::new();
-        for count in [0, 1, 4] {
+        for &count in counts {
             video = Compositor::with_native_lanes(video.gpu, count)?;
-            assert_eq!(video.prepare(&project, frames[0])?, 4);
+            assert_eq!(video.prepare(&project, frames[0])?, lanes);
+            video.prime_start(&project, frames[0]);
             for (i, &frame) in frames.iter().enumerate() {
                 assert_eq!(video.stats.native, count);
                 if count > 0 {
@@ -690,7 +802,12 @@ mod tests {
                 video.draw(&view, project.size, false)?;
                 if let Some(&next) = frames.get(i + 1) {
                     // Rebind before readback to exercise in-flight lifetime.
-                    assert_eq!(video.prepare_playback(&project, next)?, 4);
+                    let visible = if frame == 42 {
+                        video.prepare(&project, next)?
+                    } else {
+                        video.prepare_playback(&project, next)?
+                    };
+                    assert_eq!(visible, lanes);
                 } else {
                     // Drop every layer immediately after the last submission.
                     video = Compositor::new(video.gpu);
@@ -765,7 +882,7 @@ mod tests {
             tx.send(Request::Picture {
                 frame: next,
                 measure: false,
-                playing: true,
+                next: Some(next + 1),
             })?;
             let Some(Request::Picture { frame, .. }) = Replay::catch_up(&mut live, end, &rx) else {
                 panic!("Lost a playback request");
@@ -802,14 +919,14 @@ mod tests {
         tx.send(Request::Picture {
             frame: 10,
             measure: false,
-            playing: false,
+            next: None,
         })?;
         assert!(matches!(
             replay.next(&rx),
             Some(Request::Picture {
                 frame: 10,
                 measure: false,
-                playing: false
+                next: None
             })
         ));
         assert!(replay.continuing && !replay.ready);

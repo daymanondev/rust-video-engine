@@ -275,6 +275,7 @@ impl Editor {
         }
         ensure!(!self.smoke || self.audio.is_some(), "Smoke needs audio");
         self.prepare(self.frame)?;
+        self.video.prime_start(&self.project, self.frame);
         self.start = Some((self.frame, Instant::now()));
         let t = self.present()?;
         self.start = Some((self.frame, t));

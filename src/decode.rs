@@ -299,7 +299,11 @@ impl Decoder {
     // The native timeline also speculates one frame. Only the requested
     // picture is retained for Metal, ahead frames stay owned by FFmpeg.
     pub(crate) fn prime_next(&mut self, index: u32) {
-        if self.next == Some(index) && index < self.info.frames {
+        // Only an explicit timeline rewind may prime a non-sequential frame.
+        if (self.next == Some(index) || (index == 0 && self.next.is_some()))
+            && index < self.info.frames
+            && self.primed.is_none_or(|(target, _)| target != index)
+        {
             self.primed = self.decode_to(index).ok().map(|pts| (index, pts));
         }
     }
