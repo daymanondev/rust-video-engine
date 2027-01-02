@@ -578,6 +578,12 @@ impl Compositor {
         }
     }
 
+    /// Clear visible layers so the next draw renders black (used when all clips
+    /// at the playhead are offline in preview mode).
+    pub fn clear(&mut self) {
+        self.visible.clear();
+    }
+
     /// Decode every visible layer, even when two clips use the same file.
     pub fn prepare(&mut self, p: &Project, frame: u32) -> Result<usize> {
         self.prepare_frame(p, frame, false)

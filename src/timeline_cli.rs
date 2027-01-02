@@ -13,11 +13,26 @@ fn lane(text: &str) -> Result<usize> {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
+    if let [cmd] = args
+        && cmd == "clear-proxies"
+    {
+        let removed = rust_video_engine::proxy::clear_cache()?;
+        println!("Removed {removed} cached proxy file(s)");
+        return Ok(());
+    }
     let [cmd, file, rest @ ..] = args else {
         bail!("Expected timeline COMMAND PROJECT.rvt [arguments]")
     };
     let path = Path::new(file);
     match (cmd.as_str(), rest) {
+        ("recover", []) => return Project::recover(path),
+        ("relink", [target, replacement]) => {
+            let mut p = Project::open_allowing_missing(path)?;
+            let count = p.relink(target, Path::new(replacement))?;
+            p.save(path, true)?;
+            println!("Relinked {count} clip(s)");
+            return Ok(());
+        }
         ("new", [input]) => return Project::from_video(Path::new(input))?.save(path, false),
         ("demo", [input, count, layout]) => {
             ensure!(
@@ -45,6 +60,33 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let mut p = Project::open(path)?;
     match (cmd.as_str(), rest) {
+        ("proxy", []) => {
+            let cache_dir = rust_video_engine::proxy::cache_dir();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut seen = std::collections::HashSet::new();
+            let mut protected = std::collections::HashSet::new();
+            let mut ready = 0usize;
+            for clip in p.tracks.iter().flatten().filter(|c| !c.audio_only) {
+                if !seen.insert(clip.path.clone()) {
+                    continue;
+                }
+                let info = rust_video_engine::decode::Decoder::open(&clip.path)?.info();
+                if let Some(proxy_path) =
+                    rust_video_engine::proxy::ensure_cached(&clip.path, info, &cache_dir, &cancel)?
+                {
+                    println!("Proxy ready: {}", proxy_path.display());
+                    protected.insert(proxy_path);
+                    ready += 1;
+                }
+            }
+            let _ = rust_video_engine::proxy::prune_cache_in(
+                &cache_dir,
+                rust_video_engine::proxy::MAX_CACHE_BYTES,
+                &protected,
+            );
+            println!("Prepared {ready} proxy file(s)");
+            return Ok(());
+        }
         ("scrub", []) => return crate::editor::scrub::measure(&p),
         ("show", []) => {
             println!("{}", std::fs::read_to_string(path)?);
@@ -115,7 +157,7 @@ pub fn run(args: &[String]) -> Result<()> {
             p.edit(lane(track)?, frame.parse()?, edit)?;
         }
         _ => bail!(
-            "Expected new, demo, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, levels, frame, wav, mp4, show or bench"
+            "Expected new, demo, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, levels, recover, relink, proxy, clear-proxies, frame, poster, wav, mp4, show, scrub or bench"
         ),
     }
     p.save(path, true)

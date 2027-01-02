@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use rust_video_engine::{decode::Decoder, proxy};
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -17,6 +18,7 @@ use std::{
 struct Session {
     project: Project,
     renderer: Compositor,
+    cached_proxies: HashMap<PathBuf, PathBuf>,
     resolved: bool,
     proxies: usize,
     layers: usize,
@@ -35,7 +37,11 @@ impl Session {
             {
                 let path = files.entry(clip.path.clone()).or_insert_with(|| {
                     let info = Decoder::open(&clip.path).ok()?.info();
-                    proxy::probe(&clip.path, info)
+                    if let Ok(Some((sibling, _))) = proxy::probe(&clip.path, info) {
+                        return Some(sibling);
+                    }
+                    let cached = self.cached_proxies.get(&clip.path)?;
+                    proxy::probe_candidate(&clip.path, info, cached)
                         .ok()
                         .flatten()
                         .map(|(p, _)| p)
@@ -69,6 +75,14 @@ impl Drop for Scrub {
 
 impl Scrub {
     pub(super) fn start(gpu: &Gpu, p: &Project, frame: u32) -> Result<Self> {
+        Self::start_with_proxies(gpu, p, frame, HashMap::new())
+    }
+    pub(super) fn start_with_proxies(
+        gpu: &Gpu,
+        p: &Project,
+        frame: u32,
+        cached_proxies: HashMap<PathBuf, PathBuf>,
+    ) -> Result<Self> {
         let (tx, requests) = mpsc::channel::<(Session, u32)>();
         let (done, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -90,6 +104,7 @@ impl Scrub {
         let idle = Session {
             project: p.clone(),
             renderer: Compositor::preview(gpu.for_input(p.info()), cancel.clone()),
+            cached_proxies,
             resolved: false,
             proxies: 0,
             layers: 0,

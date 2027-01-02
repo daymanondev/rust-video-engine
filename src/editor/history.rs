@@ -53,6 +53,10 @@ impl History {
         self.saved.clone_from(project);
     }
 
+    pub fn saved(&self) -> &Project {
+        &self.saved
+    }
+
     pub fn dirty(&self, project: &Project) -> bool {
         project != &self.saved
     }

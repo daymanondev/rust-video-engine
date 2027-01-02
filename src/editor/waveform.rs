@@ -175,6 +175,12 @@ impl WaveformCache {
         }
     }
 
+    pub fn retry(&mut self, path: &Path) {
+        if matches!(self.entries.get(path), Some(Entry::Failed)) {
+            self.entries.remove(path);
+        }
+    }
+
     pub fn reset(&mut self, project: &Project) {
         self.generation = self.generation.wrapping_add(1);
         self.active_gen.store(self.generation, Ordering::Release);

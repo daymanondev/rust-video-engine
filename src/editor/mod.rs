@@ -4,6 +4,7 @@ mod history;
 pub use diagnostics::stages;
 use history::{Change, Direction, History, Position};
 mod panel;
+mod proxy_cache;
 mod replay;
 use diagnostics::{Mode, Trace};
 pub(crate) mod scrub;
@@ -19,6 +20,7 @@ use rust_video_engine::{
     timeline::{Clip, Edit, Project, video::Compositor},
 };
 use std::{
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -36,6 +38,39 @@ const HELP: &str =
     "R  Rotate 90    |    D  Detach audio    |    Cmd +/-  Zoom    |    N  Toggle snap";
 const MOVE_THRESHOLD_PX: f32 = 3.0;
 const ZOOM_STEP: f64 = 1.4;
+const AUTOSAVE_DELAY: Duration = Duration::from_millis(1500);
+const TITLE_SAVED: &str = "Rust Video Engine | Timeline";
+const TITLE_UNSAVED: &str = "Rust Video Engine | Timeline | Unsaved";
+
+fn missing_note(project: &Project) -> String {
+    let missing = project.missing_media();
+    let Some(first) = missing.first() else {
+        return HELP.into();
+    };
+    let name = first
+        .file_name()
+        .map(|s| typeface::ascii_label(&s.to_string_lossy()))
+        .unwrap_or_else(|| "file".into());
+    if missing.len() == 1 {
+        format!("Missing media: {name}    |    Drop replacement file to relink or Delete clip")
+    } else {
+        format!(
+            "Missing media: {name} (+{} more)    |    Drop replacement file to relink or Delete clip",
+            missing.len() - 1
+        )
+    }
+}
+
+fn without_missing(project: &Project, missing: &HashSet<PathBuf>) -> Project {
+    if missing.is_empty() {
+        return project.clone();
+    }
+    let mut online = project.clone();
+    for track in &mut online.tracks {
+        track.retain(|c| !missing.contains(&c.path));
+    }
+    online
+}
 
 struct LevelDrag {
     kind: panel::SliderKind,
@@ -212,6 +247,9 @@ struct Editor {
     view: view::View,
     snap_enabled: bool,
     waveforms: Option<waveform::WaveformCache>,
+    proxies: Option<proxy_cache::ProxyCache>,
+    autosave_due: Option<Instant>,
+    missing: HashSet<PathBuf>,
     export: Option<export::Job>,
     history: History,
     modifiers: ModifiersState,
@@ -235,12 +273,60 @@ fn timeline_video(gpu: Gpu) -> Result<Compositor> {
 impl Editor {
     fn open(el: &ActiveEventLoop, path: &Path, mode: Mode) -> Result<Self> {
         let smoke = mode != Mode::Preview;
-        let project = Project::open(path)?;
+        let (project, history, lane, frame, initial_note, missing) = if smoke {
+            let p = Project::open(path)?;
+            let h = History::new(&p);
+            (p, h, 0, 0, HELP.to_string(), HashSet::new())
+        } else {
+            let saved = Project::open_allowing_missing(path)?;
+            let mut h = History::new(&saved);
+            let mut p = saved;
+            let (mut l, mut f) = (0usize, 0u32);
+            let mut note: Option<String> = None;
+            match Project::load_autosave(path, &p) {
+                Ok(Some(rec)) => {
+                    l = rec.lane;
+                    f = rec.frame;
+                    h.record(
+                        &mut p,
+                        Position { lane: 0, frame: 0 },
+                        Position { lane: l, frame: f },
+                        rec.project,
+                    );
+                    note = Some(
+                        "Recovered unsaved edits    |    S  Save    |    Cmd+Z  Revert to saved    |    Esc twice  Discard"
+                            .into(),
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("Ignoring autosave for {}: {err}", path.display());
+                    note = Some(format!(
+                        "Ignored stale autosave ({})    |    Opened saved project",
+                        typeface::ascii_label(&err.to_string())
+                    ));
+                }
+            }
+            let miss: HashSet<PathBuf> = p.missing_media().into_iter().collect();
+            let note = note.unwrap_or_else(|| {
+                if miss.is_empty() {
+                    HELP.into()
+                } else {
+                    missing_note(&p)
+                }
+            });
+            (p, h, l, f, note, miss)
+        };
         mode.validate(&project)?;
+        let title = if history.dirty(&project) {
+            TITLE_UNSAVED
+        } else {
+            TITLE_SAVED
+        };
         let window = Arc::new(
             el.create_window(
                 Window::default_attributes()
-                    .with_title("Rust Video Engine | Timeline")
+                    .with_title(title)
                     .with_inner_size(LogicalSize::new(1000., 820.))
                     .with_min_inner_size(LogicalSize::new(800., 620.)),
             )?,
@@ -273,13 +359,19 @@ impl Editor {
         let panel = panel::Panel::new(&gpu, window.scale_factor());
         let mut video = timeline_video(gpu)?;
         video.measure = matches!(mode, Mode::Trace { .. });
-        let waveforms = if mode == Mode::Preview {
+        let (waveforms, proxies) = if mode == Mode::Preview {
             let mut cache = waveform::WaveformCache::new()?;
             cache.sync(&project);
-            Some(cache)
+            let mut pcache = proxy_cache::ProxyCache::from_env()?;
+            if let Some(p) = &mut pcache {
+                p.sync(&project);
+            }
+            (Some(cache), pcache)
         } else {
-            None
+            (None, None)
         };
+        let mut view = view::View::fit();
+        view.ensure_visible(frame, project.info().frames);
         Ok(Self {
             mode,
             trace: Trace::default(),
@@ -288,7 +380,7 @@ impl Editor {
             config,
             video,
             panel,
-            history: History::new(&project),
+            history,
             project,
             path: path.to_owned(),
             audio: None,
@@ -298,9 +390,9 @@ impl Editor {
             replay: None,
             replaying: false,
             restored: 0,
-            frame: 0,
-            lane: 0,
-            note: HELP.into(),
+            frame,
+            lane,
+            note: initial_note,
             mouse: [0.; 2],
             scrub: None,
             sample_after: Instant::now(),
@@ -308,9 +400,12 @@ impl Editor {
             scroll_drag: None,
             level_drag: None,
             trim: None,
-            view: view::View::fit(),
+            view,
             snap_enabled: true,
             waveforms,
+            proxies,
+            autosave_due: None,
+            missing,
             export: None,
             modifiers: ModifiersState::empty(),
             smoke,
@@ -358,7 +453,17 @@ impl Editor {
         if self.prepared != Some(frame) {
             let start = Instant::now();
             let count = if self.start.is_some() {
-                self.video.prepare_playback(&self.project, frame)?
+                if !self.smoke && !self.missing.is_empty() {
+                    let online = without_missing(&self.project, &self.missing);
+                    if frame < online.info().frames {
+                        self.video.prepare_playback(&online, frame)?
+                    } else {
+                        self.video.clear();
+                        0
+                    }
+                } else {
+                    self.video.prepare_playback(&self.project, frame)?
+                }
             } else {
                 let project = self
                     .trim
@@ -366,7 +471,17 @@ impl Editor {
                     .map(|t| &t.preview)
                     .or_else(|| self.level_drag.as_ref().map(|d| &d.preview))
                     .unwrap_or(&self.project);
-                self.video.prepare(project, frame)?
+                if !self.smoke && !self.missing.is_empty() {
+                    let online = without_missing(project, &self.missing);
+                    if frame < online.info().frames {
+                        self.video.prepare(&online, frame)?
+                    } else {
+                        self.video.clear();
+                        0
+                    }
+                } else {
+                    self.video.prepare(project, frame)?
+                }
             };
             self.paused_cost = if self.start.is_none() {
                 start.elapsed()
@@ -487,6 +602,7 @@ impl Editor {
                     snap_guide,
                     move_ghost: move_ghost.as_ref().map(|(g, _, _)| *g),
                     waveforms: self.waveforms.as_ref().map(panel::Waveforms::Cache),
+                    missing: (!self.missing.is_empty()).then_some(&self.missing),
                     note,
                 },
             );
@@ -523,9 +639,23 @@ impl Editor {
         }
         if self.audio.is_none() && (self.smoke || std::env::var("RVE_AUDIO").as_deref() != Ok("0"))
         {
-            let project = self.project.clone();
-            self.audio =
-                TimelineOutput::with_video(&project, self.smoke, || self.prepare(self.frame))?;
+            if !self.smoke && !self.missing.is_empty() {
+                let online = without_missing(&self.project, &self.missing);
+                if online
+                    .tracks
+                    .iter()
+                    .flatten()
+                    .any(|c| !c.muted && c.gain > 0.)
+                    && online.info().frames > 0
+                {
+                    self.audio =
+                        TimelineOutput::with_video(&online, false, || self.prepare(self.frame))?;
+                }
+            } else {
+                let project = self.project.clone();
+                self.audio =
+                    TimelineOutput::with_video(&project, self.smoke, || self.prepare(self.frame))?;
+            }
         }
         ensure!(!self.smoke || self.audio.is_some(), "Smoke needs audio");
         self.prepare(self.frame)?;
@@ -564,17 +694,113 @@ impl Editor {
         }
         Ok(())
     }
+    fn flush_autosave(&mut self) {
+        self.autosave_due = None;
+        if self.mode != Mode::Preview {
+            return;
+        }
+        let result = if self.history.dirty(&self.project) {
+            Project::write_autosave(
+                &self.path,
+                self.history.saved(),
+                &self.project,
+                self.lane,
+                self.frame,
+            )
+        } else {
+            Project::remove_autosave(&self.path).map(|_| ())
+        };
+        if let Err(err) = result {
+            eprintln!("Autosave failed for {}: {err}", self.path.display());
+        }
+    }
+
+    fn discard_autosave(&mut self) {
+        self.autosave_due = None;
+        if self.mode == Mode::Preview {
+            let _ = Project::remove_autosave(&self.path);
+        }
+    }
+
+    fn recheck_missing(&mut self) {
+        if self.smoke || self.missing.is_empty() {
+            return;
+        }
+        let current: HashSet<PathBuf> = self.project.missing_media().into_iter().collect();
+        let restored: Vec<PathBuf> = self
+            .missing
+            .iter()
+            .filter(|p| !current.contains(*p))
+            .cloned()
+            .collect();
+        if restored.is_empty() {
+            return;
+        }
+        if self.project.check_present_media().is_err() {
+            return;
+        }
+        self.missing = current;
+        self.prepared = None;
+        self.audio = None;
+        for p in &restored {
+            if let Some(wf) = &mut self.waveforms {
+                wf.retry(p);
+            }
+            if let Some(pc) = &mut self.proxies {
+                pc.retry(p);
+            }
+        }
+        if let Some(wf) = &mut self.waveforms {
+            wf.sync(&self.project);
+        }
+        if let Some(pc) = &mut self.proxies {
+            pc.sync(&self.project);
+        }
+        self.note = if self.missing.is_empty() {
+            format!("Restored missing media     |     {HELP}")
+        } else {
+            missing_note(&self.project)
+        };
+        self.window.request_redraw();
+    }
+
     fn tick(&mut self, el: &ActiveEventLoop) -> Result<()> {
-        el.set_control_flow(ControlFlow::Wait);
+        let mut wake_by: Option<Instant> = None;
+        let mut schedule = |at: Instant| {
+            wake_by = Some(wake_by.map_or(at, |prev| prev.min(at)));
+        };
         if let Some(wf) = &mut self.waveforms {
             if wf.poll() {
                 self.window.request_redraw();
             }
             if wf.has_pending() {
-                el.set_control_flow(ControlFlow::WaitUntil(
-                    Instant::now() + Duration::from_millis(33),
-                ));
+                schedule(Instant::now() + Duration::from_millis(33));
             }
+        }
+        if let Some(pc) = &mut self.proxies {
+            let _ = pc.poll();
+            if pc.has_pending() {
+                schedule(Instant::now() + Duration::from_millis(120));
+            }
+        }
+        let dragging = self.trim.is_some()
+            || self.level_drag.is_some()
+            || self.move_drag.is_some()
+            || self.scrub.is_some()
+            || self.scroll_drag.is_some();
+        if let Some(due) = self.autosave_due
+            && !dragging
+            && self.export.is_none()
+        {
+            if Instant::now() >= due {
+                self.flush_autosave();
+            } else {
+                schedule(due);
+            }
+        }
+        match wake_by {
+            Some(at) => el.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => el.set_control_flow(ControlFlow::Wait),
         }
         if let Some(job) = &self.export {
             let note = if job.finished() {
@@ -734,19 +960,37 @@ impl Editor {
         let total = self.project.info().frames;
         self.view.clamp(total);
         self.view.ensure_visible(self.frame, total);
+        self.missing = self.project.missing_media().into_iter().collect();
         if let Some(wf) = &mut self.waveforms {
             wf.sync(&self.project);
         }
-        let state = if self.history.dirty(&self.project) {
-            self.window
-                .set_title("Rust Video Engine | Timeline | Unsaved");
+        if let Some(pc) = &mut self.proxies {
+            pc.sync(&self.project);
+        }
+        let dirty = self.history.dirty(&self.project);
+        if self.mode == Mode::Preview {
+            if dirty {
+                self.autosave_due = Some(Instant::now() + AUTOSAVE_DELAY);
+            } else {
+                self.autosave_due = None;
+                let _ = Project::remove_autosave(&self.path);
+            }
+        }
+        let state = if dirty {
+            self.window.set_title(TITLE_UNSAVED);
             "Unsaved changes     |     S  Save"
         } else {
-            self.window.set_title("Rust Video Engine | Timeline");
+            self.window.set_title(TITLE_SAVED);
             "Matches saved project"
         };
-        self.note =
-            format!("{action}     |     {state}     |     Cmd+Z  Undo     |     Cmd+Shift+Z  Redo");
+        self.note = if self.missing.is_empty() {
+            format!("{action}     |     {state}     |     Cmd+Z  Undo     |     Cmd+Shift+Z  Redo")
+        } else {
+            format!(
+                "{action}     |     {state}     |     {} missing file(s)",
+                self.missing.len()
+            )
+        };
     }
     fn change(&mut self, change: Change) -> Result<()> {
         let position = Position {
@@ -807,6 +1051,7 @@ impl Editor {
         }
         self.pause();
         if key == KeyE {
+            ensure!(self.missing.is_empty(), "{}", missing_note(&self.project));
             self.move_drag = None;
             self.scroll_drag = None;
             self.scrub = None;
@@ -817,8 +1062,9 @@ impl Editor {
         }
         if key == KeyS {
             self.project.save(&self.path, true)?;
+            self.autosave_due = None;
             self.history.mark_saved(&self.project);
-            self.window.set_title("Rust Video Engine | Timeline");
+            self.window.set_title(TITLE_SAVED);
             self.note = "Saved     |     Space  Play / pause     |     X  Split     |     J  Join     |     G  Grid".into();
             return Ok(());
         }
@@ -1084,7 +1330,21 @@ impl Editor {
             self.pause();
             self.move_drag = None;
             self.sample_after = Instant::now() + Duration::from_millis(66);
-            self.scrub = Some(scrub::Scrub::start(&self.video.gpu, &self.project, frame)?);
+            let scrub_project = without_missing(&self.project, &self.missing);
+            if frame >= scrub_project.info().frames {
+                self.frame = frame;
+                return Ok(());
+            }
+            let cached = self
+                .proxies
+                .as_ref()
+                .map_or_else(HashMap::new, proxy_cache::ProxyCache::ready_map);
+            self.scrub = Some(scrub::Scrub::start_with_proxies(
+                &self.video.gpu,
+                &scrub_project,
+                frame,
+                cached,
+            )?);
             return Ok(());
         }
         if pressed {
@@ -1233,23 +1493,94 @@ impl Editor {
                 !self.history.dirty(&self.project),
                 "Save current project before switching"
             );
-            let project = Project::open(path)?;
+            let saved = Project::open_allowing_missing(path)?;
+            let mut history = History::new(&saved);
+            let mut project = saved;
+            let (mut lane, mut frame) = (0usize, 0u32);
+            let mut note: Option<String> = None;
+            match Project::load_autosave(path, &project) {
+                Ok(Some(rec)) => {
+                    lane = rec.lane;
+                    frame = rec.frame;
+                    history.record(
+                        &mut project,
+                        Position { lane: 0, frame: 0 },
+                        Position { lane, frame },
+                        rec.project,
+                    );
+                    note = Some(
+                        "Recovered unsaved edits    |    S  Save    |    Cmd+Z  Revert to saved    |    Esc twice  Discard"
+                            .into(),
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("Ignoring autosave for {}: {err}", path.display());
+                    note = Some(format!(
+                        "Ignored stale autosave ({})    |    Opened saved project",
+                        typeface::ascii_label(&err.to_string())
+                    ));
+                }
+            }
+            let missing: HashSet<PathBuf> = project.missing_media().into_iter().collect();
             self.replay = None;
             self.video = timeline_video(self.video.gpu.for_input(project.info()))?;
-            self.history = History::new(&project);
+            let dirty = history.dirty(&project);
+            self.history = history;
             self.move_drag = None;
             self.scroll_drag = None;
             self.view.reset();
+            self.view.ensure_visible(frame, project.info().frames);
             self.project = project;
+            self.missing = missing;
+            self.autosave_due = None;
             if let Some(wf) = &mut self.waveforms {
                 wf.reset(&self.project);
             }
+            if let Some(pc) = &mut self.proxies {
+                pc.reset(&self.project);
+            }
             self.path = path.to_owned();
-            self.frame = 0;
-            self.lane = 0;
+            self.frame = frame;
+            self.lane = lane;
             self.prepared = None;
             self.audio = None;
-            self.note = HELP.into();
+            self.window
+                .set_title(if dirty { TITLE_UNSAVED } else { TITLE_SAVED });
+            self.note = note.unwrap_or_else(|| {
+                if self.missing.is_empty() {
+                    HELP.into()
+                } else {
+                    missing_note(&self.project)
+                }
+            });
+            return Ok(());
+        }
+        if !self.missing.is_empty() {
+            let dropped_name = path.file_name().map(|s| s.to_string_lossy().to_lowercase());
+            let target = self
+                .missing
+                .iter()
+                .find(|m| {
+                    dropped_name.as_deref()
+                        == m.file_name()
+                            .map(|s| s.to_string_lossy().to_lowercase())
+                            .as_deref()
+                })
+                .cloned()
+                .or_else(|| (self.missing.len() == 1).then(|| self.missing.iter().next().unwrap().clone()))
+                .context(
+                    "Multiple files missing | Drop a file with matching filename or run timeline relink",
+                )?;
+            let mut draft = self.project.clone();
+            draft.relink_path(&target, path)?;
+            let pos = Position {
+                lane: self.lane,
+                frame: self.frame,
+            };
+            if let Some(next) = self.history.record(&mut self.project, pos, pos, draft) {
+                self.changed(next, "Relinked media");
+            }
             return Ok(());
         }
         let clip = match Project::from_video(path) {
@@ -1338,11 +1669,15 @@ impl ApplicationHandler for App {
                 }
                 if e.history.dirty(&e.project) && !self.confirming {
                     e.pause();
+                    if e.autosave_due.is_some() {
+                        e.flush_autosave();
+                    }
                     e.note = "Unsaved changes     |     Press S to save or close again to discard"
                         .into();
                     self.confirming = true;
                     e.window.request_redraw();
                 } else {
+                    e.discard_autosave();
                     el.exit();
                 }
                 return;
@@ -1389,6 +1724,10 @@ impl ApplicationHandler for App {
                 if redraw {
                     e.window.request_redraw();
                 }
+                return;
+            }
+            WindowEvent::Focused(true) => {
+                e.recheck_missing();
                 return;
             }
             WindowEvent::Focused(false) => {
@@ -1579,7 +1918,7 @@ impl ApplicationHandler for App {
         self.confirming = false;
         if let Err(err) = result {
             e.pause();
-            e.note = format!("{err}");
+            e.note = typeface::ascii_label(&err.to_string());
         }
         e.window.request_redraw();
     }
@@ -1656,6 +1995,7 @@ pub fn poster(
             snap_guide: None,
             move_ghost: None,
             waveforms: Some(panel::Waveforms::Map(&waveforms)),
+            missing: None,
             note: HELP,
         },
     );
@@ -1812,6 +2152,7 @@ mod tests {
                         valid: true,
                     }),
                     waveforms: None,
+                    missing: None,
                     note: HELP,
                 },
             );
@@ -2000,6 +2341,7 @@ mod tests {
                 snap_guide: None,
                 move_ghost: None,
                 waveforms: Some(panel::Waveforms::Map(&map)),
+                missing: None,
                 note: HELP,
             },
         );
@@ -2129,6 +2471,115 @@ mod tests {
         let mut block = [0.0f32; 4096];
         mix.render(EXPORT_RATE as usize, &mut block);
         assert!(block.iter().any(|&s| s.abs() > 0.005));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires VIDEO_SAMPLE with at least 90 frames, Metal and FFmpeg"]
+    fn p75_unicode_autosave_relink_and_auto_proxy_round_trip() -> Result<()> {
+        use std::sync::atomic::AtomicBool;
+
+        let source = PathBuf::from(std::env::var_os("VIDEO_SAMPLE").unwrap());
+        let dir = tempfile::tempdir()?;
+        let unicode_dir = dir.path().join("Dự án thử P75");
+        let proxy_dir = dir.path().join("bộ đệm proxy");
+        std::fs::create_dir_all(&unicode_dir)?;
+        let clip_copy = unicode_dir.join("mẫu gốc.mp4");
+        std::fs::copy(&source, &clip_copy)?;
+        let rvt = unicode_dir.join("cắt thử.rvt");
+
+        // 1. Save a Unicode project and verify background autosave + crash recovery + undo to saved.
+        let saved = Project::demo(&clip_copy, 1, 60, false)?;
+        saved.save(&rvt, false)?;
+        let mut edited = saved.clone();
+        edited.edit(0, 10, Edit::Rotate)?;
+        Project::write_autosave(&rvt, &saved, &edited, 0, 10)?;
+        assert!(Project::autosave_path(&rvt).is_file());
+
+        let rec = Project::load_autosave(&rvt, &saved)?.expect("expected autosave recovery");
+        assert_eq!(rec.project, edited);
+        let mut active = saved.clone();
+        let mut history = History::new(&saved);
+        history.record(
+            &mut active,
+            Position { lane: 0, frame: 0 },
+            Position {
+                lane: rec.lane,
+                frame: rec.frame,
+            },
+            rec.project,
+        );
+        assert!(history.dirty(&active));
+        assert_eq!(
+            history.restore(&mut active, Direction::Undo),
+            Some(Position { lane: 0, frame: 0 })
+        );
+        assert!(!history.dirty(&active));
+        assert_eq!(active, saved);
+        history.restore(&mut active, Direction::Redo);
+        active.save(&rvt, true)?;
+        assert!(!Project::autosave_path(&rvt).exists());
+
+        // 2. Build an isolated cached proxy, verify scrub uses it, and confirm no sibling proxy is left.
+        let mut pc = proxy_cache::ProxyCache::new(proxy_dir.clone(), 64 << 20)?;
+        pc.sync(&active);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while pc.has_pending() && Instant::now() < deadline {
+            pc.poll();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        pc.poll();
+        let ready = pc.ready_map();
+        let proxy_file = ready
+            .get(&clip_copy.canonicalize()?)
+            .expect("expected generated proxy in isolated cache");
+        assert!(proxy_file.starts_with(&proxy_dir));
+        assert!(
+            !unicode_dir.join("mẫu gốc.mp4.proxy.mp4").exists(),
+            "auto-proxy must not write sibling files into source folder"
+        );
+        let gpu = gpu::Gpu::new(&gpu::instance(), active.info(), None)?;
+        let mut scrub = scrub::Scrub::start_with_proxies(&gpu, &active, 20, ready)?;
+        let scrub_deadline = Instant::now() + Duration::from_secs(15);
+        while !scrub.poll()? {
+            ensure!(Instant::now() < scrub_deadline, "scrub timeout");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (_, shown, using_proxy) = scrub.image().expect("expected scrub frame");
+        assert_eq!(shown, 20);
+        assert!(using_proxy, "expected scrub to use cached proxy");
+        drop(scrub);
+
+        // 3. Move source file to trigger missing-media detection, inspect, then relink cleanly.
+        let moved_dir = unicode_dir.join("thư mục mới");
+        std::fs::create_dir_all(&moved_dir)?;
+        let moved_clip = moved_dir.join("mẫu gốc đã chuyển.mp4");
+        std::fs::rename(&clip_copy, &moved_clip)?;
+        assert!(Project::open(&rvt).is_err());
+        let mut offline = Project::open_allowing_missing(&rvt)?;
+        assert_eq!(offline.missing_media().len(), 1);
+        assert_eq!(offline.relink("--all-missing", &moved_clip)?, 1);
+        assert!(!offline.has_missing_media());
+        offline.save(&rvt, true)?;
+        assert_eq!(Project::open(&rvt)?, offline);
+
+        // 4. Export full-res rotated MP4 directly to a Unicode path (never proxy resolution).
+        let out_mp4 = unicode_dir.join("xuất thử.mp4");
+        mp4::export(&offline, &out_mp4, |_| Ok(()))?;
+        assert_eq!(Decoder::open(&out_mp4)?.info(), offline.info());
+
+        // 5. Ensure clear_cache_in cleans up the isolated cache directory.
+        let cancel = AtomicBool::new(false);
+        assert!(
+            rust_video_engine::proxy::ensure_cached(
+                &moved_clip,
+                Decoder::open(&moved_clip)?.info(),
+                &proxy_dir,
+                &cancel
+            )?
+            .is_some()
+        );
+        assert!(rust_video_engine::proxy::clear_cache_in(&proxy_dir)? >= 1);
         Ok(())
     }
 }

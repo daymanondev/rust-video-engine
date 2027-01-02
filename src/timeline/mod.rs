@@ -3,10 +3,47 @@ use crate::decode::{Decoder, Info};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recovered {
+    pub project: Project,
+    pub lane: usize,
+    pub frame: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Autosave {
+    version: u32,
+    base: Project,
+    project: Project,
+    #[serde(default)]
+    lane: usize,
+    #[serde(default)]
+    frame: u32,
+}
+
+fn resolve_clip_path(base_dir: &Path, raw: &Path) -> Result<PathBuf> {
+    let joined = base_dir.join(raw);
+    if joined.is_file() {
+        return Ok(joined.canonicalize()?);
+    }
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
 
 pub const MAX_TRACKS: usize = 16;
 
@@ -244,6 +281,128 @@ impl Project {
         Ok(())
     }
 
+    pub fn check_present_media(&self) -> Result<()> {
+        self.validate()?;
+        let mut known = HashMap::new();
+        for c in self.tracks.iter().flatten() {
+            if !c.path.is_file() || c.audio_only {
+                continue;
+            }
+            if !known.contains_key(&c.path) {
+                known.insert(c.path.clone(), Decoder::open(&c.path)?.info());
+            }
+            let info = known[&c.path];
+            ensure!(
+                i64::from(info.rate[0]) * i64::from(self.rate[1])
+                    == i64::from(self.rate[0]) * i64::from(info.rate[1]),
+                "Clip frame rate differs from project"
+            );
+            ensure!(
+                c.source + c.length <= info.frames,
+                "Clip exceeds video length"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn missing_media(&self) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        let mut missing = Vec::new();
+        for c in self.tracks.iter().flatten() {
+            if !c.path.is_file() && seen.insert(c.path.clone()) {
+                missing.push(c.path.clone());
+            }
+        }
+        missing
+    }
+
+    pub fn has_missing_media(&self) -> bool {
+        self.tracks.iter().flatten().any(|c| !c.path.is_file())
+    }
+
+    fn verify_clip_media(&self, clip: &Clip) -> Result<()> {
+        ensure!(
+            clip.path.is_file(),
+            "Missing media: {}",
+            clip.path.display()
+        );
+        if !clip.audio_only {
+            let info = Decoder::open(&clip.path)?.info();
+            ensure!(
+                i64::from(info.rate[0]) * i64::from(self.rate[1])
+                    == i64::from(self.rate[0]) * i64::from(info.rate[1]),
+                "Clip frame rate differs from project"
+            );
+            ensure!(
+                clip.source + clip.length <= info.frames,
+                "Clip exceeds video length"
+            );
+        } else {
+            let probe = Self {
+                version: 1,
+                size: self.size,
+                rate: self.rate,
+                tracks: vec![vec![Clip {
+                    muted: false,
+                    gain: 1.,
+                    ..clip.clone()
+                }]],
+            };
+            crate::audio::timeline::TimelineMix::open(&probe, crate::audio::EXPORT_RATE)?;
+        }
+        Ok(())
+    }
+
+    pub fn relink_path(&mut self, old_path: &Path, replacement: &Path) -> Result<usize> {
+        ensure!(
+            replacement.is_file(),
+            "Missing media: {}",
+            replacement.display()
+        );
+        let canonical = replacement.canonicalize()?;
+        let mut draft = self.clone();
+        let mut replaced = 0usize;
+        let mut touched = Vec::new();
+        for (ti, track) in draft.tracks.iter_mut().enumerate() {
+            for (ci, c) in track.iter_mut().enumerate() {
+                if c.path == old_path {
+                    c.path = canonical.clone();
+                    touched.push((ti, ci));
+                    replaced += 1;
+                }
+            }
+        }
+        ensure!(replaced > 0, "No clips matched {}", old_path.display());
+        for (ti, ci) in touched {
+            draft.verify_clip_media(&draft.tracks[ti][ci])?;
+        }
+        draft.check_present_media()?;
+        *self = draft;
+        Ok(replaced)
+    }
+
+    pub fn relink(&mut self, target: &str, replacement: &Path) -> Result<usize> {
+        let mut seen = HashSet::new();
+        let mut matched = Vec::new();
+        let target_path = Path::new(target);
+        for c in self.tracks.iter().flatten() {
+            let hit = (target == "--all-missing" && !c.path.is_file())
+                || c.path == target_path
+                || c.path.file_name().and_then(|s| s.to_str()) == Some(target);
+            if hit && seen.insert(c.path.clone()) {
+                matched.push(c.path.clone());
+            }
+        }
+        ensure!(!matched.is_empty(), "No clips matched {target}");
+        let mut draft = self.clone();
+        let mut total = 0usize;
+        for old in matched {
+            total += draft.relink_path(&old, replacement)?;
+        }
+        *self = draft;
+        Ok(total)
+    }
+
     fn insert(&mut self, lane: usize, c: Clip) -> Result<()> {
         ensure!(lane < MAX_TRACKS, "Lane outside project limit");
         if self.tracks.len() <= lane {
@@ -419,14 +578,131 @@ impl Project {
         Ok(())
     }
 
-    pub fn open(path: &Path) -> Result<Self> {
+    fn parse_at(path: &Path) -> Result<(PathBuf, Self)> {
         let path = path.canonicalize()?;
         let mut project: Self = serde_json::from_reader(std::fs::File::open(&path)?)?;
+        let base_dir = path.parent().unwrap();
         for c in project.tracks.iter_mut().flatten() {
-            c.path = path.parent().unwrap().join(&c.path).canonicalize()?;
+            c.path = resolve_clip_path(base_dir, &c.path)?;
         }
+        Ok((path, project))
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let (_, project) = Self::parse_at(path)?;
         project.check_media()?;
         Ok(project)
+    }
+
+    pub fn open_allowing_missing(path: &Path) -> Result<Self> {
+        let (_, project) = Self::parse_at(path)?;
+        project.check_present_media()?;
+        Ok(project)
+    }
+
+    fn relativize(&self, dir: &Path, forbid: Option<&Path>) -> Result<Self> {
+        let mut copy = self.clone();
+        for c in copy.tracks.iter_mut().flatten() {
+            let source = resolve_clip_path(dir, &c.path)?;
+            if let Some(out_file) = forbid {
+                ensure!(source != out_file, "Cannot replace source media");
+            }
+            c.path = pathdiff::diff_paths(&source, dir).context("Cannot make relative path")?;
+        }
+        Ok(copy)
+    }
+
+    pub fn autosave_path(path: &Path) -> PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".autosave");
+        PathBuf::from(name)
+    }
+
+    pub fn remove_autosave(path: &Path) -> Result<bool> {
+        let sidecar = Self::autosave_path(path);
+        match std::fs::remove_file(&sidecar) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn write_autosave(
+        path: &Path,
+        saved: &Self,
+        current: &Self,
+        lane: usize,
+        frame: u32,
+    ) -> Result<()> {
+        ensure!(
+            path.extension().is_some_and(|s| s == "rvt"),
+            "Expected a .rvt project"
+        );
+        if current == saved {
+            Self::remove_autosave(path)?;
+            return Ok(());
+        }
+        saved.validate()?;
+        current.validate()?;
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        let payload = Autosave {
+            version: 1,
+            base: saved.relativize(&dir, None)?,
+            project: current.relativize(&dir, None)?,
+            lane,
+            frame,
+        };
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer_pretty(&mut file, &payload)?;
+        writeln!(file)?;
+        file.as_file().sync_all()?;
+        file.persist(Self::autosave_path(path))?;
+        Ok(())
+    }
+
+    pub fn load_autosave(path: &Path, saved: &Self) -> Result<Option<Recovered>> {
+        let path = path.canonicalize()?;
+        let sidecar = Self::autosave_path(&path);
+        if !sidecar.is_file() {
+            return Ok(None);
+        }
+        let mut data: Autosave = serde_json::from_reader(std::fs::File::open(&sidecar)?)?;
+        ensure!(data.version == 1, "Unsupported autosave version");
+        let base_dir = path.parent().unwrap();
+        for c in data.base.tracks.iter_mut().flatten() {
+            c.path = resolve_clip_path(base_dir, &c.path)?;
+        }
+        for c in data.project.tracks.iter_mut().flatten() {
+            c.path = resolve_clip_path(base_dir, &c.path)?;
+        }
+        data.project.check_present_media()?;
+        ensure!(
+            &data.base == saved,
+            "Autosave belongs to a different saved revision"
+        );
+        if &data.project == saved {
+            let _ = Self::remove_autosave(&path);
+            return Ok(None);
+        }
+        let lane = data.lane.min(data.project.tracks.len() - 1);
+        let frame = data.frame.min(data.project.info().frames - 1);
+        Ok(Some(Recovered {
+            project: data.project,
+            lane,
+            frame,
+        }))
+    }
+
+    pub fn recover(path: &Path) -> Result<()> {
+        let saved = Self::open_allowing_missing(path)?;
+        let rec = Self::load_autosave(path, &saved)?
+            .with_context(|| format!("No matching autosave for {}", path.display()))?;
+        rec.project.save(path, true)?;
+        Ok(())
     }
 
     pub fn save(&self, path: &Path, replace: bool) -> Result<()> {
@@ -440,21 +716,15 @@ impl Project {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
             .canonicalize()?;
-        let mut copy = self.clone();
-        for c in copy.tracks.iter_mut().flatten() {
-            let source = c.path.canonicalize()?;
-            ensure!(
-                source != dir.join(path.file_name().unwrap()),
-                "Cannot replace source media"
-            );
-            c.path = pathdiff::diff_paths(source, &dir).context("Cannot make relative path")?;
-        }
+        let forbid = dir.join(path.file_name().unwrap());
+        let copy = self.relativize(&dir, Some(&forbid))?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer_pretty(&mut file, &copy)?;
         writeln!(file)?;
         file.as_file().sync_all()?;
         if replace {
             file.persist(path)?;
+            let _ = Self::remove_autosave(path);
         } else {
             file.persist_noclobber(path)?;
         }
@@ -691,6 +961,67 @@ mod tests {
         }
         assert!(!full.can_detach_audio(0, 10));
         assert!(full.detach_audio(0, 10).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn autosave_round_trip_rejects_mismatched_base_and_cleans_up_on_match() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let unicode_dir = dir.path().join("Dự án thử");
+        std::fs::create_dir_all(&unicode_dir)?;
+        let rvt = unicode_dir.join("cắt cảnh.rvt");
+        let media = unicode_dir.join("nguồn.mp4");
+        std::fs::write(&media, b"placeholder")?;
+
+        let mut saved = project();
+        saved.tracks[0][0].path = media.canonicalize()?;
+        saved.tracks[0][0].audio_only = true;
+        // Write raw JSON directly since media is a placeholder file.
+        std::fs::write(&rvt, serde_json::to_string_pretty(&saved)?)?;
+
+        let mut edited = saved.clone();
+        edited.edit(0, 10, Edit::ToggleMute)?;
+        Project::write_autosave(&rvt, &saved, &edited, 0, 14)?;
+        let sidecar = Project::autosave_path(&rvt);
+        assert!(sidecar.is_file());
+
+        // Matching saved baseline recovers project and clamped cursor position.
+        let rec = Project::load_autosave(&rvt, &saved)?.expect("expected recovered edits");
+        assert_eq!(rec.project, edited);
+        assert_eq!((rec.lane, rec.frame), (0, 14));
+
+        // Different saved baseline rejects stale autosave.
+        let mut diverged = saved.clone();
+        diverged.edit(0, 10, Edit::ToggleMute)?;
+        assert!(Project::load_autosave(&rvt, &diverged).is_err());
+
+        // Writing autosave equal to saved removes sidecar.
+        Project::write_autosave(&rvt, &saved, &saved, 0, 0)?;
+        assert!(!sidecar.exists());
+        assert!(Project::load_autosave(&rvt, &saved)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn open_reports_missing_media_path_and_allows_missing_inspection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rvt = dir.path().join("offline.rvt");
+        let mut p = project();
+        p.tracks[0][0].path = PathBuf::from("../moved/clip thử.mp4");
+        std::fs::write(&rvt, serde_json::to_string_pretty(&p)?)?;
+
+        let err = Project::open(&rvt).unwrap_err().to_string();
+        assert!(
+            err.contains("Missing media:") && err.contains("clip thử.mp4"),
+            "unexpected error: {err}"
+        );
+
+        let opened = Project::open_allowing_missing(&rvt)?;
+        assert!(opened.has_missing_media());
+        let missing = opened.missing_media();
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].is_absolute());
+        assert!(missing[0].ends_with("moved/clip thử.mp4"));
         Ok(())
     }
 }

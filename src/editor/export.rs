@@ -90,9 +90,9 @@ impl Job {
         match self.worker.join() {
             Ok(Ok(path)) => format!(
                 "Exported to project folder     |     {}",
-                path.file_name().unwrap().to_string_lossy()
+                super::typeface::ascii_label(&path.file_name().unwrap().to_string_lossy())
             ),
-            Ok(Err(err)) => format!("{err}"),
+            Ok(Err(err)) => super::typeface::ascii_label(&err.to_string()),
             Err(_) => "MP4 export worker failed".into(),
         }
     }

@@ -290,6 +290,7 @@ pub struct Status<'a> {
     pub snap_guide: Option<u32>,
     pub move_ghost: Option<MoveGhost>,
     pub waveforms: Option<Waveforms<'a>>,
+    pub missing: Option<&'a std::collections::HashSet<std::path::PathBuf>>,
     pub note: &'a str,
 }
 impl Panel {
@@ -358,6 +359,7 @@ impl Panel {
             snap_guide,
             move_ghost,
             waveforms,
+            missing,
             note,
         } = status;
         let mut c = Canvas {
@@ -594,13 +596,17 @@ impl Panel {
                 if draw_w <= 0. {
                     continue;
                 }
-                let color = if clip.audio_only {
+                let is_missing = missing.is_some_and(|m| m.contains(&clip.path));
+                let color = if is_missing {
+                    if clip.muted { 0x592932 } else { 0x7a2e3a }
+                } else if clip.audio_only {
                     0x1e756e
                 } else {
                     [0x385799, 0x67429a, 0x225f78, 0x93435e][index % 4]
                 };
                 c.rect(vis_left, y, draw_w, clip_h, color);
-                if draw_w >= 3.
+                if !is_missing
+                    && draw_w >= 3.
                     && let Some(wf) = waveforms.and_then(|w| w.get(&clip.path))
                     && !wf.is_empty()
                 {
@@ -719,6 +725,16 @@ impl Panel {
                 c.text(Button, text_left, text_mid, &id, white, text_end);
                 let start = text_left + c.font.width(Button, &id) + 18.;
                 if start >= text_end {
+                    continue;
+                }
+                if is_missing {
+                    let name = clip
+                        .path
+                        .file_name()
+                        .map(|s| super::typeface::ascii_label(&s.to_string_lossy()))
+                        .unwrap_or_else(|| "file".into());
+                    let label = format!("MISSING  {name}");
+                    c.text(Body, start, text_mid, &label, 0xffd1d6, text_end);
                     continue;
                 }
                 let source = if clip.turn == 0 {
@@ -925,6 +941,7 @@ mod tests {
                         snap_guide: None,
                         move_ghost: None,
                         waveforms: None,
+                        missing: None,
                         note: super::super::HELP,
                     },
                 );
@@ -968,6 +985,7 @@ mod tests {
                 snap_guide: Some(25),
                 move_ghost: None,
                 waveforms: None,
+                missing: None,
                 note: super::super::HELP,
             },
         );
@@ -1022,6 +1040,7 @@ mod tests {
                 snap_guide: None,
                 move_ghost: None,
                 waveforms: None,
+                missing: None,
                 note: super::super::HELP,
             },
         );
@@ -1060,6 +1079,7 @@ mod tests {
                 snap_guide: None,
                 move_ghost: None,
                 waveforms: None,
+                missing: None,
                 note: super::super::HELP,
             },
         );
@@ -1132,6 +1152,7 @@ mod tests {
                 snap_guide: None,
                 move_ghost: None,
                 waveforms: Some(Waveforms::Map(&map)),
+                missing: None,
                 note: super::super::HELP,
             },
         );
@@ -1190,6 +1211,7 @@ mod tests {
                 snap_guide: None,
                 move_ghost: None,
                 waveforms: Some(Waveforms::Map(&map)),
+                missing: None,
                 note: super::super::HELP,
             },
         );
@@ -1285,6 +1307,7 @@ mod tests {
                     snap_guide: None,
                     move_ghost: None,
                     waveforms: None,
+                    missing: None,
                     note: super::super::HELP,
                 },
             );
