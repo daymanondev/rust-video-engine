@@ -8,7 +8,7 @@ from p5_report import check, load, p95, resources, write_csv
 from p52_report import LIVE, PARTS, show, values
 from p54_report import memory
 from p56_chart import chart
-from p56_run import END, PROBE_END, PROBES, TRACKS, rate
+from p56_run import END, PROBE_END, PROBES, TRACKS, attempts, build_of, pair
 
 
 def timings(rows):
@@ -28,7 +28,7 @@ def process(folder, stem, lanes, end, expected=None):
     check(len(rates) == 1 and 8000 <= int(rates[0]) <= 192000, stem)
     cost = resources(log, 'process')
     memory(folder, stem, cost)
-    before = stem.removeprefix('repeat-').startswith('before-')
+    before = build_of(stem) == 'before'
     previous, attempts = 0, 1
     for r in rows:
         index = int(r['frame'])
@@ -105,18 +105,21 @@ def report(folder):
     probes, probe_rows = screen(folder)
     runs, bins, changes, extras = [], [], [], []
     for n in TRACKS:
+        selected = pair(folder, n)
+        names = attempts(folder, n)
+        check(selected and names[-1] in selected.values(), f'Expected a matched pair for {n} tracks')
+        for i, name in enumerate(names, 1):
+            if name in selected.values():
+                continue
+            expected = 0 if build_of(name) == 'before' else min(n, limit)
+            original, data = process(folder, name, n, END, expected)
+            extras.append(dict(attempt=i, **original))
+            write_csv(raw / f'extra-{i}-{build_of(name)}-{n}.csv', data)
         for build in ('before', 'after'):
             stem = f'{build}-{n}'
             expected = 0 if build == 'before' else min(n, limit)
-            actual = stem
-            if (folder / ('repeat-' + stem + '.csv')).exists():
-                check(rate(folder, f'before-{n}') != rate(folder, f'after-{n}'),
-                      'Unexpected repeat for a matched pair')
-                original, data = process(folder, stem, n, END, expected)
-                extras.append(original)
-                write_csv(raw / f'unmatched-{stem}.csv', data)
-                actual = 'repeat-' + stem
-            run, rows = process(folder, actual, n, END, expected)
+            run, rows = process(folder, selected[build], n, END, expected)
+            run['attempt'] = names.index(selected[build]) + 1
             runs.append(run)
             bins.extend(minutes(run, rows))
             write_csv(raw / f'{stem}.csv', rows)
@@ -146,14 +149,18 @@ def report(folder):
     show(lines, ['Tracks', 'P5.5', 'P5.6'],
          ([n, f'[Before](frames/before-{n}.csv)', f'[After](frames/after-{n}.csv)'] for n in TRACKS))
     if extras:
-        write_csv(dest / 'unmatched.csv', extras)
-        lines += ['## Unmatched output rates', '',
-                  'The audio device opened at different rates across builds. Only the matching '
-                  'pairs appear in the comparison. The original processes remain in '
-                  '[the unmatched table](unmatched.csv) and the interval files below.', '']
+        write_csv(dest / 'extra.csv', extras)
+        lines += ['## Additional runs', '',
+                  'Audio output rates changed between processes. For each track count, we used '
+                  'the first run with a matching earlier rate on the other build and paired it '
+                  'with the closest such run. Attempt numbers follow execution order within '
+                  'each track count. The [extra processes](extra.csv) are excluded from the '
+                  'paired results above.', '']
+        show(lines, ['Attempt', *headers.split('|')],
+             ([r['attempt'], *(r[k] for k in fields.split())] for r in extras))
         for r in extras:
-            stem = f"{r['build']}-{r['tracks']}"
-            lines.append(f'- [{stem} at {r["audio_hz"]} Hz](frames/unmatched-{stem}.csv)')
+            stem = f"extra-{r['attempt']}-{r['build']}-{r['tracks']}"
+            lines.append(f'- [{stem} at {r["audio_hz"]} Hz](frames/{stem}.csv)')
         lines.append('')
     lines += ['## Short selection runs', '', '[Processes](probes.csv) · [Intervals](probe_frames.csv)', '',
               'These P5.6 runs stop at or past frame 360. They are separate from the sustained '

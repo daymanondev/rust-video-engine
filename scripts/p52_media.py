@@ -1,9 +1,9 @@
 """Prepare independent, local test streams from a single private 30 FPS clip."""
 
+import argparse
 import json
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 SIZES = {"hd30": (1080, 30), "hd60": (1080, 60),
@@ -11,7 +11,7 @@ SIZES = {"hd30": (1080, 30), "hd60": (1080, 60),
 TRACKS = (2, 4, 8)
 
 
-def prepare(source, folder, engine):
+def prepare(source, folder, engine, variants=SIZES):
     folder.mkdir(parents=True)
     original = folder / "original.mp4"
     shutil.copyfile(source, original)
@@ -19,7 +19,8 @@ def prepare(source, folder, engine):
         subprocess.run([engine, "timeline", "demo", folder / f"ref-{n}.rvt",
                         original, str(n), "stack"], check=True)
     template = json.loads((folder / "ref-8.rvt").read_text())
-    for name, (width, fps) in SIZES.items():
+    for name in variants:
+        width, fps = SIZES[name]
         height = width * 16 // 9
         print(f"Preparing {name}", flush=True)
         for i in range(8):
@@ -51,4 +52,10 @@ def prepare(source, folder, engine):
 
 
 if __name__ == "__main__":
-    prepare(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("engine")
+    parser.add_argument("--variant", choices=SIZES, action="append")
+    args = parser.parse_args()
+    prepare(args.source, args.folder, args.engine, args.variant or SIZES)
