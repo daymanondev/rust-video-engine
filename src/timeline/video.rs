@@ -219,7 +219,7 @@ struct Layer {
     native: Option<NativeInput>,
     high_rate: bool,
     slot: UploadSlot,
-    shared: bool,
+    release_upload: Option<mpsc::Sender<()>>,
     path: PathBuf,
     gpu: Gpu,
     request: mpsc::Sender<Request>,
@@ -235,7 +235,8 @@ impl Layer {
         native: bool,
         partner: Option<&Layer>,
     ) -> Result<Self> {
-        let (start, work) = mpsc::channel::<(crate::gpu::Upload, UploadSlot)>();
+        let (start, work) = mpsc::channel::<(crate::gpu::Upload, UploadSlot, bool)>();
+        let (release, permit) = mpsc::channel();
         let (init, metadata) = mpsc::channel();
         let (request, frames) = mpsc::channel();
         let (done, ready) = mpsc::channel();
@@ -268,7 +269,7 @@ impl Layer {
                 if native {
                     return native_worker(decoder, frames, done);
                 }
-                let Ok((upload, slot)) = work.recv() else {
+                let Ok((upload, slot, shared)) = work.recv() else {
                     return;
                 };
                 let mut decoder = if let Some(signal) = cancel {
@@ -313,8 +314,14 @@ impl Layer {
                     let result = (|| -> Result<Reply> {
                         let f = decoder.timeline_frame(frame)?;
                         let decoded = start.map(|_| Instant::now());
+                        // A shared lane may decode immediately, but cannot take
+                        // its partner's staging slot until the copy has retired.
+                        if shared {
+                            permit.recv().context("Upload batch cancelled")?;
+                        }
+                        let uploading = start.map(|_| Instant::now());
                         // A busy or oversized buffer uses the original path.
-                        // Never wait for a mapping or omit a picture.
+                        // Fall back to a direct write when no buffer is mapped.
                         let staged = slot.take().or_else(|| {
                             // A GPU copy can complete while FFmpeg is decoding.
                             if high_rate && next.is_some() {
@@ -329,8 +336,8 @@ impl Layer {
                         } else {
                             upload.write(&f);
                         }
-                        let (decode, upload) = match (start, decoded) {
-                            (Some(a), Some(b)) => (b - a, b.elapsed()),
+                        let (decode, upload) = match (start, decoded, uploading) {
+                            (Some(a), Some(b), Some(c)) => (b - a, c.elapsed()),
                             _ => Default::default(),
                         };
                         let direct = usize::from(staged.is_none());
@@ -401,7 +408,7 @@ impl Layer {
                 let _ = slot.recycle.send(buffer);
             }
             start
-                .send((gpu.upload.clone(), slot.clone()))
+                .send((gpu.upload.clone(), slot.clone(), shared))
                 .map_err(|_| anyhow::anyhow!("Video worker exited"))?;
             None
         };
@@ -411,7 +418,7 @@ impl Layer {
             path: path.to_owned(),
             gpu,
             slot,
-            shared,
+            release_upload: shared.then_some(release),
             request,
             ready,
         })
@@ -631,31 +638,38 @@ impl Compositor {
                     None
                 },
             };
-            if layer.shared {
-                second.push((lane, request));
+            layer.request.send(request)?;
+            if layer.release_upload.is_some() {
+                second.push(lane);
             } else {
                 first.push(lane);
-                layer.request.send(request)?;
             }
             self.visible.push((lane, clip.rect, clip.opacity));
         }
-        self.finish(&first)?;
-        if !second.is_empty() {
-            // Retire just the first batch of copies before refilling those slots.
-            // Never change the draw order or wait for the full render pass.
-            if let Some(copy) = self.transfer.take() {
-                self.gpu
-                    .device
-                    .poll(PollType::WaitForSubmissionIndex(copy))?;
-            }
-            first.clear();
-            for (lane, request) in second {
-                self.layers[lane].as_ref().unwrap().request.send(request)?;
-                first.push(lane);
-            }
-            self.finish(&first)?;
+        if second.is_empty() {
+            return self.finish(&first);
         }
-        Ok(())
+        // Only software layers populate the staging buffers. Release the
+        // second group without waiting for native pictures to arrive.
+        let native = first.partition_point(|&lane| lane < self.native_lanes);
+        self.finish(&first[native..])?;
+        first.truncate(native);
+        // Retire just the first batch of copies before refilling those slots.
+        // Never change the draw order or wait for the full render pass.
+        if let Some(copy) = self.transfer.take() {
+            self.gpu
+                .device
+                .poll(PollType::WaitForSubmissionIndex(copy))?;
+        }
+
+        for lane in second {
+            let layer = self.layers[lane].as_ref().unwrap();
+            layer.release_upload.as_ref().unwrap().send(())?;
+            first.push(lane);
+        }
+        // Native workers were dispatched first. Bind their surfaces while the
+        // second group fills the recycled slots. Draw order stays in visible.
+        self.finish(&first)
     }
     fn finish(&mut self, batch: &[usize]) -> Result<()> {
         let mut result = Ok(());
@@ -841,6 +855,39 @@ mod tests {
         compare_native_draws(8, &[0, 4])
     }
 
+    // Withhold a native reply until the second software batch has returned.
+    // The timeout only bounds a deadlock if the old ordering comes back.
+    fn prepare_with_delayed_native(video: &mut Compositor, project: &Project) -> Result<()> {
+        let mut intercept = |lane: usize| {
+            let (tx, rx) = mpsc::channel();
+            let real = std::mem::replace(&mut video.layers[lane].as_mut().unwrap().ready, rx);
+            (tx, real)
+        };
+        let (send_native, native) = intercept(0);
+        let (send_shared, shared) = intercept(5);
+        let bridge = thread::spawn(move || {
+            let reply = shared
+                .recv_timeout(Duration::from_secs(5))
+                .expect("The second batch waited on a native reply");
+            assert!(matches!(
+                &reply,
+                Ok(Reply {
+                    picture: Picture::Uploaded(Some(_)),
+                    ..
+                })
+            ));
+            assert!(send_shared.send(reply).is_ok());
+            assert!(send_native.send(native.recv().unwrap()).is_ok());
+            (native, shared)
+        });
+        let result = video.prepare_playback(project, 1);
+        let (native, shared) = bridge.join().expect("Mixed playback dependency failed");
+        video.layers[0].as_mut().unwrap().ready = native;
+        video.layers[5].as_mut().unwrap().ready = shared;
+        assert_eq!(result?, 8);
+        Ok(())
+    }
+
     fn compare_native_draws(lanes: usize, counts: &[usize]) -> Result<()> {
         use sha2::{Digest, Sha256};
 
@@ -880,7 +927,15 @@ mod tests {
                 video.draw(&view, project.size, false)?;
                 if let Some(&next) = frames.get(i + 1) {
                     // Rebind before readback to exercise in-flight lifetime.
-                    let visible = if count == 0 || frame == 42 {
+                    let visible = if i == 0
+                        && lanes == 8
+                        && count == 4
+                        && video.layers[5].as_ref().unwrap().release_upload.is_some()
+                        && info.width * info.height == 3840 * 2160
+                    {
+                        prepare_with_delayed_native(&mut video, &project)?;
+                        lanes
+                    } else if count == 0 || frame == 42 {
                         video.prepare(&project, next)?
                     } else {
                         video.prepare_playback(&project, next)?
