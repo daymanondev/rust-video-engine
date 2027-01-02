@@ -65,7 +65,7 @@ To enable half-size previews for your own source, run the following command befo
 scripts/proxy.sh input.mp4
 ```
 
-The script creates a sibling `input.mp4.proxy.mp4` with the VideoToolbox H.264 encoder. It leaves existing files alone. Prepare one proxy per source. The editor checks freshness, dimensions, aspect ratio, rate and frame count at the start of a drag. Sources without a usable proxy fall back to full-size decoding. The editor does not transcode files on a pointer event.
+The script creates a sibling `input.mp4.proxy.mp4` with the VideoToolbox H.264 encoder. It leaves existing files alone. Prepare one proxy per source. The editor checks freshness, dimensions, aspect ratio, rate and frame count at the start of a drag. Sources without a usable sibling proxy automatically generate a half-size proxy in the background inside a managed cache directory (`RVE_PROXY_DIR`, or the system temp directory under `rust-video-engine-proxies`), capped at 256 MiB with least-recently-used eviction. Set `RVE_AUTO_PROXY=0` to disable background generation. Run `timeline proxy PROJECT.rvt` to warm the cache ahead of time or `timeline clear-proxies` to remove cached files. Manual sibling proxies always take precedence, and exports continue to use the originals.
 
 A drag uses a separate worker group. One request can be in flight while the newest pointer position replaces pending input. The editor samples motion after an initial 66 ms window and then at intervals of at least 33 ms. Superseded work can stop between decoder operations. Input sampling, event dispatch and display refresh add latency beyond the [offscreen scrub measurements](p51.md).
 
@@ -140,6 +140,11 @@ The inspector strip directly below the toolbar acts on the clip selected at the 
 - **Detach Audio (`D`).** Moves the selected video clip's audio (preserving its source range, gain and mute state) onto the first non-overlapping audio-only track below it, creating a new track if needed (up to the 16-track limit). The original video clip's gain drops to `0%` to prevent audio doubling and clears its waveform. The operation checks that the media contains audio samples in that range and counts as one undo step.
 - **Volume and Opacity sliders.** Drag either slider for live visual feedback (waveform height updates immediately; video opacity updates live in the viewer). Releasing commits one undo step. Press **Escape** while dragging to cancel without changing the project or redo history. The **Minus / Equals** and **Left / Right bracket** shortcuts continue to adjust levels in 5% steps.
 
+## Autosave, crash recovery and missing media
+
+- **Autosave and crash recovery.** While the editor has unsaved changes, it writes an atomic recovery sidecar at `<project>.rvt.autosave` about 1.5 seconds after the last edit (and immediately when prompted before closing). Saving (**S**), undoing back to the saved state, or confirming discard (pressing **Escape** or closing twice) removes the sidecar. Reopening after an unexpected exit automatically loads the recovered timeline as unsaved edits with the saved file preserved underneath, so **Command+Z** reverts directly to the saved version, **S** saves the recovered edits, or closing twice discards them. Run `timeline recover PROJECT.rvt` from the CLI to apply a matching autosave directly to the project file.
+- **Missing media and relinking.** If a referenced file is moved or missing when opening the editor, the project still opens with missing clips highlighted in crimson (`MISSING <filename>`). Playback skips missing clips and export is blocked until every clip is online. Drop a replacement file onto the window to relink it (matched by filename, or automatically when only one file is missing), restore the original file and refocus the window to reconnect automatically, or run `timeline relink PROJECT.rvt TARGET NEW_FILE` (`--all-missing` matches all offline clips). Non-ASCII and macOS NFD filenames remain intact in UTF-8 on disk and in `.rvt` files while folding cleanly to ASCII inside the timeline UI.
+
 ## Undo and redo
 
 Click **Undo** or press **Command+Z**. Use **Redo** or **Command+Shift+Z** to reapply the change. The same shortcuts work with Control in place of Command. A dimmed button means there is no step available in that direction.
@@ -193,6 +198,10 @@ Run `timeline COMMAND PROJECT.rvt` followed by the arguments below. Tracks start
 | `move` | `TRACK FRAME DEST START` | Set the destination track and new start |
 | `trim` | `TRACK FRAME SKIP LENGTH` | Drop SKIP frames at the beginning and keep LENGTH. The start advances by SKIP |
 | `levels` | `TRACK FRAME OPACITY GAIN` | Set both values in the range 0–1 |
+| `recover` | None | Apply a matching `.rvt.autosave` recovery file and save |
+| `relink` | `TARGET NEW_FILE` | Relink matching clips (exact path, filename or `--all-missing`) |
+| `proxy` | None | Build or verify cached half-size proxies for all video clips |
+| `clear-proxies` | None | Remove cached automatic proxy files (no project argument) |
 | `frame`, `poster` | `FRAME OUTPUT.png` | Export a full-canvas composite or a 1000 × 820 editor preview |
 | `wav` | `OUTPUT.wav` | Export a stereo 48 kHz PCM16 mix |
 | `mp4` | `OUTPUT.mp4` | Export the full timeline with H.264 video and AAC audio |
