@@ -1423,3 +1423,174 @@ pub fn poster(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_video_engine::{
+        audio::{EXPORT_RATE, timeline::TimelineMix},
+        decode::Decoder,
+        timeline::mp4,
+    };
+
+    #[test]
+    #[ignore = "requires VIDEO_SAMPLE with at least 1000 frames, Metal and FFmpeg"]
+    fn p72_zoom_scroll_move_trim_snap_and_mp4_round_trip() -> Result<()> {
+        let source = PathBuf::from(std::env::var_os("VIDEO_SAMPLE").unwrap());
+        let mut p = Project::demo(&source, 1, 90, false)?;
+        let seg = p.tracks[0][0].clone();
+        p.add(
+            0,
+            Clip {
+                at: 90,
+                source: 270,
+                length: 90,
+                ..seg.clone()
+            },
+        )?;
+        p.add(
+            0,
+            Clip {
+                at: 180,
+                source: 600,
+                length: 90,
+                ..seg.clone()
+            },
+        )?;
+        p.add(
+            1,
+            Clip {
+                at: 45,
+                source: 900,
+                length: 60,
+                gain: 0.0,
+                opacity: 0.5,
+                rect: [0.55, 0.05, 0.4, 0.4],
+                ..seg
+            },
+        )?;
+        let original = p.clone();
+        let mut history = History::new(&p);
+
+        // 1. Zoom in 3x around pointer and exercise horizontal scrolling + scrollbar mapping.
+        let width = 1000.0;
+        let total = p.info().frames;
+        assert_eq!(total, 270);
+        let mut view = view::View::fit();
+        assert!(view.zoom_at(3.0, 400.0, width, total));
+        assert!(view.is_zoomed(total));
+        assert!(view.scroll_pixels(200.0, width, total));
+        let (thumb_left, thumb_w) = view.scrollbar_thumb(total, width);
+        let shifted = thumb_left + 120.0;
+        let start = view.start_from_thumb_left(shifted, total, width);
+        assert!(view.set_start(start, total));
+        let (round_left, _) = view.scrollbar_thumb(total, width);
+        assert!((round_left - shifted).abs() < 0.01);
+        assert!((view.scrollbar_thumb(total, width).1 - thumb_w).abs() < 0.01);
+
+        // 2. Move Track 2 overlay clip near frame 90 seam on Track 1 -> snaps to exact frame 90.
+        view.reset();
+        let fit_scale = view.scale(total, width);
+        let mut drag = MoveDrag::start(&p, 1, 0, fit_scale.x_of(75.0), fit_scale, 0);
+        assert!(drag.update(fit_scale.x_of(75.0 + 44.0), 1, true));
+        assert_eq!(drag.target_at, 90);
+        assert_eq!(drag.snapped, Some(90));
+        assert!(snap::move_valid(&p, 1, 0, 1, 90, 60));
+        assert!(!snap::move_valid(&p, 1, 0, 0, 90, 60));
+
+        let before_move = Position { lane: 1, frame: 75 };
+        let after_move = history
+            .apply(
+                &mut p,
+                before_move,
+                Change::Clip(Edit::Move { lane: 1, at: 90 }),
+            )?
+            .unwrap();
+        assert_eq!(p.tracks[1][0].at, 90);
+        let after_move_project = p.clone();
+
+        // 3. Zoomed trim on Track 1 clip 3 end edge with playhead at frame 240.
+        let mut zoom = view::View::fit();
+        zoom.zoom_on_frame(2.5, 240, width, total);
+        let zoom_scale = zoom.scale(total, width);
+        let origin_x = zoom_scale.x_of(270.0) - 2.0;
+        let near_240 = origin_x - (29.5 * zoom_scale.px_per_frame) as f32;
+        let mut trim = trim::Trim::start(&p, 0, 2, trim::Edge::End, origin_x, zoom_scale, 240)?;
+        assert!(trim.update(near_240, true));
+        assert_eq!(trim.preview.tracks[0][2].end(), 240);
+        assert_eq!(trim.snapped, Some(240));
+        // Alt bypass moves off 240 without snapping.
+        assert!(trim.update(near_240, false));
+        assert_eq!(trim.snapped, None);
+        assert_eq!(trim.preview.tracks[0][2].end(), 241);
+        // Cancel by dropping without recording leaves project unchanged.
+        drop(trim);
+        assert_eq!(p, after_move_project);
+
+        // Commit the snapped trim (270 -> 240 frames = 8.0s).
+        let mut committed =
+            trim::Trim::start(&p, 0, 2, trim::Edge::End, origin_x, zoom_scale, 240)?;
+        assert!(committed.update(near_240, true));
+        assert_eq!(committed.preview.info().frames, 240);
+        let after_trim = history
+            .record(&mut p, after_move, committed.position(), committed.preview)
+            .unwrap();
+        assert_eq!(after_trim.frame, 239);
+        assert_eq!(p.info().frames, 240);
+        let edited = p.clone();
+
+        // 4. Undo and redo restore both edits in one step each.
+        assert_eq!(history.restore(&mut p, Direction::Undo), Some(after_move));
+        assert_eq!(p, after_move_project);
+        assert_eq!(history.restore(&mut p, Direction::Undo), Some(before_move));
+        assert_eq!(p, original);
+        assert_eq!(history.restore(&mut p, Direction::Redo), Some(after_move));
+        assert_eq!(history.restore(&mut p, Direction::Redo), Some(after_trim));
+        assert_eq!(p, edited);
+
+        // 5. Render zoomed panel with MoveGhost and snap guide at both 1000x820 and 800x620.
+        let gpu = gpu::Gpu::new(&gpu::instance(), p.info(), None)?;
+        let panel = panel::Panel::new(&gpu, 1.);
+        for [w, h] in [[1000u32, 820u32], [800u32, 620u32]] {
+            let target = gpu.target_size([w, h]);
+            panel.draw(
+                &gpu,
+                &target.create_view(&Default::default()),
+                [w as f32, h as f32],
+                &p,
+                panel::Status {
+                    timeline_frames: Some(270),
+                    view: zoom,
+                    frame: 240,
+                    lane: 0,
+                    playing: false,
+                    history: Some(&history),
+                    snap_enabled: true,
+                    snap_guide: Some(240),
+                    move_ghost: Some(panel::MoveGhost {
+                        lane: 1,
+                        at: 90,
+                        length: 60,
+                        valid: true,
+                    }),
+                    note: HELP,
+                },
+            );
+            let _ = gpu.readback(&target)?;
+        }
+
+        // 6. Export MP4 and confirm video info and non-empty 48 kHz stereo audio.
+        let dir = tempfile::tempdir()?;
+        let movie = dir.path().join("p72.mp4");
+        mp4::export(&p, &movie, |_| Ok(()))?;
+        let out_info = Decoder::open(&movie)?.info();
+        assert_eq!(out_info, p.info());
+        assert_eq!(out_info.frames, 240);
+        let decoded = Project::from_video(&movie)?;
+        let mix = TimelineMix::open(&decoded, EXPORT_RATE)?;
+        let mut block = [0.0f32; 4096];
+        mix.render(EXPORT_RATE as usize, &mut block);
+        assert!(block.iter().any(|&s| s.abs() > 0.001));
+        Ok(())
+    }
+}
