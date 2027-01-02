@@ -10,6 +10,9 @@ use std::path::Path;
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, rest @ ..] if cmd == "dialogue-worker" => {
+            rust_video_engine::dialogue::run_worker(rest)
+        }
         [cmd] if cmd == "mcp" => rust_video_engine::mcp::serve_stdio(),
         [cmd, rest @ ..] if cmd == "timeline" => timeline_cli::run(rest),
         [cmd, file, out] if cmd == "extract" => {

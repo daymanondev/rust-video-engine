@@ -148,6 +148,8 @@ pub struct ClipSnapshot {
     pub turn: u8,
     pub degrees: u16,
     pub audio_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dialogue: bool,
     pub ducked: bool,
     pub envelope_points: usize,
 }
@@ -360,6 +362,20 @@ impl Patch {
                             .into_owned();
                     }
                 }
+                Operation::IsolateDialogue {
+                    model, output_path, ..
+                } => {
+                    if let Some(m) = model.as_mut()
+                        && crate::dialogue::ModelSpec::is_path(m)
+                    {
+                        *m = resolve_relative_to(base_dir, Path::new(m.trim()))
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                    if let Some(p) = output_path.as_mut() {
+                        *p = resolve_relative_to(base_dir, p);
+                    }
+                }
                 _ => {}
             }
         }
@@ -517,6 +533,23 @@ pub enum Operation {
         clip_id: String,
         #[serde(default, alias = "audio_id")]
         audio_id: Option<String>,
+    },
+    #[serde(
+        alias = "isolate_dialogue",
+        alias = "keep_dialogue",
+        alias = "keepDialogue"
+    )]
+    IsolateDialogue {
+        #[serde(alias = "clip_id")]
+        clip_id: String,
+        #[serde(default, alias = "audio_id")]
+        audio_id: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default, alias = "output_path")]
+        output_path: Option<PathBuf>,
+        #[serde(default)]
+        gain: Option<f32>,
     },
     #[serde(alias = "duck_music")]
     DuckMusic {
@@ -686,6 +719,10 @@ fn operation_label(op: &Operation) -> String {
         ),
         Operation::ReplaceAudio { clip_id, .. } => format!("replaceAudio {clip_id}"),
         Operation::DetachAudio { clip_id, .. } => format!("detachAudio {clip_id}"),
+        Operation::IsolateDialogue { clip_id, model, .. } => format!(
+            "isolateDialogue {clip_id} model={}",
+            model.as_deref().unwrap_or("bandit")
+        ),
         Operation::DuckMusic {
             clip_id,
             reduction_db,
@@ -799,6 +836,7 @@ impl Project {
                     turn: c.turn,
                     degrees: u16::from(c.turn) * 90,
                     audio_only: c.audio_only,
+                    dialogue: c.dialogue,
                     ducked: c.is_ducked(),
                     envelope_points: c.envelope.len(),
                 });

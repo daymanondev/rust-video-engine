@@ -32,10 +32,12 @@ const DETACH_X: f32 = 160.;
 const DETACH_W: f32 = 104.;
 const DUCK_X: f32 = 270.;
 const DUCK_W: f32 = 68.;
-const SLIDERS_LEFT: f32 = 348.;
-const SLIDER_GAP: f32 = 16.;
-const VOL_LABEL_W: f32 = 80.;
-const OP_LABEL_W: f32 = 94.;
+pub(super) const DIALOGUE_X: f32 = 344.;
+pub(super) const DIALOGUE_W: f32 = 96.;
+const SLIDERS_LEFT: f32 = 450.;
+const SLIDER_GAP: f32 = 14.;
+const VOL_LABEL_W: f32 = 76.;
+const OP_LABEL_W: f32 = 90.;
 pub const RULER: f32 = 62.;
 pub const TOOLS: f32 = 79.;
 pub const SCROLLBAR: f32 = 14.;
@@ -43,6 +45,14 @@ const SNAP_PILL_W: f32 = 46.;
 const SNAP_PILL_H: f32 = 17.;
 const CC_PILL_W: f32 = 34.;
 const PILL_GAP: f32 = 6.;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DialogueUi<'a> {
+    pub label: &'a str,
+    pub active: bool,
+    pub running: bool,
+    pub interactive: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SliderKind {
@@ -55,6 +65,7 @@ pub(super) enum InspectorHit {
     Rotate,
     DetachAudio,
     Duck,
+    Dialogue,
     Slider(SliderKind),
 }
 
@@ -90,6 +101,7 @@ pub(super) fn inspector_at(
     p: &Project,
     lane: usize,
     frame: u32,
+    dialogue_interactive: bool,
 ) -> Option<InspectorHit> {
     if !(INSPECTOR_Y..INSPECTOR_Y + INSPECTOR_H).contains(&y_rel) {
         return None;
@@ -104,6 +116,11 @@ pub(super) fn inspector_at(
         }
         if (DUCK_X..DUCK_X + DUCK_W).contains(&x) && p.can_duck(lane, frame) {
             return Some(InspectorHit::Duck);
+        }
+        if (DIALOGUE_X..DIALOGUE_X + DIALOGUE_W).contains(&x)
+            && (dialogue_interactive || p.can_isolate_dialogue(lane, frame))
+        {
+            return Some(InspectorHit::Dialogue);
         }
     }
     let (_, v_left, v_right) = slider_track(width, SliderKind::Volume);
@@ -305,6 +322,7 @@ pub struct Status<'a> {
     pub move_ghost: Option<MoveGhost>,
     pub waveforms: Option<Waveforms<'a>>,
     pub missing: Option<&'a std::collections::HashSet<std::path::PathBuf>>,
+    pub dialogue: Option<DialogueUi<'a>>,
     pub note: &'a str,
 }
 impl Panel {
@@ -385,6 +403,7 @@ impl Panel {
             move_ghost,
             waveforms,
             missing,
+            dialogue,
             note,
         } = status;
         let mut c = Canvas {
@@ -518,6 +537,44 @@ impl Panel {
             [DUCK_X + DUCK_W / 2., top + INSPECTOR_MID_Y],
             if ducked { "Ducked" } else { "Duck" },
             if duck_enabled { white } else { 0x6f7c91 },
+        );
+        let can_voice = p.can_isolate_dialogue(lane, frame);
+        let voice_kept = p.has_isolated_dialogue(lane, frame);
+        let (voice_label, voice_bg, voice_fg) = if let Some(d) = dialogue {
+            let bg = if d.active {
+                0x276456
+            } else if d.running {
+                0x354660
+            } else if d.interactive || can_voice {
+                0x293241
+            } else {
+                0x1b222d
+            };
+            let fg = if d.active || d.running || d.interactive || can_voice {
+                white
+            } else {
+                0x6f7c91
+            };
+            (d.label, bg, fg)
+        } else if voice_kept && !can_voice {
+            ("Voice Kept", 0x276456, white)
+        } else if can_voice {
+            ("Keep Voice", 0x293241, white)
+        } else {
+            ("Keep Voice", 0x1b222d, 0x6f7c91)
+        };
+        c.rect(
+            DIALOGUE_X,
+            top + INSPECTOR_BTN_Y,
+            DIALOGUE_W,
+            INSPECTOR_BTN_H,
+            voice_bg,
+        );
+        c.centered(
+            Hint,
+            [DIALOGUE_X + DIALOGUE_W / 2., top + INSPECTOR_MID_Y],
+            voice_label,
+            voice_fg,
         );
         for (kind, enabled, value, label, fill_color, thumb_color) in [
             (
@@ -1055,6 +1112,7 @@ mod tests {
                         move_ghost: None,
                         waveforms: None,
                         missing: None,
+                        dialogue: None,
                         note: super::super::HELP,
                     },
                 );
@@ -1100,6 +1158,7 @@ mod tests {
                 move_ghost: None,
                 waveforms: None,
                 missing: None,
+                dialogue: None,
                 note: super::super::HELP,
             },
         );
@@ -1156,6 +1215,7 @@ mod tests {
                 move_ghost: None,
                 waveforms: None,
                 missing: None,
+                dialogue: None,
                 note: super::super::HELP,
             },
         );
@@ -1196,6 +1256,7 @@ mod tests {
                 move_ghost: None,
                 waveforms: None,
                 missing: None,
+                dialogue: None,
                 note: super::super::HELP,
             },
         );
@@ -1225,6 +1286,7 @@ mod tests {
         // Lane 1: active audio-only with gain 1.0
         p.tracks.push(vec![rust_video_engine::timeline::Clip {
             audio_only: true,
+            dialogue: false,
             gain: 1.0,
             turn: 0,
             ..clip_tmpl.clone()
@@ -1270,6 +1332,7 @@ mod tests {
                 move_ghost: None,
                 waveforms: Some(Waveforms::Map(&map)),
                 missing: None,
+                dialogue: None,
                 note: super::super::HELP,
             },
         );
@@ -1330,6 +1393,7 @@ mod tests {
                 move_ghost: None,
                 waveforms: Some(Waveforms::Map(&map)),
                 missing: None,
+                dialogue: None,
                 note: super::super::HELP,
             },
         );
@@ -1371,51 +1435,71 @@ mod tests {
 
             // Active video clip enables all inspector controls (including Duck when another audio track overlaps).
             assert_eq!(
-                inspector_at(ROTATE_X + 10., 47., w, &p, 0, 15),
+                inspector_at(ROTATE_X + 10., 47., w, &p, 0, 15, false),
                 Some(InspectorHit::Rotate)
             );
             assert_eq!(
-                inspector_at(DETACH_X + 10., 47., w, &p, 0, 15),
+                inspector_at(DETACH_X + 10., 47., w, &p, 0, 15, false),
                 Some(InspectorHit::DetachAudio)
             );
             assert_eq!(
-                inspector_at(DUCK_X + 10., 47., w, &p, 0, 15),
+                inspector_at(DUCK_X + 10., 47., w, &p, 0, 15, false),
                 Some(InspectorHit::Duck)
             );
             assert_eq!(
-                inspector_at(v_left + 10., 47., w, &p, 0, 15),
+                inspector_at(DIALOGUE_X + 10., 47., w, &p, 0, 15, false),
+                Some(InspectorHit::Dialogue)
+            );
+            assert_eq!(
+                inspector_at(v_left + 10., 47., w, &p, 0, 15, false),
                 Some(InspectorHit::Slider(SliderKind::Volume))
             );
             assert_eq!(
-                inspector_at(o_left + 10., 47., w, &p, 0, 15),
+                inspector_at(o_left + 10., 47., w, &p, 0, 15, false),
                 Some(InspectorHit::Slider(SliderKind::Opacity))
             );
 
-            // Audio-only clip enables Duck and Volume only.
-            assert_eq!(inspector_at(ROTATE_X + 10., 47., w, &p, 1, 15), None);
-            assert_eq!(inspector_at(DETACH_X + 10., 47., w, &p, 1, 15), None);
+            // Audio-only clip enables Duck, Keep Voice, and Volume only.
+            assert_eq!(inspector_at(ROTATE_X + 10., 47., w, &p, 1, 15, false), None);
+            assert_eq!(inspector_at(DETACH_X + 10., 47., w, &p, 1, 15, false), None);
             assert_eq!(
-                inspector_at(DUCK_X + 10., 47., w, &p, 1, 15),
+                inspector_at(DUCK_X + 10., 47., w, &p, 1, 15, false),
                 Some(InspectorHit::Duck)
             );
             assert_eq!(
-                inspector_at(v_left + 10., 47., w, &p, 1, 15),
+                inspector_at(DIALOGUE_X + 10., 47., w, &p, 1, 15, false),
+                Some(InspectorHit::Dialogue)
+            );
+            assert_eq!(
+                inspector_at(v_left + 10., 47., w, &p, 1, 15, false),
                 Some(InspectorHit::Slider(SliderKind::Volume))
             );
-            assert_eq!(inspector_at(o_left + 10., 47., w, &p, 1, 15), None);
+            assert_eq!(inspector_at(o_left + 10., 47., w, &p, 1, 15, false), None);
 
-            // Zero-gain video clip disables Detach Audio and Duck while keeping Rotate/Volume/Opacity.
-            assert_eq!(inspector_at(DETACH_X + 10., 47., w, &p, 2, 15), None);
-            assert_eq!(inspector_at(DUCK_X + 10., 47., w, &p, 2, 15), None);
+            // Zero-gain video clip disables Detach Audio, Duck, and Keep Voice (unless interactive).
+            assert_eq!(inspector_at(DETACH_X + 10., 47., w, &p, 2, 15, false), None);
+            assert_eq!(inspector_at(DUCK_X + 10., 47., w, &p, 2, 15, false), None);
             assert_eq!(
-                inspector_at(ROTATE_X + 10., 47., w, &p, 2, 15),
+                inspector_at(DIALOGUE_X + 10., 47., w, &p, 2, 15, false),
+                None
+            );
+            assert_eq!(
+                inspector_at(DIALOGUE_X + 10., 47., w, &p, 2, 15, true),
+                Some(InspectorHit::Dialogue)
+            );
+            assert_eq!(
+                inspector_at(ROTATE_X + 10., 47., w, &p, 2, 15, false),
                 Some(InspectorHit::Rotate)
             );
 
             // Empty gap disables all inspector controls.
-            assert_eq!(inspector_at(ROTATE_X + 10., 47., w, &p, 0, 0), None);
-            assert_eq!(inspector_at(DUCK_X + 10., 47., w, &p, 0, 0), None);
-            assert_eq!(inspector_at(v_left + 10., 47., w, &p, 0, 0), None);
+            assert_eq!(inspector_at(ROTATE_X + 10., 47., w, &p, 0, 0, false), None);
+            assert_eq!(inspector_at(DUCK_X + 10., 47., w, &p, 0, 0, false), None);
+            assert_eq!(
+                inspector_at(DIALOGUE_X + 10., 47., w, &p, 0, 0, false),
+                None
+            );
+            assert_eq!(inspector_at(v_left + 10., 47., w, &p, 0, 0, false), None);
 
             // Render panel and verify inspector bar background + active gold Volume bar pixels.
             let target = gpu.target_size([width, height]);
@@ -1437,6 +1521,7 @@ mod tests {
                     move_ghost: None,
                     waveforms: None,
                     missing: None,
+                    dialogue: None,
                     note: super::super::HELP,
                 },
             );
@@ -1510,6 +1595,7 @@ mod tests {
                 move_ghost: None,
                 waveforms: Some(Waveforms::Map(&map)),
                 missing: None,
+                dialogue: None,
                 note: super::super::HELP,
             },
         );

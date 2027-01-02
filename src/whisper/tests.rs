@@ -13,6 +13,7 @@ fn dummy_clip(path: &Path, at: u32, length: u32, audio_only: bool) -> crate::tim
         rect: [0.0, 0.0, 1.0, 1.0],
         turn: 0,
         audio_only,
+        dialogue: false,
         envelope: Vec::new(),
     }
 }
@@ -329,4 +330,29 @@ fn a_seam_duplicate_can_only_match_one_phrase() {
         (118_000, 200_000, vec![yes(400, 1600), yes(1600, 1900)]),
     ];
     assert_eq!(join_overlapping_chunks(&windows, 2000).len(), 2);
+}
+#[test]
+fn auto_selection_prefers_isolated_dialogue_over_music_bed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let video = dir.path().join("talk.mp4");
+    let voice = dir.path().join("voice.wav");
+    let music = dir.path().join("music.wav");
+    fs::write(&video, b"v")?;
+    write_mono_wav_16k(&voice, &vec![0.35; 16_000], 0.35)?;
+    write_mono_wav_16k(&music, &vec![0.25; 16_000], 0.25)?;
+    let mut v_clip = dummy_clip(&video, 0, 30, false);
+    v_clip.gain = 0.0;
+    let mut d_clip = dummy_clip(&voice, 0, 30, true);
+    d_clip.dialogue = true;
+    let mut m_clip = dummy_clip(&music, 0, 30, true);
+    m_clip.gain = 0.2;
+    let p: Project = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "size": [640, 360],
+        "rate": [30, 1],
+        "tracks": [[v_clip], [d_clip], [m_clip]],
+    }))?;
+    let selected = select_dialogue_clips(&p, &Scope::Auto)?;
+    assert_eq!(selected, vec![(1, 0)]);
+    Ok(())
 }

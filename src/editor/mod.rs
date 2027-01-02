@@ -1,6 +1,8 @@
 mod captions;
 use captions::ModelControls;
 mod diagnostics;
+mod dialogue;
+use dialogue::DialogueModelUi;
 mod export;
 mod history;
 pub use diagnostics::stages;
@@ -37,8 +39,7 @@ use winit::{
     window::{CursorIcon, Window, WindowId},
 };
 
-const HELP: &str =
-    "R  Rotate    |    D  Detach    |    K  Duck music    |    C  Captions    |    Cmd +/-  Zoom";
+const HELP: &str = "R  Rotate   |   D  Detach   |   K  Duck   |   V  Keep Voice   |   C  Captions   |   Cmd +/-  Zoom";
 const MOVE_THRESHOLD_PX: f32 = 3.0;
 const ZOOM_STEP: f64 = 1.4;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(1500);
@@ -303,6 +304,9 @@ struct Editor {
     transcribe: Option<transcribe::Job>,
     whisper_lang: captions::WhisperLang,
     whisper_model: captions::ModelPreset,
+    dialogue_job: Option<dialogue::Job>,
+    dialogue_preview: Option<dialogue::AbPreview>,
+    dialogue_model: rust_video_engine::dialogue::DialoguePreset,
     export: Option<export::Job>,
     history: History,
     modifiers: ModifiersState,
@@ -433,6 +437,9 @@ impl Editor {
             transcribe: None,
             whisper_lang: captions::WhisperLang::default(),
             whisper_model: captions::ModelPreset::default(),
+            dialogue_job: None,
+            dialogue_preview: None,
+            dialogue_model: rust_video_engine::dialogue::DialoguePreset::default(),
             export: None,
             modifiers: ModifiersState::empty(),
             smoke,
@@ -646,6 +653,28 @@ impl Editor {
             );
         }
         if self.mode.panel() {
+            let job_label = self.dialogue_job.as_ref().map(dialogue::Job::button_label);
+            let dialogue_ui = if let Some(label) = job_label.as_deref() {
+                Some(panel::DialogueUi {
+                    label,
+                    active: false,
+                    running: true,
+                    interactive: true,
+                })
+            } else if self
+                .dialogue_preview
+                .as_ref()
+                .is_some_and(|ab| ab.matches_clip(&self.project, pos.lane, shown))
+            {
+                Some(panel::DialogueUi {
+                    label: "Apply Voice",
+                    active: true,
+                    running: false,
+                    interactive: true,
+                })
+            } else {
+                None
+            };
             self.panel.draw(
                 &self.video.gpu,
                 &view,
@@ -668,6 +697,7 @@ impl Editor {
                     move_ghost: move_ghost.as_ref().map(|(g, _, _)| *g),
                     waveforms: self.waveforms.as_ref().map(panel::Waveforms::Cache),
                     missing: (!self.missing.is_empty()).then_some(&self.missing),
+                    dialogue: dialogue_ui,
                     note,
                 },
             );
@@ -699,13 +729,24 @@ impl Editor {
             self.window.request_redraw();
             return Ok(());
         }
+        if let Some(ab) = &self.dialogue_preview
+            && ab.matches(&self.project)
+            && (self.frame < ab.start_frame || self.frame >= ab.end_frame)
+        {
+            self.frame = ab.start_frame;
+        }
         if self.frame + 1 >= self.project.info().frames {
             self.frame = 0;
         }
         if self.audio.is_none() && (self.smoke || std::env::var("RVE_AUDIO").as_deref() != Ok("0"))
         {
+            let active_project = self
+                .dialogue_preview
+                .as_ref()
+                .filter(|ab| ab.mode_b && ab.matches(&self.project))
+                .map_or(&self.project, |ab| &ab.project_b);
             if !self.smoke && !self.missing.is_empty() {
-                let online = without_missing(&self.project, &self.missing);
+                let online = without_missing(active_project, &self.missing);
                 if online
                     .tracks
                     .iter()
@@ -717,7 +758,7 @@ impl Editor {
                         TimelineOutput::with_video(&online, false, || self.prepare(self.frame))?;
                 }
             } else {
-                let project = self.project.clone();
+                let project = active_project.clone();
                 self.audio =
                     TimelineOutput::with_video(&project, self.smoke, || self.prepare(self.frame))?;
             }
@@ -854,6 +895,85 @@ impl Editor {
                 schedule(due);
             }
         }
+        if let Some(job) = &self.dialogue_job {
+            let status = job.status();
+            let finished = job.finished();
+            if finished {
+                let job = self.dialogue_job.take().unwrap();
+                let model = job.model;
+                match job.finish(&self.project) {
+                    Ok(dialogue::Completion::Canceled) => {
+                        self.note = "Canceled dialogue isolation".into();
+                    }
+                    Ok(dialogue::Completion::Stale) => {
+                        self.note =
+                            "Project changed during dialogue isolation     |     Press V to retry"
+                                .into();
+                    }
+                    Ok(dialogue::Completion::Ready { kind, report }) => match kind {
+                        dialogue::Kind::Preview10s {
+                            lane, clip_index, ..
+                        } => match dialogue::AbPreview::from_report(
+                            &self.project,
+                            lane,
+                            clip_index,
+                            model,
+                            report,
+                        ) {
+                            Ok(ab) => {
+                                self.frame = ab.start_frame;
+                                self.view
+                                    .ensure_visible(self.frame, self.project.info().frames);
+                                self.prepared = None;
+                                self.audio = None;
+                                self.note = ab.status();
+                                self.dialogue_preview = Some(ab);
+                                if !self.smoke && self.toggle().is_err() {
+                                    self.pause();
+                                }
+                            }
+                            Err(err) => {
+                                self.note = typeface::ascii_label(&err.to_string());
+                            }
+                        },
+                        dialogue::Kind::FullClip { lane, frame, .. } => {
+                            let before = Position {
+                                lane: self.lane,
+                                frame: self.frame,
+                            };
+                            self.dialogue_preview = None;
+                            match self.history.record_dialogue(
+                                &mut self.project,
+                                before,
+                                lane,
+                                frame,
+                                report.wav_path,
+                            ) {
+                                Ok(Some(next)) => {
+                                    self.changed(next, "Isolated dialogue (muted original video)");
+                                }
+                                Ok(None) => {
+                                    self.note = "Dialogue already matches".into();
+                                }
+                                Err(err) => {
+                                    self.note = typeface::ascii_label(&err.to_string());
+                                }
+                            }
+                        }
+                    },
+                    Err(err) => {
+                        self.note = typeface::ascii_label(&err.to_string());
+                    }
+                }
+                self.window.request_redraw();
+            } else {
+                schedule(Instant::now() + Duration::from_millis(100));
+                if self.note != status {
+                    self.note = status;
+                    self.window.request_redraw();
+                }
+            }
+        }
         if let Some(job) = &self.transcribe {
             let status = job.status();
             let finished = job.finished();
@@ -966,6 +1086,21 @@ impl Editor {
             return Ok(());
         };
         let info = self.project.info();
+        if let Some(ab) = &self.dialogue_preview
+            && ab.matches(&self.project)
+            && self.frame + 1 >= ab.end_frame
+        {
+            self.frame = ab.start_frame;
+            self.view.ensure_visible(self.frame, info.frames);
+            self.prepared = None;
+            let now = self.present()?;
+            self.start = Some((self.frame, now));
+            if let Some(a) = &self.audio {
+                a.play(self.frame);
+            }
+            el.set_control_flow(ControlFlow::Poll);
+            return Ok(());
+        }
         if self.frame + 1 >= info.frames {
             ensure!(!self.smoke, "Playback ended before 150 intervals");
             let end = self.audio.as_ref().and_then(|a| a.origin()).map_or_else(
@@ -1064,6 +1199,7 @@ impl Editor {
         self.scrub = None;
         self.drag = Drag::Idle;
         self.caption_edit = None;
+        self.dialogue_preview = None;
         self.window.set_ime_allowed(false);
         self.lane = position.lane;
         self.frame = position.frame;
@@ -1146,6 +1282,101 @@ impl Editor {
         }
         Ok(())
     }
+    fn trigger_dialogue(&mut self, force_full: bool) -> Result<()> {
+        if self.modifiers.alt_key() && !force_full {
+            self.dialogue_model = self.dialogue_model.next();
+            self.dialogue_preview = None;
+            self.audio = None;
+            self.note = format!(
+                "Dialogue model: {}     |     V  Keep Voice (10s preview)",
+                self.dialogue_model.label()
+            );
+            self.window.request_redraw();
+            return Ok(());
+        }
+        if let Some(job) = &self.dialogue_job {
+            job.cancel();
+            self.note = job.status();
+            self.window.request_redraw();
+            return Ok(());
+        }
+        self.pause();
+        if let Some(ab) = self.dialogue_preview.as_ref()
+            && ab.matches_clip(&self.project, self.lane, self.frame)
+            && !force_full
+        {
+            let kind = dialogue::Kind::FullClip {
+                lane: ab.lane,
+                clip_index: ab.clip_index,
+                frame: ab.start_frame,
+            };
+            let job = dialogue::Job::start(self.project.clone(), kind, ab.model)?;
+            self.note = job.status();
+            self.dialogue_job = Some(job);
+            self.window.request_redraw();
+            return Ok(());
+        }
+        if self.dialogue_preview.is_some() {
+            self.dialogue_preview = None;
+            self.audio = None;
+        }
+        ensure!(
+            self.project.can_isolate_dialogue(self.lane, self.frame),
+            "Select an active clip with audio to isolate dialogue"
+        );
+        let clip_index = self.project.tracks[self.lane]
+            .iter()
+            .position(|c| c.contains(self.frame))
+            .context("No clip at playhead")?;
+        let clip = &self.project.tracks[self.lane][clip_index];
+        let kind = if force_full {
+            dialogue::Kind::FullClip {
+                lane: self.lane,
+                clip_index,
+                frame: self.frame,
+            }
+        } else {
+            let (start_frame, end_frame) = rust_video_engine::dialogue::preview_window(
+                clip,
+                self.frame,
+                rust_video_engine::dialogue::DEFAULT_PREVIEW_SECONDS,
+                self.project.info().fps(),
+            );
+            dialogue::Kind::Preview10s {
+                lane: self.lane,
+                clip_index,
+                start_frame,
+                end_frame,
+            }
+        };
+        let job = dialogue::Job::start(self.project.clone(), kind, self.dialogue_model)?;
+        self.note = job.status();
+        self.dialogue_job = Some(job);
+        self.window.request_redraw();
+        Ok(())
+    }
+
+    fn toggle_dialogue_ab(&mut self) -> Result<()> {
+        let Some(ab) = self.dialogue_preview.as_mut() else {
+            return Ok(());
+        };
+        if !ab.matches(&self.project) {
+            self.dialogue_preview = None;
+            return Ok(());
+        }
+        let was_playing = self.start.is_some();
+        ab.mode_b = !ab.mode_b;
+        let status = ab.status();
+        self.note = status;
+        self.audio = None;
+        if was_playing {
+            self.pause();
+            let _ = self.toggle();
+        }
+        self.window.request_redraw();
+        Ok(())
+    }
+
     fn toggle_duck(&mut self, force_refresh: bool) -> Result<()> {
         self.pause();
         let clip = self
@@ -1191,6 +1422,8 @@ impl Editor {
         if key == KeyE {
             ensure!(self.missing.is_empty(), "{}", missing_note(&self.project));
             self.transcribe = None;
+            self.dialogue_job = None;
+            self.dialogue_preview = None;
             self.drag = Drag::Idle;
             self.scrub = None;
             let job = export::Job::start(
@@ -1745,14 +1978,27 @@ impl Editor {
                     Some(panel::Tool::History(direction)) => self.restore(direction),
                     None => {}
                 }
-            } else if let Some(hit) =
-                panel::inspector_at(x, y - top, w, self.preview_project(), self.lane, self.frame)
-            {
+            } else if let Some(hit) = panel::inspector_at(
+                x,
+                y - top,
+                w,
+                self.preview_project(),
+                self.lane,
+                self.frame,
+                self.dialogue_job.is_some()
+                    || self
+                        .dialogue_preview
+                        .as_ref()
+                        .is_some_and(|ab| ab.matches_clip(&self.project, self.lane, self.frame)),
+            ) {
                 self.pause();
                 match hit {
                     panel::InspectorHit::Rotate => self.edit(Edit::Rotate)?,
                     panel::InspectorHit::DetachAudio => self.detach_audio()?,
                     panel::InspectorHit::Duck => self.toggle_duck(self.modifiers.shift_key())?,
+                    panel::InspectorHit::Dialogue => {
+                        self.trigger_dialogue(self.modifiers.shift_key())?
+                    }
                     panel::InspectorHit::Slider(kind) => {
                         if let Some(drag) =
                             LevelDrag::start(&self.project, self.lane, self.frame, kind, x, w)
@@ -1816,6 +2062,17 @@ impl Editor {
         }
         if key == KeyK && !self.modifiers.super_key() && !self.modifiers.control_key() {
             return self.toggle_duck(self.modifiers.shift_key());
+        }
+        if key == KeyV && !self.modifiers.super_key() && !self.modifiers.control_key() {
+            return self.trigger_dialogue(self.modifiers.shift_key());
+        }
+        if key == KeyA
+            && self.dialogue_preview.is_some()
+            && !self.modifiers.super_key()
+            && !self.modifiers.control_key()
+            && !self.modifiers.alt_key()
+        {
+            return self.toggle_dialogue_ab();
         }
         if matches!(key, Minus | Equal)
             && self.modifiers.alt_key()
@@ -2001,6 +2258,8 @@ impl Editor {
             self.captions_scroll = 0.0;
             self.caption_edit = None;
             self.transcribe = None;
+            self.dialogue_job = None;
+            self.dialogue_preview = None;
             self.window.set_ime_allowed(false);
             self.autosave_due = None;
             if let Some(wf) = &mut self.waveforms {
@@ -2067,6 +2326,7 @@ impl Editor {
                     turn: 0,
                     muted: false,
                     audio_only: true,
+                    dialogue: false,
                     envelope: Vec::new(),
                 }
             }
@@ -2141,6 +2401,26 @@ impl ApplicationHandler for App {
                     e.window.request_redraw();
                     return;
                 }
+                if let Some(job) = &e.dialogue_job
+                    && matches!(event, WindowEvent::KeyboardInput { .. })
+                {
+                    job.cancel();
+                    e.note = job.status();
+                    e.window.request_redraw();
+                    return;
+                }
+                if e.dialogue_preview.is_some()
+                    && matches!(event, WindowEvent::KeyboardInput { .. })
+                {
+                    e.pause();
+                    e.dialogue_preview = None;
+                    e.audio = None;
+                    e.note = HELP.into();
+                    e.window.request_redraw();
+                    return;
+                }
+                e.dialogue_job = None;
+                e.dialogue_preview = None;
                 if let Some(job) = &e.transcribe
                     && matches!(event, WindowEvent::KeyboardInput { .. })
                 {
@@ -2343,6 +2623,10 @@ impl ApplicationHandler for App {
                                 e.preview_project(),
                                 e.lane,
                                 e.frame,
+                                e.dialogue_job.is_some()
+                                    || e.dialogue_preview.as_ref().is_some_and(
+                                        |ab| ab.matches_clip(&e.project, e.lane, e.frame)
+                                    ),
                             ),
                             Some(panel::InspectorHit::Slider(_))
                         );
@@ -2527,6 +2811,7 @@ pub fn poster(
             move_ghost: None,
             waveforms: Some(panel::Waveforms::Map(&waveforms)),
             missing: None,
+            dialogue: None,
             note: HELP,
         },
     );
@@ -2685,6 +2970,7 @@ mod tests {
                     }),
                     waveforms: None,
                     missing: None,
+                    dialogue: None,
                     note: HELP,
                 },
             );
@@ -2800,6 +3086,7 @@ mod tests {
                 turn: 0,
                 muted: false,
                 audio_only: true,
+                dialogue: false,
                 envelope: Vec::new(),
             },
         )?;
@@ -2876,6 +3163,7 @@ mod tests {
                 move_ghost: None,
                 waveforms: Some(panel::Waveforms::Map(&map)),
                 missing: None,
+                dialogue: None,
                 note: HELP,
             },
         );
@@ -3276,6 +3564,7 @@ mod tests {
                 turn: 0,
                 muted: false,
                 audio_only: true,
+                dialogue: false,
                 envelope: Vec::new(),
             },
         )?;

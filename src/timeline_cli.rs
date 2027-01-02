@@ -24,6 +24,21 @@ pub fn run(args: &[String]) -> Result<()> {
             println!("Removed {removed} cached transcript file(s)");
             return Ok(());
         }
+        if cmd == "clear-dialogue-cache" {
+            let removed = rust_video_engine::dialogue::clear_cache()?;
+            println!("Removed {removed} cached dialogue file(s)");
+            return Ok(());
+        }
+        if cmd == "dialogue-models" {
+            let payload = serde_json::json!({
+                "ortLibrary": rust_video_engine::dialogue::ort_library_path().ok(),
+                "modelDir": rust_video_engine::dialogue::model_dir(),
+                "cacheDir": rust_video_engine::dialogue::cache_dir(),
+                "models": rust_video_engine::dialogue::model_statuses(),
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            return Ok(());
+        }
         if cmd == "whisper-models" {
             let payload = serde_json::json!({
                 "whisperCli": rust_video_engine::whisper::find_binary().ok(),
@@ -303,12 +318,185 @@ pub fn run(args: &[String]) -> Result<()> {
                     gain: 1.,
                     muted: false,
                     audio_only,
+                    dialogue: false,
                     envelope: Vec::new(),
                 },
             )?;
             if audio_only {
                 TimelineMix::open(&p, EXPORT_RATE)?;
             }
+        }
+        ("isolate-preview", [track, frame, out, rest_opts @ ..]) if rest_opts.len() <= 2 => {
+            let l = lane(track)?;
+            let f: u32 = frame.parse()?;
+            let seconds: f64 = match rest_opts.first() {
+                Some(s) => s.parse()?,
+                None => rust_video_engine::dialogue::DEFAULT_PREVIEW_SECONDS,
+            };
+            let model = match rest_opts.get(1) {
+                Some(m) => rust_video_engine::dialogue::ModelSpec::parse(m)?,
+                None => rust_video_engine::dialogue::ModelSpec::from_env_or_default()?,
+            };
+            let clip_index = p.tracks[l]
+                .iter()
+                .position(|c| c.contains(f))
+                .context("No clip at playhead")?;
+            let (start, end) = rust_video_engine::dialogue::preview_window(
+                &p.tracks[l][clip_index],
+                f,
+                seconds,
+                p.info().fps(),
+            );
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let report = rust_video_engine::dialogue::isolate_clip_range(
+                &p,
+                l,
+                clip_index,
+                Some((start, end)),
+                &model,
+                &cancel,
+                |stage, pct| {
+                    if pct == 0 || pct == 100 || pct % 25 == 0 {
+                        let label = match stage {
+                            rust_video_engine::dialogue::ProgressStage::PreparingAudio => {
+                                "Preparing audio"
+                            }
+                            rust_video_engine::dialogue::ProgressStage::DownloadingModel => {
+                                "Downloading model"
+                            }
+                            rust_video_engine::dialogue::ProgressStage::Isolating => {
+                                "Isolating dialogue"
+                            }
+                        };
+                        eprintln!("{label}: {pct}%");
+                    }
+                },
+            )?;
+            let published = rust_video_engine::dialogue::publish_wav_noclobber(
+                &report.wav_path,
+                Path::new(out),
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "wavPath": published,
+                    "model": report.model,
+                    "license": report.license,
+                    "startFrame": report.start_frame,
+                    "endFrame": report.end_frame,
+                    "durationSec": report.duration_sec,
+                    "stereoFrames": report.stereo_frames,
+                    "cacheHit": report.cache_hit,
+                    "inputRmsDbfs": report.input_rms_dbfs,
+                    "outputRmsDbfs": report.output_rms_dbfs,
+                    "elapsedMs": report.elapsed_ms,
+                }))?
+            );
+            return Ok(());
+        }
+        ("isolate", params @ ([] | [_] | [_, _] | [_, _, _] | [_, _, _, _])) => {
+            let (l, f, model_arg, wav_out) = match params {
+                [] => {
+                    let found = p
+                        .tracks
+                        .iter()
+                        .enumerate()
+                        .find_map(|(lane_i, track)| {
+                            track
+                                .iter()
+                                .find(|c| p.can_isolate_dialogue(lane_i, c.at))
+                                .map(|c| (lane_i, c.at))
+                        })
+                        .context("No eligible clip with audio to isolate")?;
+                    (found.0, found.1, None, None)
+                }
+                [m] => {
+                    let found = p
+                        .tracks
+                        .iter()
+                        .enumerate()
+                        .find_map(|(lane_i, track)| {
+                            track
+                                .iter()
+                                .find(|c| p.can_isolate_dialogue(lane_i, c.at))
+                                .map(|c| (lane_i, c.at))
+                        })
+                        .context("No eligible clip with audio to isolate")?;
+                    (found.0, found.1, Some(m.as_str()), None)
+                }
+                [tr, fr] => (lane(tr)?, fr.parse()?, None, None),
+                [tr, fr, m] => (lane(tr)?, fr.parse()?, Some(m.as_str()), None),
+                [tr, fr, m, out] => (
+                    lane(tr)?,
+                    fr.parse()?,
+                    Some(m.as_str()),
+                    Some(Path::new(out)),
+                ),
+                _ => bail!("Invalid isolate arguments"),
+            };
+            let model = match model_arg {
+                Some(m) => rust_video_engine::dialogue::ModelSpec::parse(m)?,
+                None => rust_video_engine::dialogue::ModelSpec::from_env_or_default()?,
+            };
+            let clip_index = p
+                .tracks
+                .get(l)
+                .and_then(|t| t.iter().position(|c| c.contains(f)))
+                .context("No clip at playhead")?;
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut last = (255u8, u32::MAX);
+            let report = rust_video_engine::dialogue::isolate_clip_range(
+                &p,
+                l,
+                clip_index,
+                None,
+                &model,
+                &cancel,
+                |stage, pct| {
+                    let key = (stage as u8, pct / 20);
+                    if key != last {
+                        last = key;
+                        let label = match stage {
+                            rust_video_engine::dialogue::ProgressStage::PreparingAudio => {
+                                "Preparing audio"
+                            }
+                            rust_video_engine::dialogue::ProgressStage::DownloadingModel => {
+                                "Downloading model"
+                            }
+                            rust_video_engine::dialogue::ProgressStage::Isolating => {
+                                "Isolating dialogue"
+                            }
+                        };
+                        eprintln!("{label}: {pct}%");
+                    }
+                },
+            )?;
+            let dest = if let Some(out) = wav_out {
+                let (dest_lane, saved_wav) = rust_video_engine::dialogue::with_new_wav(
+                    &report.wav_path,
+                    out,
+                    |published| {
+                        let dest_lane =
+                            p.apply_isolated_dialogue(l, f, published.to_path_buf(), None)?;
+                        file.save(&p)?;
+                        Ok(dest_lane)
+                    },
+                )?;
+                (dest_lane, saved_wav)
+            } else {
+                let dest_lane = p.apply_isolated_dialogue(l, f, report.wav_path.clone(), None)?;
+                file.save(&p)?;
+                (dest_lane, report.wav_path.clone())
+            };
+            println!(
+                "Isolated dialogue onto track {} (model={}, cached={}, elapsed={}ms, wav={})",
+                dest.0 + 1,
+                report.model,
+                report.cache_hit,
+                report.elapsed_ms,
+                dest.1.display()
+            );
+            return Ok(());
         }
         ("detach", [track, frame]) => {
             p.detach_audio_checked(lane(track)?, frame.parse()?)?;
@@ -363,7 +551,7 @@ pub fn run(args: &[String]) -> Result<()> {
             p.edit(lane(track)?, frame.parse()?, edit)?;
         }
         _ => bail!(
-            "Expected new, demo, inspect, propose, patch, mcp, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, duck, unduck, envelope, srt-import, srt-export, transcribe, whisper-models, clear-whisper-cache, caption-add, caption-edit, caption-retime, caption-remove, captions, recover, relink, proxy, clear-proxies, levels, frame, poster, wav, sample-wav, mp4, show, scrub or bench"
+            "Expected new, demo, inspect, propose, patch, mcp, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, isolate, isolate-preview, dialogue-models, clear-dialogue-cache, duck, unduck, envelope, srt-import, srt-export, transcribe, whisper-models, clear-whisper-cache, caption-add, caption-edit, caption-retime, caption-remove, captions, recover, relink, proxy, clear-proxies, levels, frame, poster, wav, sample-wav, mp4, show, scrub or bench"
         ),
     }
     file.save(&p)

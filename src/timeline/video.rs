@@ -867,6 +867,7 @@ mod tests {
             rect: [0., 0., 1., 1.],
             turn: 0,
             audio_only: false,
+            dialogue: false,
             envelope: Vec::new(),
         };
         let mut project = Project {

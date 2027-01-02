@@ -307,6 +307,7 @@ pub fn stages(path: &std::path::Path) -> Result<()> {
                 move_ghost: None,
                 waveforms: None,
                 missing: None,
+                dialogue: None,
                 note: HELP,
             },
         );

@@ -146,6 +146,20 @@ impl History {
         Ok(self.record(project, pos, pos, draft))
     }
 
+    pub fn record_dialogue(
+        &mut self,
+        project: &mut Project,
+        before: Position,
+        lane: usize,
+        frame: u32,
+        wav_path: std::path::PathBuf,
+    ) -> Result<Option<Position>> {
+        let mut draft = project.clone();
+        let dest = draft.apply_isolated_dialogue(lane, frame, wav_path, None)?;
+        let after = Position { lane: dest, frame };
+        Ok(self.record(project, before, after, draft))
+    }
+
     pub fn record(
         &mut self,
         project: &mut Project,

@@ -320,6 +320,7 @@ mod tests {
             rect: [0.0, 0.0, 1.0, 1.0],
             turn: 0,
             audio_only: true,
+            dialogue: false,
             envelope: Vec::new(),
         }
     }

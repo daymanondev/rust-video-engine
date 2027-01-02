@@ -86,7 +86,7 @@ fn p81_mock_whisper_mcp_cli_and_autosave_guard() -> Result<()> {
 
     mcp.notify("notifications/initialized")?;
     let list = mcp.call("tools/list", json!({}))?;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
 
     // 1. Dry-run transcribe_captions leaves the source project intact and exports SRT.
     let dry = mcp.tool(
@@ -246,6 +246,7 @@ fn p81_real_whisper_metal_cache_duck_and_mp4_round_trip() -> Result<()> {
             rect: [0.0, 0.0, 1.0, 1.0],
             turn: 0,
             audio_only: true,
+            dialogue: false,
             envelope: Vec::new(),
         },
     )?;

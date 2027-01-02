@@ -182,6 +182,19 @@ impl Batch {
             Operation::DetachAudio { clip_id, audio_id } => {
                 self.detach_audio(clip_id, audio_id.as_deref())
             }
+            Operation::IsolateDialogue {
+                clip_id,
+                audio_id,
+                model,
+                output_path,
+                gain,
+            } => self.isolate_dialogue(
+                clip_id,
+                audio_id.as_deref(),
+                model.as_deref(),
+                output_path.as_deref(),
+                *gain,
+            ),
             Operation::DuckMusic {
                 clip_id,
                 reduction_db,
@@ -476,6 +489,7 @@ impl Batch {
             rect: rect.unwrap_or([0.0, 0.0, 1.0, 1.0]),
             turn: turn.unwrap_or(0),
             audio_only: is_audio,
+            dialogue: false,
             envelope: Vec::new(),
         };
         let idx = self.insert(lane, clip, new_id)?;
@@ -544,6 +558,7 @@ impl Batch {
             rect: [0.0, 0.0, 1.0, 1.0],
             turn: 0,
             audio_only: true,
+            dialogue: false,
             envelope: Vec::new(),
         };
         let idx = self.insert(lane, clip, new_id)?;
@@ -579,6 +594,7 @@ impl Batch {
                 clip.gain = g;
             }
             clip.envelope.clear();
+            clip.dialogue = false;
             self.draft.validate()?;
             self.draft
                 .verify_clip_media(&self.draft.tracks[lane][index])?;
@@ -615,6 +631,7 @@ impl Batch {
                 rect: [0.0, 0.0, 1.0, 1.0],
                 turn: 0,
                 audio_only: true,
+                dialogue: false,
                 envelope: Vec::new(),
             };
             let idx = self.insert(dest_lane, audio_clip, new_id)?;
@@ -644,6 +661,69 @@ impl Batch {
         sync_id_insert(&mut self.clip_ids, dest_lane, dest_idx, new_id);
         self.touched_audio = true;
         self.focus = Some((dest_lane, at));
+        Ok(())
+    }
+
+    fn isolate_dialogue(
+        &mut self,
+        clip_id: &str,
+        audio_id: Option<&str>,
+        model_arg: Option<&str>,
+        output_path: Option<&Path>,
+        gain: Option<f32>,
+    ) -> Result<()> {
+        let (lane, index) = find_clip_by_id(&self.clip_ids, clip_id)?;
+        let clip_at = self.draft.tracks[lane][index].at;
+        let is_audio_only = self.draft.tracks[lane][index].audio_only;
+        let model = match model_arg {
+            Some(raw) => crate::dialogue::ModelSpec::parse(raw)?,
+            None => crate::dialogue::ModelSpec::from_env_or_default()?,
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let report = crate::dialogue::isolate_clip_range(
+            &self.draft,
+            lane,
+            index,
+            None,
+            &model,
+            &cancel,
+            |_, _| {},
+        )?;
+        let wav_path = match output_path {
+            Some(dest) => crate::dialogue::publish_wav_noclobber(&report.wav_path, dest)?,
+            None => report.wav_path,
+        };
+        let new_id = if !is_audio_only {
+            Some(register_custom_or_auto_id(
+                audio_id,
+                "c",
+                &mut self.clip_counter,
+                &mut self.used_clip_ids,
+            )?)
+        } else {
+            None
+        };
+        let dest_lane = self
+            .draft
+            .apply_isolated_dialogue(lane, clip_at, wav_path, gain)?;
+        if let Some(id) = new_id {
+            let dest_idx = self.draft.tracks[dest_lane]
+                .iter()
+                .position(|c| c.at == clip_at)
+                .context("Isolated dialogue clip missing")?;
+            sync_id_insert(&mut self.clip_ids, dest_lane, dest_idx, id);
+        } else if let Some(custom) = audio_id {
+            let assigned = register_custom_or_auto_id(
+                Some(custom),
+                "c",
+                &mut self.clip_counter,
+                &mut self.used_clip_ids,
+            )?;
+            let old = std::mem::replace(&mut self.clip_ids[lane][index], assigned);
+            self.used_clip_ids.remove(&old);
+        }
+        self.touched_audio = true;
+        self.focus = Some((dest_lane, clip_at));
         Ok(())
     }
 

@@ -156,11 +156,12 @@ pub(super) fn select_sources(
                         continue;
                     }
                     let detached = c.audio_only
-                        && detached_sources.get(&c.path).is_some_and(|ranges| {
-                            ranges.iter().any(|r| {
-                                c.source < r.end && r.start < c.source.saturating_add(c.length)
-                            })
-                        });
+                        && (c.dialogue
+                            || detached_sources.get(&c.path).is_some_and(|ranges| {
+                                ranges.iter().any(|r| {
+                                    c.source < r.end && r.start < c.source.saturating_add(c.length)
+                                })
+                            }));
                     if c.audio_only && !detached {
                         if !c.is_ducked() {
                             non_ducked_audio.push((lane, idx));

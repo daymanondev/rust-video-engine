@@ -73,6 +73,8 @@ pub struct Clip {
     #[serde(default)]
     pub turn: u8,
     pub audio_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dialogue: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub envelope: Vec<GainPoint>,
 }
@@ -200,6 +202,7 @@ impl Project {
             turn: 0,
             muted: false,
             audio_only: false,
+            dialogue: false,
             envelope: Vec::new(),
         };
         Ok(Self {
@@ -303,6 +306,7 @@ impl Project {
                         && y + h <= 1.000001
                         && c.turn < 4
                         && (!c.audio_only || c.turn == 0)
+                        && (!c.dialogue || c.audio_only)
                         && (0.0..=1.).contains(&c.gain)
                         && (0.0..=1.).contains(&c.opacity),
                     "Invalid placement, rotation or levels"
@@ -678,6 +682,172 @@ impl Project {
         crate::audio::duck::duck_project_clip(self, lane, frame, reduction_db)
     }
 
+    pub fn can_isolate_dialogue(&self, lane: usize, frame: u32) -> bool {
+        let Some(c) = self.active(lane, frame) else {
+            return false;
+        };
+        if c.muted || c.gain <= 0.0 {
+            return false;
+        }
+        if c.audio_only {
+            !c.dialogue
+        } else {
+            self.find_detach_lane(lane, c.at, c.end()).is_some()
+        }
+    }
+
+    pub fn has_isolated_dialogue(&self, lane: usize, frame: u32) -> bool {
+        let Some(c) = self.active(lane, frame) else {
+            return false;
+        };
+        if c.dialogue {
+            return true;
+        }
+        if c.audio_only || c.gain > 0.0 {
+            return false;
+        }
+        self.tracks.iter().enumerate().any(|(l, track)| {
+            l > lane
+                && track.iter().any(|o| {
+                    o.audio_only
+                        && o.dialogue
+                        && !o.muted
+                        && o.gain > 0.0
+                        && o.end() > c.at
+                        && o.at < c.end()
+                })
+        })
+    }
+
+    /// Apply an isolated dialogue 48 kHz stereo WAV covering clip `[lane, frame]`.
+    /// For video clips, places the dialogue clip on the first non-overlapping audio lane
+    /// and zeroes the source video's gain to prevent audio doubling.
+    pub fn apply_isolated_dialogue(
+        &mut self,
+        lane: usize,
+        frame: u32,
+        wav_path: PathBuf,
+        gain_override: Option<f32>,
+    ) -> Result<usize> {
+        ensure!(wav_path.is_file(), "Missing media: {}", wav_path.display());
+        let canonical = wav_path.canonicalize()?;
+        let mut draft = self.clone();
+        let (index, clip) = {
+            let track = draft.tracks.get(lane).context("Missing lane")?;
+            let index = track
+                .iter()
+                .position(|c| c.contains(frame))
+                .context("No clip at playhead")?;
+            (index, track[index].clone())
+        };
+        let shift_envelope = |env: &[GainPoint], old_source: u32, len: u32| -> Vec<GainPoint> {
+            let end_src = old_source.saturating_add(len);
+            let mut out = Vec::with_capacity(env.len());
+            for pt in env {
+                if pt.source >= old_source && pt.source <= end_src {
+                    out.push(GainPoint {
+                        source: pt.source - old_source,
+                        gain: pt.gain,
+                    });
+                }
+            }
+            out
+        };
+        let dest = if clip.audio_only {
+            let target = &mut draft.tracks[lane][index];
+            let shifted = shift_envelope(&target.envelope, target.source, target.length);
+            target.path = canonical;
+            target.source = 0;
+            target.dialogue = true;
+            target.muted = false;
+            target.envelope = shifted;
+            if let Some(g) = gain_override {
+                target.gain = g;
+            }
+            lane
+        } else {
+            let dest = draft
+                .find_detach_lane(lane, clip.at, clip.end())
+                .context("Maximum of 16 tracks reached")?;
+            let shifted = shift_envelope(&clip.envelope, clip.source, clip.length);
+            let audio_clip = Clip {
+                path: canonical,
+                at: clip.at,
+                source: 0,
+                length: clip.length,
+                gain: gain_override.unwrap_or(if clip.gain > 0.0 { clip.gain } else { 1.0 }),
+                muted: false,
+                opacity: 0.0,
+                rect: [0.0, 0.0, 1.0, 1.0],
+                turn: 0,
+                audio_only: true,
+                dialogue: true,
+                envelope: shifted,
+            };
+            let video = &mut draft.tracks[lane][index];
+            video.gain = 0.0;
+            video.muted = false;
+            video.envelope.clear();
+            draft.insert(dest, audio_clip)?;
+            dest
+        };
+        draft.validate()?;
+        let probe_clip = draft
+            .active(dest, frame)
+            .context("Missing isolated dialogue clip")?;
+        let probe = Self {
+            version: 1,
+            size: draft.size,
+            rate: draft.rate,
+            tracks: vec![vec![Clip {
+                muted: false,
+                gain: 1.0,
+                envelope: Vec::new(),
+                ..probe_clip.clone()
+            }]],
+            captions: Vec::new(),
+            hide_captions: false,
+        };
+        crate::audio::timeline::TimelineMix::open(&probe, crate::audio::EXPORT_RATE)?;
+        crate::audio::timeline::TimelineMix::open(&draft, crate::audio::EXPORT_RATE)?;
+        *self = draft;
+        Ok(dest)
+    }
+
+    /// Build an in-memory project substituting `wav_path` for `[start_frame, end_frame)`
+    /// inside `(lane, clip_index)` for 10-second A/B preview playback.
+    pub fn preview_isolated_dialogue(
+        &self,
+        lane: usize,
+        clip_index: usize,
+        start_frame: u32,
+        end_frame: u32,
+        wav_path: PathBuf,
+    ) -> Result<Self> {
+        let mut draft = self.clone();
+        let clip = draft
+            .tracks
+            .get(lane)
+            .and_then(|t| t.get(clip_index))
+            .context("Selected clip does not exist")?;
+        ensure!(
+            start_frame >= clip.at && start_frame < end_frame && end_frame <= clip.end(),
+            "Preview range outside clip"
+        );
+        if start_frame > clip.at {
+            draft.edit(lane, start_frame, Edit::Split)?;
+        }
+        let target_end = draft
+            .active(lane, start_frame)
+            .context("Missing preview segment")?
+            .end();
+        if end_frame < target_end {
+            draft.edit(lane, end_frame, Edit::Split)?;
+        }
+        draft.apply_isolated_dialogue(lane, start_frame, wav_path, None)?;
+        Ok(draft)
+    }
+
     /// Move a video clip's audio to an audio-only lane and silence the source clip.
     pub fn detach_audio(&mut self, lane: usize, frame: u32) -> Result<usize> {
         let mut draft = self.clone();
@@ -705,6 +875,7 @@ impl Project {
             rect: [0., 0., 1., 1.],
             turn: 0,
             audio_only: true,
+            dialogue: clip.dialogue,
             envelope: clip.envelope,
         };
         let video = &mut draft.tracks[lane][index];
@@ -870,6 +1041,7 @@ impl Project {
                         && c.gain == right.gain
                         && c.muted == right.muted
                         && c.audio_only == right.audio_only
+                        && c.dialogue == right.dialogue
                         && c.envelope == right.envelope,
                     "Join requires adjacent pieces of the same source with matching levels and placement"
                 );
@@ -905,6 +1077,7 @@ mod tests {
                 turn: 0,
                 muted: false,
                 audio_only: false,
+                dialogue: false,
                 envelope: Vec::new(),
             }]],
             captions: Vec::new(),

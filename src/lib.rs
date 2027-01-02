@@ -17,6 +17,7 @@
 pub mod audio;
 pub mod cache;
 pub mod decode;
+pub mod dialogue;
 pub mod exact;
 pub mod gpu;
 pub mod mcp;
