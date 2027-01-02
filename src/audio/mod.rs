@@ -140,3 +140,4 @@ mod tests {
 }
 pub mod output;
 pub mod timeline;
+pub mod waveform;

@@ -304,6 +304,7 @@ pub fn stages(path: &std::path::Path) -> Result<()> {
                 snap_enabled: true,
                 snap_guide: None,
                 move_ghost: None,
+                waveforms: None,
                 note: HELP,
             },
         );

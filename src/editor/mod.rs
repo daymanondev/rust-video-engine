@@ -11,6 +11,7 @@ mod snap;
 mod trim;
 mod typeface;
 mod view;
+mod waveform;
 use crate::gpu::{self, Gpu};
 use anyhow::{Context, Result, bail, ensure};
 use rust_video_engine::{
@@ -142,6 +143,7 @@ struct Editor {
     trim: Option<trim::Trim>,
     view: view::View,
     snap_enabled: bool,
+    waveforms: Option<waveform::WaveformCache>,
     export: Option<export::Job>,
     history: History,
     modifiers: ModifiersState,
@@ -203,6 +205,13 @@ impl Editor {
         let panel = panel::Panel::new(&gpu, window.scale_factor());
         let mut video = timeline_video(gpu)?;
         video.measure = matches!(mode, Mode::Trace { .. });
+        let waveforms = if mode == Mode::Preview {
+            let mut cache = waveform::WaveformCache::new()?;
+            cache.sync(&project);
+            Some(cache)
+        } else {
+            None
+        };
         Ok(Self {
             mode,
             trace: Trace::default(),
@@ -232,6 +241,7 @@ impl Editor {
             trim: None,
             view: view::View::fit(),
             snap_enabled: true,
+            waveforms,
             export: None,
             modifiers: ModifiersState::empty(),
             smoke,
@@ -390,6 +400,7 @@ impl Editor {
                     snap_enabled: self.snap_enabled,
                     snap_guide,
                     move_ghost: move_ghost.as_ref().map(|(g, _, _)| *g),
+                    waveforms: self.waveforms.as_ref().map(panel::Waveforms::Cache),
                     note,
                 },
             );
@@ -469,6 +480,16 @@ impl Editor {
     }
     fn tick(&mut self, el: &ActiveEventLoop) -> Result<()> {
         el.set_control_flow(ControlFlow::Wait);
+        if let Some(wf) = &mut self.waveforms {
+            if wf.poll() {
+                self.window.request_redraw();
+            }
+            if wf.has_pending() {
+                el.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(33),
+                ));
+            }
+        }
         if let Some(job) = &self.export {
             let note = if job.finished() {
                 self.export.take().unwrap().finish()
@@ -626,6 +647,9 @@ impl Editor {
         let total = self.project.info().frames;
         self.view.clamp(total);
         self.view.ensure_visible(self.frame, total);
+        if let Some(wf) = &mut self.waveforms {
+            wf.sync(&self.project);
+        }
         let state = if self.history.dirty(&self.project) {
             self.window
                 .set_title("Rust Video Engine | Timeline | Unsaved");
@@ -725,11 +749,12 @@ impl Editor {
     fn trim_handle(&self) -> Option<(usize, usize, trim::Edge)> {
         let [_, h] = self.size();
         let [x, y] = self.mouse;
+        let row_h = panel::row_height(self.project.tracks.len());
         let row = y - (h - panel::height(self.project.tracks.len()) + panel::TOOLS);
-        if row < 0. || row % panel::ROW >= panel::ROW - 3. {
+        if row < 0. || row % row_h >= row_h - 3. {
             return None;
         }
-        let lane = (row / panel::ROW) as usize;
+        let lane = (row / row_h) as usize;
         trim::hit(&self.project, lane, x, self.scale()).map(|(index, edge)| (lane, index, edge))
     }
 
@@ -947,7 +972,8 @@ impl Editor {
                 None => {}
             }
         } else if y < bar_y {
-            let lane = ((y - top - panel::TOOLS) / panel::ROW) as usize;
+            let row_h = panel::row_height(self.project.tracks.len());
+            let lane = ((y - top - panel::TOOLS) / row_h) as usize;
             if lane < self.project.tracks.len() {
                 self.pause();
                 self.lane = lane;
@@ -1056,6 +1082,9 @@ impl Editor {
             self.scroll_drag = None;
             self.view.reset();
             self.project = project;
+            if let Some(wf) = &mut self.waveforms {
+                wf.reset(&self.project);
+            }
             self.path = path.to_owned();
             self.frame = 0;
             self.lane = 0;
@@ -1280,10 +1309,11 @@ impl ApplicationHandler for App {
                     let h = e.size()[1];
                     let top = h - panel::height(e.project.tracks.len()) + panel::TOOLS;
                     let max_lane = e.project.tracks.len().saturating_sub(1);
+                    let row_h = panel::row_height(e.project.tracks.len());
                     let dest_lane = if e.mouse[1] < top {
                         0
                     } else {
-                        (((e.mouse[1] - top) / panel::ROW) as usize).min(max_lane)
+                        (((e.mouse[1] - top) / row_h) as usize).min(max_lane)
                     };
                     if let Some(drag) = &mut e.move_drag
                         && drag.update(e.mouse[0], dest_lane, snap)
@@ -1418,6 +1448,7 @@ pub fn poster(
     frame: u32,
 ) -> Result<()> {
     let panel = panel::Panel::new(&video.gpu, 1.);
+    let waveforms = rust_video_engine::audio::waveform::Waveform::from_project(project);
     let image_height = height - panel::height(project.tracks.len()) as u32;
     video.draw(view, [width, image_height], false)?;
     panel.draw(
@@ -1435,6 +1466,7 @@ pub fn poster(
             snap_enabled: true,
             snap_guide: None,
             move_ghost: None,
+            waveforms: Some(panel::Waveforms::Map(&waveforms)),
             note: HELP,
         },
     );
@@ -1590,6 +1622,7 @@ mod tests {
                         length: 60,
                         valid: true,
                     }),
+                    waveforms: None,
                     note: HELP,
                 },
             );
@@ -1636,5 +1669,165 @@ mod tests {
         assert!(drag.update(scale.x_of(75.0 + 74.0), 0, true));
         assert_eq!(drag.target_at, 120);
         assert_eq!(drag.snapped, Some(120));
+    }
+
+    fn write_alternating_wav(path: &Path, seconds: usize) -> Result<()> {
+        let rate = EXPORT_RATE;
+        let samples = seconds * rate as usize;
+        let mut data = Vec::with_capacity(44 + samples * 4);
+        let data_bytes = (samples * 4) as u32;
+        data.extend_from_slice(b"RIFF");
+        data.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        data.extend_from_slice(b"WAVEfmt ");
+        data.extend_from_slice(&16u32.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&rate.to_le_bytes());
+        data.extend_from_slice(&(rate * 4).to_le_bytes());
+        data.extend_from_slice(&4u16.to_le_bytes());
+        data.extend_from_slice(&16u16.to_le_bytes());
+        data.extend_from_slice(b"data");
+        data.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..samples {
+            // Even seconds are loud tone bursts (0.85); odd seconds are pure silence.
+            let sec = i / rate as usize;
+            let s = if sec.is_multiple_of(2) {
+                (i as f32 * 0.057).sin() * 0.85
+            } else {
+                0.0
+            };
+            let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            data.extend_from_slice(&v.to_le_bytes());
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(path, data)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires VIDEO_SAMPLE with at least 300 frames, Metal and FFmpeg"]
+    fn p73_waveforms_follow_zoom_trim_mute_gain_and_poster() -> Result<()> {
+        use rust_video_engine::audio::waveform::Waveform;
+
+        let dir = tempfile::tempdir()?;
+        let source = PathBuf::from(std::env::var_os("VIDEO_SAMPLE").unwrap());
+        let wav = dir.path().join("bed.wav");
+        write_alternating_wav(&wav, 6)?;
+
+        let mut p = Project::demo(&source, 1, 90, false)?;
+        let seg = p.tracks[0][0].clone();
+        p.add(
+            0,
+            Clip {
+                at: 90,
+                source: 180,
+                length: 90,
+                ..seg.clone()
+            },
+        )?;
+        p.add(
+            1,
+            Clip {
+                path: wav.clone(),
+                at: 0,
+                source: 0,
+                length: 180, // 6 s @ 30 fps
+                gain: 0.8,
+                opacity: 0.0,
+                rect: [0., 0., 1., 1.],
+                muted: false,
+                audio_only: true,
+            },
+        )?;
+
+        // Decode waveforms and confirm burst/silence alignment at 48 kHz.
+        let map = Waveform::from_project(&p);
+        let wf = map.get(&wav).expect("expected wav waveform");
+        assert_eq!(wf.total_samples(), 6 * EXPORT_RATE as usize);
+        let burst = wf.peak_in_range(0, EXPORT_RATE as usize);
+        // Step past the single 256-sample boundary block at 48,000 samples.
+        let gap = wf.peak_in_range(EXPORT_RATE as usize + 512, 2 * EXPORT_RATE as usize - 512);
+        assert!((burst - 0.85).abs() < 0.01, "expected ~0.85, got {burst}");
+        assert_eq!(gap, 0.0);
+
+        // Trim the audio clip's start forward by 30 frames (1 s): the visible start
+        // now begins on the silent odd second (source frames 30..60).
+        p.edit(
+            1,
+            0,
+            Edit::Trim {
+                skip: 30,
+                length: 150,
+            },
+        )?;
+        assert_eq!(p.tracks[1][0].source, 30);
+
+        // Render poster with waveforms at 1000x820 and verify bright teal bars appear
+        // on loud even seconds (frames 60..90 -> source 60..90) and not on silent second (30..60).
+        let gpu = gpu::Gpu::new(&gpu::instance(), p.info(), None)?;
+        let target = gpu.target_size([1000, 820]);
+        let view_tex = target.create_view(&Default::default());
+        let mut comp = Compositor::new(gpu);
+        comp.prepare(&p, 0)?;
+        poster(&comp, &view_tex, [1000, 820], &p, 0)?;
+        let pixels = comp.gpu.readback(&target)?;
+        let scale = view::View::fit().scale(p.info().frames, 1000.0);
+        let top = 820usize - panel::height(2) as usize + panel::TOOLS as usize;
+        let sample_y = top + panel::row_height(2) as usize + 22;
+        let loud_x = scale.x_of(75.0).round() as usize;
+        let silent_x = scale.x_of(45.0).round() as usize;
+        let px = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 1000 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        let loud_px = px(loud_x, sample_y);
+        let silent_px = px(silent_x, sample_y);
+        assert!(
+            loud_px[1] > silent_px[1] + 50,
+            "expected loud bar {loud_px:?} brighter than silent trough {silent_px:?}"
+        );
+
+        // Verify zoomed + muted + reduced gain rendering stays clean and within bounds.
+        let panel = panel::Panel::new(&comp.gpu, 1.);
+        let mut zoomed = view::View::fit();
+        zoomed.zoom_on_frame(2.5, 90, 1000.0, p.info().frames);
+        let mut muted_p = p.clone();
+        muted_p.edit(1, 30, Edit::ToggleMute)?;
+        let ztarget = comp.gpu.target_size([1000, 820]);
+        panel.draw(
+            &comp.gpu,
+            &ztarget.create_view(&Default::default()),
+            [1000., 820.],
+            &muted_p,
+            panel::Status {
+                scale_override: None,
+                view: zoomed,
+                frame: 90,
+                lane: 1,
+                playing: false,
+                history: None,
+                snap_enabled: true,
+                snap_guide: None,
+                move_ghost: None,
+                waveforms: Some(panel::Waveforms::Map(&map)),
+                note: HELP,
+            },
+        );
+        let zpx = comp.gpu.readback(&ztarget)?;
+        let gutter = (sample_y * 1000 + 55) * 4;
+        assert_eq!(&zpx[gutter..gutter + 3], &[18, 23, 32]);
+
+        // Export MP4 and confirm video + audio match project duration and rate.
+        let movie = dir.path().join("p73.mp4");
+        mp4::export(&p, &movie, |_| Ok(()))?;
+        let out_info = Decoder::open(&movie)?.info();
+        assert_eq!(out_info, p.info());
+        assert_eq!(out_info.frames, 180);
+        let decoded = Project::from_video(&movie)?;
+        let mix = TimelineMix::open(&decoded, EXPORT_RATE)?;
+        let mut block = [0.0f32; 4096];
+        mix.render(EXPORT_RATE as usize * 2, &mut block);
+        assert!(block.iter().any(|&s| s.abs() > 0.01));
+        Ok(())
     }
 }

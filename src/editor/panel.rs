@@ -5,11 +5,20 @@ use super::typeface::{
     Typeface,
 };
 use super::view::{Scale, View};
+pub(super) use super::waveform::Waveforms;
 use rust_video_engine::timeline::Project;
 use wgpu::{util::DeviceExt, *};
 use winit::keyboard::KeyCode::{self, *};
 
-pub const ROW: f32 = 28.;
+pub fn row_height(tracks: usize) -> f32 {
+    if tracks <= 4 {
+        38.
+    } else if tracks <= 8 {
+        32.
+    } else {
+        28.
+    }
+}
 pub const LEFT: f32 = 60.;
 pub const RIGHT: f32 = 20.;
 pub const RULER: f32 = 35.;
@@ -79,11 +88,11 @@ pub(super) fn tool_at(x: f32, y: f32, width: f32, history: &History) -> Option<T
 }
 
 pub fn height(n: usize) -> f32 {
-    TOOLS + ROW * n as f32 + SCROLLBAR + 22.
+    TOOLS + row_height(n) * n as f32 + SCROLLBAR + 22.
 }
 
 pub(super) fn scrollbar_y(total_height: f32, tracks: usize) -> f32 {
-    total_height - height(tracks) + TOOLS + ROW * tracks as f32
+    total_height - height(tracks) + TOOLS + row_height(tracks) * tracks as f32
 }
 
 pub(super) fn over_zoom_reset(x: f32, y: f32, total_height: f32, tracks: usize) -> bool {
@@ -121,12 +130,15 @@ struct Canvas<'a> {
 }
 impl Canvas<'_> {
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: u32) {
-        if w <= 0. || h <= 0. {
+        self.rect_alpha(x, y, w, h, color, 1.);
+    }
+    fn rect_alpha(&mut self, x: f32, y: f32, w: f32, h: f32, color: u32, alpha: f32) {
+        if w <= 0. || h <= 0. || alpha <= 0. {
             return;
         }
-        self.quad([x, y, w, h], color, [-1., 0., 0., 0.]);
+        self.quad([x, y, w, h], color, alpha, [-1., 0., 0., 0.]);
     }
-    fn quad(&mut self, [x, y, w, h]: [f32; 4], color: u32, glyph: [f32; 4]) {
+    fn quad(&mut self, [x, y, w, h]: [f32; 4], color: u32, alpha: f32, glyph: [f32; 4]) {
         self.rects.push([
             x / self.width,
             y / self.height,
@@ -135,7 +147,7 @@ impl Canvas<'_> {
             (color >> 16) as f32 / 255.,
             ((color >> 8) & 255) as f32 / 255.,
             (color & 255) as f32 / 255.,
-            1.,
+            alpha,
             glyph[0],
             glyph[1],
             glyph[2],
@@ -165,6 +177,7 @@ impl Canvas<'_> {
                         cell,
                     ],
                     color,
+                    1.,
                     self.font.glyph(style, ch),
                 );
             }
@@ -194,6 +207,7 @@ pub struct Status<'a> {
     pub snap_enabled: bool,
     pub snap_guide: Option<u32>,
     pub move_ghost: Option<MoveGhost>,
+    pub waveforms: Option<Waveforms<'a>>,
     pub note: &'a str,
 }
 impl Panel {
@@ -261,14 +275,18 @@ impl Panel {
             snap_enabled,
             snap_guide,
             move_ghost,
+            waveforms,
             note,
         } = status;
         let mut c = Canvas {
-            rects: Vec::with_capacity(640),
+            rects: Vec::with_capacity(1024),
             font: &self.font,
             width,
             height: h,
         };
+        let row_h = row_height(p.tracks.len());
+        let clip_h = row_h - 3.;
+        let compact = row_h <= 28.;
         let top = h - height(p.tracks.len());
         let frames = p.info().frames;
         let scale = scale_override.unwrap_or_else(|| view.scale(frames, width));
@@ -340,15 +358,22 @@ impl Panel {
             c.rect(kx - 4., ruler + 2., 8., 10., gold);
         }
         for (index, track) in p.tracks.iter().enumerate() {
-            let y = top + TOOLS + index as f32 * ROW;
-            let mid = y + (ROW - 3.) / 2.;
+            let y = top + TOOLS + index as f32 * row_h;
+            let mid = y + clip_h / 2.;
+            let text_mid = if compact {
+                mid
+            } else if row_h >= 36. {
+                y + 9.5
+            } else {
+                y + 8.5
+            };
             c.centered(
                 Button,
                 [LEFT / 2., mid],
                 &format!("T{:02}", index + 1),
                 if lane == index { gold } else { dim },
             );
-            c.rect(track_left, y, range, ROW - 3., 0x202738);
+            c.rect(track_left, y, range, clip_h, 0x202738);
             for (i, clip) in track.iter().enumerate() {
                 if f64::from(clip.end()) <= scale.start || f64::from(clip.at) >= scale.end() {
                     continue;
@@ -366,11 +391,94 @@ impl Panel {
                 } else {
                     [0x385799, 0x67429a, 0x225f78, 0x93435e][index % 4]
                 };
-                c.rect(vis_left, y, draw_w, ROW - 3., color);
+                c.rect(vis_left, y, draw_w, clip_h, color);
+                if draw_w >= 3.
+                    && let Some(wf) = waveforms.and_then(|w| w.get(&clip.path))
+                    && !wf.is_empty()
+                {
+                    let (trough_top, trough_bot) = if row_h >= 36. {
+                        (y + 16., y + clip_h - 2.)
+                    } else if !compact {
+                        (y + 15., y + clip_h - 2.)
+                    } else {
+                        (y + 3., y + clip_h - 2.)
+                    };
+                    if !compact {
+                        c.rect_alpha(
+                            vis_left,
+                            trough_top,
+                            draw_w,
+                            trough_bot - trough_top,
+                            if clip.audio_only { 0x081716 } else { 0x0a0e16 },
+                            0.30,
+                        );
+                    }
+                    let (bar_color, bar_alpha) = if clip.muted {
+                        (0x8995a6, if compact { 0.18 } else { 0.42 })
+                    } else if clip.audio_only {
+                        (0x7af2e4, if compact { 0.38 } else { 0.85 })
+                    } else {
+                        (0xdce8ff, if compact { 0.30 } else { 0.78 })
+                    };
+                    let base_alpha = if clip.gain <= 0.0 {
+                        0.14
+                    } else {
+                        bar_alpha * 0.25
+                    };
+                    c.rect_alpha(
+                        vis_left,
+                        trough_bot - 1.,
+                        draw_w,
+                        1.,
+                        if clip.gain <= 0.0 {
+                            0xdce8ff
+                        } else {
+                            bar_color
+                        },
+                        base_alpha,
+                    );
+                    if clip.gain > 0.0 {
+                        let samples_per_frame =
+                            f64::from(wf.rate()) * f64::from(p.rate[1]) / f64::from(p.rate[0]);
+                        let max_h = (trough_bot - trough_top - 1.).max(1.);
+                        let c0 = vis_left.floor() as i32;
+                        let c1 = vis_right.ceil() as i32;
+                        for col_px in c0..c1 {
+                            let x0 = (col_px as f32).max(vis_left);
+                            let x1 = ((col_px + 1) as f32).min(vis_right);
+                            if x1 <= x0 {
+                                continue;
+                            }
+                            let f0 = scale.start + f64::from(x0 - track_left) / scale.px_per_frame;
+                            let f1 = scale.start + f64::from(x1 - track_left) / scale.px_per_frame;
+                            let clip_len = f64::from(clip.length);
+                            let src0 = f64::from(clip.source)
+                                + (f0 - f64::from(clip.at)).clamp(0., clip_len);
+                            let src1 = f64::from(clip.source)
+                                + (f1 - f64::from(clip.at)).clamp(0., clip_len);
+                            let s0 = (src0 * samples_per_frame).floor().max(0.) as usize;
+                            let s1 = ((src1 * samples_per_frame).ceil().max(0.) as usize)
+                                .max(s0.saturating_add(1));
+                            let peak = wf.peak_in_range(s0, s1);
+                            let amp = (peak * clip.gain).clamp(0., 1.).sqrt();
+                            if amp > 0.01 {
+                                let bar_h = (amp * max_h).clamp(1., max_h);
+                                c.rect_alpha(
+                                    x0,
+                                    trough_bot - bar_h,
+                                    x1 - x0,
+                                    bar_h,
+                                    bar_color,
+                                    bar_alpha,
+                                );
+                            }
+                        }
+                    }
+                }
                 let selected = lane == index && clip.contains(frame);
                 if selected {
                     c.rect(vis_left, y, draw_w, 2., gold);
-                    c.rect(vis_left, y + ROW - 5., draw_w, 2., gold);
+                    c.rect(vis_left, y + clip_h - 2., draw_w, 2., gold);
                 }
                 let full_w = raw_right - raw_left;
                 let grip = super::trim::handle_width(full_w);
@@ -378,13 +486,15 @@ impl Panel {
                 let right_edge_visible = raw_right <= track_right + 0.5;
                 if grip >= 3. {
                     let color = if selected { gold } else { 0xb2c3df };
+                    let grip_top = if compact { y + 6. } else { y + 4. };
+                    let grip_h = if compact { clip_h - 12. } else { 10. };
                     if left_edge_visible {
                         let cx = raw_left + grip / 2.;
-                        c.rect(cx - 1., y + 6., 2., ROW - 15., color);
+                        c.rect(cx - 1., grip_top, 2., grip_h, color);
                     }
                     if right_edge_visible {
                         let cx = raw_right - 1. - grip / 2.;
-                        c.rect(cx - 1., y + 6., 2., ROW - 15., color);
+                        c.rect(cx - 1., grip_top, 2., grip_h, color);
                     }
                 }
                 let text_left = if left_edge_visible {
@@ -398,7 +508,7 @@ impl Panel {
                     track_right - 4.
                 };
                 let id = format!("{}{:02}", if clip.audio_only { "A" } else { "V" }, i + 1);
-                c.text(Button, text_left, mid, &id, white, text_end);
+                c.text(Button, text_left, text_mid, &id, white, text_end);
                 let start = text_left + c.font.width(Button, &id) + 18.;
                 if start >= text_end {
                     continue;
@@ -413,9 +523,9 @@ impl Panel {
                 let volume_x = start + 82_f32.max(c.font.width(Body, &source) + 14.);
                 let opacity_x = volume_x + 132_f32.max(c.font.width(Body, &volume) + 14.);
                 if opacity_x + c.font.width(Body, &opacity) <= text_end {
-                    c.text(Body, start, mid, &source, white, text_end);
-                    c.text(Body, volume_x, mid, &volume, white, text_end);
-                    c.text(Body, opacity_x, mid, &opacity, white, text_end);
+                    c.text(Body, start, text_mid, &source, white, text_end);
+                    c.text(Body, volume_x, text_mid, &volume, white, text_end);
+                    c.text(Body, opacity_x, text_mid, &opacity, white, text_end);
                 } else {
                     let short = format!(
                         "In {}   {}{:.1}%   Vis {:.1}%",
@@ -424,7 +534,7 @@ impl Panel {
                         clip.gain * 100.,
                         clip.opacity * 100.
                     );
-                    c.text(Hint, start, mid, &short, white, text_end);
+                    c.text(Hint, start, text_mid, &short, white, text_end);
                 }
             }
         }
@@ -437,16 +547,15 @@ impl Panel {
             let vis_right = (g_right - 1.).min(track_right);
             let w = (vis_right - vis_left).max(1.).min(track_right - vis_left);
             if w > 0. {
-                let y = top + TOOLS + ghost.lane as f32 * ROW;
-                let h_row = ROW - 3.;
+                let y = top + TOOLS + ghost.lane as f32 * row_h;
                 let color = if ghost.valid { gold } else { 0xe05a5a };
                 c.rect(vis_left, y, w, 2., color);
-                c.rect(vis_left, y + h_row - 2., w, 2., color);
+                c.rect(vis_left, y + clip_h - 2., w, 2., color);
                 if g_left >= track_left - 0.5 {
-                    c.rect(vis_left, y, 2., h_row, color);
+                    c.rect(vis_left, y, 2., clip_h, color);
                 }
                 if g_right <= track_right + 0.5 {
-                    c.rect(vis_left + w - 2., y, 2., h_row, color);
+                    c.rect(vis_left + w - 2., y, 2., clip_h, color);
                 }
             }
         }
@@ -456,7 +565,7 @@ impl Panel {
                 pos - 1.,
                 top + TOOLS - 5.,
                 2.,
-                ROW * p.tracks.len() as f32 + 5.,
+                row_h * p.tracks.len() as f32 + 5.,
                 gold,
             );
             c.rect(pos - 4., top + TOOLS - 5., 8., 5., gold);
@@ -469,12 +578,12 @@ impl Panel {
                     clamped - 1.,
                     top + TOOLS - 4.,
                     2.,
-                    ROW * p.tracks.len() as f32 + 4.,
+                    row_h * p.tracks.len() as f32 + 4.,
                     0x56e0d8,
                 );
             }
         }
-        let bar_y = top + TOOLS + ROW * p.tracks.len() as f32;
+        let bar_y = top + TOOLS + row_h * p.tracks.len() as f32;
         let zoomed = view.is_zoomed(span_total);
         c.centered(
             Hint,
@@ -592,6 +701,7 @@ mod tests {
                         snap_enabled: true,
                         snap_guide: None,
                         move_ghost: None,
+                        waveforms: None,
                         note: super::super::HELP,
                     },
                 );
@@ -634,6 +744,7 @@ mod tests {
                 snap_enabled: true,
                 snap_guide: Some(25),
                 move_ghost: None,
+                waveforms: None,
                 note: super::super::HELP,
             },
         );
@@ -687,6 +798,7 @@ mod tests {
                 snap_enabled: true,
                 snap_guide: None,
                 move_ghost: None,
+                waveforms: None,
                 note: super::super::HELP,
             },
         );
@@ -724,6 +836,7 @@ mod tests {
                 snap_enabled: true,
                 snap_guide: None,
                 move_ghost: None,
+                waveforms: None,
                 note: super::super::HELP,
             },
         );
@@ -734,6 +847,129 @@ mod tests {
         let outside = (mid_y * width as usize + seam + 4) * 4;
         assert_eq!(&pixels2[inside..inside + 3], &[56, 87, 153]);
         assert_eq!(&pixels2[outside..outside + 3], &[32, 39, 56]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Metal and VIDEO_SAMPLE with at least 60 frames"]
+    fn waveforms_render_in_trough_for_video_audio_muted_and_zero_gain_clips() -> anyhow::Result<()>
+    {
+        use rust_video_engine::audio::waveform::{RATE, Waveform};
+        use std::{collections::HashMap, sync::Arc};
+
+        let path = std::path::PathBuf::from(std::env::var_os("VIDEO_SAMPLE").unwrap());
+        let p_base = Project::demo(&path, 1, 60, false)?;
+        let clip_tmpl = p_base.tracks[0][0].clone();
+        let mut p = p_base;
+        // Lane 0: active video with gain 1.0
+        p.tracks[0][0].gain = 1.0;
+        // Lane 1: active audio-only with gain 1.0
+        p.tracks.push(vec![rust_video_engine::timeline::Clip {
+            audio_only: true,
+            gain: 1.0,
+            ..clip_tmpl.clone()
+        }]);
+        // Lane 2: muted video with gain 1.0
+        p.tracks.push(vec![rust_video_engine::timeline::Clip {
+            muted: true,
+            gain: 1.0,
+            ..clip_tmpl.clone()
+        }]);
+        // Lane 3: zero-gain video
+        p.tracks.push(vec![rust_video_engine::timeline::Clip {
+            gain: 0.0,
+            ..clip_tmpl
+        }]);
+        assert_eq!(row_height(p.tracks.len()), 38.0);
+
+        let wf = Arc::new(Waveform::from_stereo(&[[0.9, -0.9]; 96_000], RATE));
+        let mut map = HashMap::new();
+        map.insert(p.tracks[0][0].path.clone(), wf);
+
+        let gpu = gpu::Gpu::new(&gpu::instance(), p.info(), None)?;
+        let panel = Panel::new(&gpu, 1.);
+        let [width, height] = [800u32, 620u32];
+        let target = gpu.target_size([width, height]);
+        panel.draw(
+            &gpu,
+            &target.create_view(&Default::default()),
+            [width as f32, height as f32],
+            &p,
+            Status {
+                scale_override: None,
+                view: View::fit(),
+                frame: 0,
+                lane: 0,
+                playing: false,
+                history: None,
+                snap_enabled: true,
+                snap_guide: None,
+                move_ghost: None,
+                waveforms: Some(Waveforms::Map(&map)),
+                note: super::super::HELP,
+            },
+        );
+        let pixels = gpu.readback(&target)?;
+        let px = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * width as usize + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        let top = height as usize - super::height(4) as usize + TOOLS as usize;
+        // Sample well past the header text at x = 600, middle of trough (row_y + 22).
+        let video_bar = px(600, top + 22);
+        let audio_bar = px(600, top + 38 + 22);
+        let muted_bar = px(600, top + 38 * 2 + 22);
+        let zero_gain = px(600, top + 38 * 3 + 22);
+
+        // Active video bar is brightly lifted over dark trough.
+        assert!(
+            video_bar[0] > 140 && video_bar[2] > 180,
+            "expected bright ice-white video waveform bar, got {video_bar:?}"
+        );
+        // Audio-only bar is distinctly mint-teal (green/blue > red).
+        assert!(
+            audio_bar[1] > 160 && audio_bar[1] > audio_bar[0] + 40,
+            "expected bright mint-teal audio waveform bar, got {audio_bar:?}"
+        );
+        // Muted bar is noticeably dimmer than active video bar.
+        assert!(
+            muted_bar[2] + 30 < video_bar[2],
+            "expected muted waveform {muted_bar:?} dimmer than active {video_bar:?}"
+        );
+        // Zero-gain clip shows only the darkened lane-3 trough (0x93435e over 0x0a0e16 @ 0.30).
+        assert!(
+            zero_gain[0].abs_diff(106) <= 2
+                && zero_gain[1].abs_diff(51) <= 2
+                && zero_gain[2].abs_diff(72) <= 2,
+            "expected empty trough for zero-gain clip, got {zero_gain:?}"
+        );
+
+        // Zoomed & scrolled panel must clip waveform bars at the track left edge (gutter x=55 stays ink).
+        let mut view = View::fit();
+        view.zoom_on_frame(3.0, 30, width as f32, 60);
+        let zoomed_target = gpu.target_size([width, height]);
+        panel.draw(
+            &gpu,
+            &zoomed_target.create_view(&Default::default()),
+            [width as f32, height as f32],
+            &p,
+            Status {
+                scale_override: None,
+                view,
+                frame: 30,
+                lane: 0,
+                playing: false,
+                history: None,
+                snap_enabled: true,
+                snap_guide: None,
+                move_ghost: None,
+                waveforms: Some(Waveforms::Map(&map)),
+                note: super::super::HELP,
+            },
+        );
+        let zpx = gpu.readback(&zoomed_target)?;
+        let gutter = ((top + 22) * width as usize + 55) * 4;
+        assert_eq!(&zpx[gutter..gutter + 3], &[18, 23, 32]);
         Ok(())
     }
 }
