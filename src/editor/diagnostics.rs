@@ -298,6 +298,7 @@ pub fn stages(path: &std::path::Path) -> Result<()> {
                 lane: 0,
                 frame,
                 playing: true,
+                history: None,
                 note: HELP,
             },
         );

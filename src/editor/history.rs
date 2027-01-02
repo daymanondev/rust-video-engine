@@ -56,6 +56,13 @@ impl History {
         project != &self.saved
     }
 
+    pub fn available(&self, direction: Direction) -> bool {
+        match direction {
+            Direction::Undo => !self.past.is_empty(),
+            Direction::Redo => !self.future.is_empty(),
+        }
+    }
+
     pub fn apply(
         &mut self,
         project: &mut Project,

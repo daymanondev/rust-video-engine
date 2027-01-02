@@ -1,3 +1,4 @@
+use super::history::{Direction, History};
 use super::typeface::{
     CELL, PADDING,
     Style::{self, Body, Button, Hint},
@@ -5,16 +6,53 @@ use super::typeface::{
 };
 use rust_video_engine::timeline::Project;
 use wgpu::{util::DeviceExt, *};
+use winit::keyboard::KeyCode::{self, *};
 
 pub const ROW: f32 = 28.;
 pub const LEFT: f32 = 60.;
 pub const RIGHT: f32 = 20.;
 pub const RULER: f32 = 35.;
 pub const TOOLS: f32 = 52.;
-pub const BUTTONS: [&str; 9] = [
-    "Play", "Split", "Join", "Trim In", "Trim Out", "Mute", "Delete", "Save", "Export",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tool {
+    Key(KeyCode),
+    History(Direction),
+}
+
+impl Tool {
+    fn enabled(self, history: Option<&History>) -> bool {
+        match self {
+            Self::History(direction) => history.is_some_and(|h| h.available(direction)),
+            Self::Key(_) => true,
+        }
+    }
+}
+
+const BUTTONS: [(Tool, &str); 11] = [
+    (Tool::Key(Space), "Play"),
+    (Tool::History(Direction::Undo), "Undo"),
+    (Tool::History(Direction::Redo), "Redo"),
+    (Tool::Key(KeyX), "Split"),
+    (Tool::Key(KeyJ), "Join"),
+    (Tool::Key(KeyI), "Trim In"),
+    (Tool::Key(KeyO), "Trim Out"),
+    (Tool::Key(KeyM), "Mute"),
+    (Tool::Key(Delete), "Delete"),
+    (Tool::Key(KeyS), "Save"),
+    (Tool::Key(KeyE), "Export"),
 ];
-pub const BUTTON: f32 = 73.;
+const BUTTON: f32 = 71.;
+const TOOLBAR_END: f32 = 12. + BUTTON * BUTTONS.len() as f32;
+
+pub(super) fn tool_at(x: f32, y: f32, history: &History) -> Option<Tool> {
+    if !(12. ..TOOLBAR_END).contains(&x) || !(5. ..32.).contains(&y) {
+        return None;
+    }
+    let offset = x - 12.;
+    let tool = BUTTONS[(offset / BUTTON) as usize].0;
+    (offset % BUTTON < BUTTON - 6. && tool.enabled(Some(history))).then_some(tool)
+}
+
 pub fn height(n: usize) -> f32 {
     TOOLS + ROW * n as f32 + 22.
 }
@@ -94,6 +132,7 @@ pub struct Status<'a> {
     pub frame: u32,
     pub lane: usize,
     pub playing: bool,
+    pub history: Option<&'a History>,
     pub note: &'a str,
 }
 impl Panel {
@@ -151,6 +190,7 @@ impl Panel {
             frame,
             lane,
             playing,
+            history,
             note,
         } = status;
         let mut c = Canvas {
@@ -168,10 +208,11 @@ impl Panel {
         let dim = 0xbec9da;
         let ink = 0x121720;
         c.rect(0., top, width, h - top, ink);
-        for (i, label) in BUTTONS.iter().enumerate() {
-            let label = match i {
-                0 if playing => "Pause",
-                5 if p.active(lane, frame).is_some_and(|c| c.muted) => "Unmute",
+        for (i, &(tool, label)) in BUTTONS.iter().enumerate() {
+            let enabled = tool.enabled(history);
+            let label = match tool {
+                Tool::Key(Space) if playing => "Pause",
+                Tool::Key(KeyM) if p.active(lane, frame).is_some_and(|c| c.muted) => "Unmute",
                 _ => label,
             };
             let left = 12. + BUTTON * i as f32;
@@ -180,9 +221,10 @@ impl Panel {
                 top + 5.,
                 BUTTON - 6.,
                 27.,
-                match i {
-                    0 => gold,
-                    8 => 0x276456,
+                match tool {
+                    Tool::Key(Space) => gold,
+                    Tool::Key(KeyE) => 0x276456,
+                    _ if !enabled => 0x1b222d,
                     _ => 0x293241,
                 },
             );
@@ -190,17 +232,23 @@ impl Panel {
                 Button,
                 [left + (BUTTON - 6.) / 2., top + 18.5],
                 label,
-                if i == 0 { ink } else { white },
+                if !enabled {
+                    0x8995a6
+                } else if tool == Tool::Key(Space) {
+                    ink
+                } else {
+                    white
+                },
             );
         }
         let digits = (frames - 1).checked_ilog10().unwrap_or(0).max(4) as usize + 1;
         let counter = format!("{:0digits$}  /  {:0digits$}", frame, frames - 1);
-        let counter_left = (width - RIGHT - c.font.width(Button, &counter))
-            .max(12. + BUTTON * BUTTONS.len() as f32);
+        let counter_left = width - RIGHT - c.font.width(Button, &counter);
+        let compact = counter_left < TOOLBAR_END + 8.;
         c.text(
             Button,
             counter_left,
-            top + 18.5,
+            if compact { h - 12. } else { top + 18.5 },
             &counter,
             white,
             width - 8.,
@@ -277,7 +325,12 @@ impl Panel {
             gold,
         );
         c.rect(pos - 4., top + TOOLS - 5., 8., 5., gold);
-        c.text(Hint, 15., h - 12., note, dim, width - 12.);
+        let note_end = if compact {
+            counter_left - 12.
+        } else {
+            width - 12.
+        };
+        c.text(Hint, 15., h - 12., note, dim, note_end);
         let buffer = gpu.device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("Timeline rectangles"),
             contents: bytemuck::cast_slice(&c.rects),
@@ -303,5 +356,64 @@ impl Panel {
             pass.draw(0..4, 0..c.rects.len() as u32);
         }
         gpu.upload.queue.submit([encoder.finish()]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::history::{Change, Position};
+    use rust_video_engine::{gpu, timeline::Edit};
+
+    #[test]
+    #[ignore = "requires Metal and VIDEO_SAMPLE with at least 60 frames"]
+    fn history_buttons_follow_edits_at_both_window_sizes() -> anyhow::Result<()> {
+        let path = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let mut p = Project::demo(std::path::Path::new(&path), 1, 60, false)?;
+        let mut history = History::new(&p);
+        let gpu = gpu::Gpu::new(&gpu::instance(), p.info(), None)?;
+        let panel = Panel::new(&gpu, 1.);
+        let position = Position { lane: 0, frame: 30 };
+        for (step, undo, redo) in [(0, false, false), (1, true, false), (2, false, true)] {
+            if step == 1 {
+                history.apply(&mut p, position, Change::Clip(Edit::Split))?;
+            } else if step == 2 {
+                history.restore(&mut p, Direction::Undo);
+            }
+            assert_eq!(
+                tool_at(115., 18., &history),
+                undo.then_some(Tool::History(Direction::Undo))
+            );
+            assert_eq!(
+                tool_at(186., 18., &history),
+                redo.then_some(Tool::History(Direction::Redo))
+            );
+            assert_eq!(tool_at(754., 18., &history), Some(Tool::Key(KeyE)));
+            assert_eq!(tool_at(151., 18., &history), None);
+            for [width, height] in [[800, 620], [1000, 820]] {
+                let target = gpu.target_size([width, height]);
+                panel.draw(
+                    &gpu,
+                    &target.create_view(&Default::default()),
+                    [width as f32, height as f32],
+                    &p,
+                    Status {
+                        frame: 30,
+                        lane: 0,
+                        playing: false,
+                        history: Some(&history),
+                        note: super::super::HELP,
+                    },
+                );
+                let pixels = gpu.readback(&target)?;
+                let toolbar = (height as usize - super::height(1) as usize) * width as usize * 4;
+                for (x, enabled) in [(87, undo), (158, redo)] {
+                    let index = toolbar + (8 * width as usize + x) * 4;
+                    let color = if enabled { [41, 50, 65] } else { [27, 34, 45] };
+                    assert_eq!(&pixels[index..index + 3], &color);
+                }
+            }
+        }
+        Ok(())
     }
 }

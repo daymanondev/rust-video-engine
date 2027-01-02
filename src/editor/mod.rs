@@ -28,7 +28,7 @@ use winit::{
     window::{Window, WindowId},
 };
 
-const HELP: &str = "Space  Play / pause     |     Arrows  Step / track     |     X  Split     |     J  Join     |     G  Grid     |     E  Export MP4     |     Drop media to add";
+const HELP: &str = "Space  Play / pause    |    Arrows  Navigate    |    G  Grid    |    E  Export MP4    |    Drop media to add";
 struct Editor {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -240,6 +240,7 @@ impl Editor {
                     lane: self.lane,
                     frame: shown,
                     playing: self.start.is_some(),
+                    history: Some(&self.history),
                     note,
                 },
             );
@@ -511,12 +512,13 @@ impl Editor {
             .into();
         }
     }
-    fn action(&mut self, index: usize) -> Result<()> {
-        if index == 0 {
+    fn action(&mut self, key: KeyCode) -> Result<()> {
+        use KeyCode::*;
+        if key == Space {
             return self.toggle();
         }
         self.pause();
-        if index == 8 {
+        if key == KeyE {
             self.drag = None;
             self.scrub = None;
             let job = export::Job::start(self.project.clone(), &self.path)?;
@@ -524,7 +526,7 @@ impl Editor {
             self.export = Some(job);
             return Ok(());
         }
-        if index == 7 {
+        if key == KeyS {
             self.project.save(&self.path, true)?;
             self.history.mark_saved(&self.project);
             self.window.set_title("Rust Video Engine | Timeline");
@@ -536,19 +538,19 @@ impl Editor {
             .active(self.lane, self.frame)
             .context("No clip at playhead")?;
         let skip = self.frame - clip.at;
-        let edit = match index {
-            1 => Edit::Split,
-            2 => Edit::Join,
-            3 => Edit::Trim {
+        let edit = match key {
+            KeyX => Edit::Split,
+            KeyJ => Edit::Join,
+            KeyI => Edit::Trim {
                 skip,
                 length: clip.length - skip,
             },
-            4 => Edit::Trim {
+            KeyO => Edit::Trim {
                 skip: 0,
                 length: skip + 1,
             },
-            5 => Edit::ToggleMute,
-            6 => Edit::Remove,
+            KeyM => Edit::ToggleMute,
+            Delete | Backspace => Edit::Remove,
             _ => bail!("Unsupported edit"),
         };
         self.edit(edit)
@@ -607,8 +609,10 @@ impl Editor {
         } else if y < top {
             return self.toggle();
         } else if y < top + panel::TOOLS {
-            if x >= 12. && x < 12. + panel::BUTTON * panel::BUTTONS.len() as f32 {
-                self.action(((x - 12.) / panel::BUTTON) as usize)?;
+            match panel::tool_at(x, y - top, &self.history) {
+                Some(panel::Tool::Key(key)) => self.action(key)?,
+                Some(panel::Tool::History(direction)) => self.restore(direction),
+                None => {}
             }
         } else if lane < self.project.tracks.len() {
             self.pause();
@@ -625,11 +629,24 @@ impl Editor {
     }
     fn key(&mut self, key: KeyCode) -> Result<()> {
         use KeyCode::*;
-        if let Some(i) = [Space, KeyX, KeyJ, KeyI, KeyO, KeyM, Delete, KeyS, KeyE]
-            .iter()
-            .position(|k| *k == key)
-        {
-            return self.action(i);
+        if matches!(
+            key,
+            Space | KeyX | KeyJ | KeyI | KeyO | KeyM | Delete | Backspace | KeyS | KeyE
+        ) {
+            return self.action(key);
+        }
+        if matches!(
+            key,
+            SuperLeft
+                | SuperRight
+                | ControlLeft
+                | ControlRight
+                | ShiftLeft
+                | ShiftRight
+                | AltLeft
+                | AltRight
+        ) {
+            return Ok(());
         }
         self.pause();
         match key {
@@ -639,7 +656,6 @@ impl Editor {
             End => self.frame = self.project.info().frames - 1,
             ArrowUp => self.lane = self.lane.saturating_sub(1),
             ArrowDown => self.lane = (self.lane + 1).min(self.project.tracks.len() - 1),
-            Backspace => self.action(6)?,
             KeyG => self.change(Change::Grid)?,
             Minus | Equal | BracketLeft | BracketRight => {
                 let c = self
@@ -923,6 +939,7 @@ pub fn poster(
             frame,
             lane: 0,
             playing: false,
+            history: None,
             note: HELP,
         },
     );
