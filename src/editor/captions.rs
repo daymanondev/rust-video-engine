@@ -30,7 +30,7 @@ use winit::{
     keyboard::{KeyCode, ModifiersState, PhysicalKey},
 };
 
-const HEADER_H: f32 = 94.0;
+const HEADER_H: f32 = 124.0;
 const PAD: f32 = 10.0;
 const BTN_GAP: f32 = 6.0;
 const CARD_GAP: f32 = 8.0;
@@ -113,6 +113,15 @@ pub(super) struct WhisperUiState {
     pub active_progress: Option<(u8, u32)>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CutUiState {
+    pub silence_preset: super::cut_preview::SilencePreset,
+    pub preview_active: bool,
+    pub preview_cut_mode: bool,
+    pub preview_cue_index: Option<usize>,
+    pub removed_tenths_sec: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SidebarHit {
     Close,
@@ -123,6 +132,12 @@ pub(super) enum SidebarHit {
     CycleLanguage,
     CycleModel,
     CancelTranscribe,
+    PreviewSilence,
+    CycleSilence,
+    ApplyCutPreview,
+    ToggleCutMode,
+    CancelCutPreview,
+    CutCue(usize),
     DeleteCue(usize),
     // Start frames remain stable when committing another cue shifts its index.
     Cue(u32),
@@ -626,6 +641,39 @@ fn whisper_row_rects(width: f32) -> WhisperRowRects {
     }
 }
 
+struct CutRowRects {
+    silence: [f32; 4],
+    preset: [f32; 4],
+    apply: [f32; 4],
+    mode: [f32; 4],
+    cancel: [f32; 4],
+}
+
+fn cut_row_rects(width: f32) -> CutRowRects {
+    let y = 92.0;
+    let h = 24.0;
+    let idle_inner = (width - PAD * 2.0 - BTN_GAP).max(120.0);
+    let silence_w = (idle_inner * 0.58).round();
+    let preset_w = (idle_inner - silence_w).max(60.0);
+    let silence = [PAD, y, silence_w, h];
+    let preset = [PAD + silence_w + BTN_GAP, y, preset_w, h];
+
+    let active_inner = (width - PAD * 2.0 - BTN_GAP * 2.0).max(120.0);
+    let apply_w = (active_inner * 0.44).round();
+    let mode_w = (active_inner * 0.30).round();
+    let cancel_w = (active_inner - apply_w - mode_w).max(48.0);
+    let apply = [PAD, y, apply_w, h];
+    let mode = [PAD + apply_w + BTN_GAP, y, mode_w, h];
+    let cancel = [PAD + apply_w + BTN_GAP + mode_w + BTN_GAP, y, cancel_w, h];
+    CutRowRects {
+        silence,
+        preset,
+        apply,
+        mode,
+        cancel,
+    }
+}
+
 fn in_rect(x: f32, y: f32, r: [f32; 4]) -> bool {
     x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]
 }
@@ -635,6 +683,7 @@ struct CardLayout {
     range: (u32, u32),
     y: f32,
     h: f32,
+    cut_rect: [f32; 4],
     del_rect: [f32; 4],
     lines: Vec<WrappedLine>,
 }
@@ -655,11 +704,13 @@ fn layout_cards(
         let h = (CARD_HEADER_H + 6.0 + lines.len().max(1) as f32 * LINE_H + CARD_BOTTOM_PAD)
             .max(CARD_MIN_H);
         let del_rect = [PAD + card_w - 34.0, y + 4.0, 28.0, 16.0];
+        let cut_rect = [PAD + card_w - 70.0, y + 4.0, 32.0, 16.0];
         cards.push(CardLayout {
             cue_index,
             range,
             y,
             h,
+            cut_rect,
             del_rect,
             lines,
         });
@@ -721,6 +772,7 @@ pub(super) fn hit_test(
     project: &Project,
     edit: Option<&CaptionEdit>,
     whisper: WhisperUiState,
+    cut_ui: CutUiState,
 ) -> SidebarHit {
     if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
         return SidebarHit::Body;
@@ -750,6 +802,22 @@ pub(super) fn hit_test(
     } else if in_rect(x, y, wrow.model) {
         return SidebarHit::CycleModel;
     }
+    let crow = cut_row_rects(width);
+    if cut_ui.preview_active {
+        if in_rect(x, y, crow.apply) {
+            return SidebarHit::ApplyCutPreview;
+        }
+        if in_rect(x, y, crow.mode) {
+            return SidebarHit::ToggleCutMode;
+        }
+        if in_rect(x, y, crow.cancel) {
+            return SidebarHit::CancelCutPreview;
+        }
+    } else if in_rect(x, y, crow.silence) {
+        return SidebarHit::PreviewSilence;
+    } else if in_rect(x, y, crow.preset) {
+        return SidebarHit::CycleSilence;
+    }
     if y < HEADER_H {
         return SidebarHit::Body;
     }
@@ -762,9 +830,27 @@ pub(super) fn hit_test(
         for card in cards {
             if doc_y >= card.y && doc_y < card.y + card.h && x >= PAD && x < PAD + card_w {
                 if let Some(idx) = card.cue_index {
-                    let show_del =
+                    if cut_ui.preview_active {
+                        let apply_rect = [
+                            card.cut_rect[0] + 24.0,
+                            card.del_rect[1],
+                            card.del_rect[2] + 12.0,
+                            card.del_rect[3],
+                        ];
+                        if !cut_ui.preview_cut_mode
+                            && cut_ui.preview_cue_index == Some(idx)
+                            && in_rect(x, doc_y, apply_rect)
+                        {
+                            return SidebarHit::ApplyCutPreview;
+                        }
+                        return SidebarHit::Cue(project.captions[idx].at);
+                    }
+                    let show_actions =
                         active_idx == Some(idx) || edit.and_then(|e| e.index) == Some(idx);
-                    if show_del && in_rect(x, doc_y, card.del_rect) {
+                    if show_actions && in_rect(x, doc_y, card.cut_rect) {
+                        return SidebarHit::CutCue(idx);
+                    }
+                    if show_actions && in_rect(x, doc_y, card.del_rect) {
                         return SidebarHit::DeleteCue(idx);
                     }
                     return SidebarHit::Cue(project.captions[idx].at);
@@ -786,6 +872,7 @@ struct RenderKey {
     hide_captions: bool,
     edit: Option<CaptionEdit>,
     whisper: WhisperUiState,
+    cut_ui: CutUiState,
 }
 
 pub(super) struct CaptionsPanel {
@@ -854,6 +941,7 @@ impl CaptionsPanel {
         project: &Project,
         edit: Option<&CaptionEdit>,
         whisper: WhisperUiState,
+        cut_ui: CutUiState,
     ) {
         let [px, py, pw, ph] = rect;
         if pw < 2.0 || ph < 2.0 {
@@ -871,6 +959,7 @@ impl CaptionsPanel {
             hide_captions: project.hide_captions,
             edit: edit.cloned(),
             whisper,
+            cut_ui,
         };
         if self.cached.as_ref().is_none_or(|(k, _)| k != &key) {
             let rgba = rasterize_sidebar(
@@ -882,6 +971,7 @@ impl CaptionsPanel {
                 project,
                 edit,
                 whisper,
+                cut_ui,
             );
             let tex = gpu.device.create_texture_with_data(
                 &gpu.upload.queue,
@@ -955,6 +1045,7 @@ fn rasterize_sidebar(
     project: &Project,
     edit: Option<&CaptionEdit>,
     whisper: WhisperUiState,
+    cut_ui: CutUiState,
 ) -> Vec<u8> {
     with_autorelease_pool(|| {
         let stride = tex_w as usize * 4;
@@ -1032,7 +1123,13 @@ fn rasterize_sidebar(
                     (None, _) => false,
                 };
                 let is_active = card.cue_index.is_some() && card.cue_index == active_idx;
-                let bg = if is_editing {
+                let is_marked_cut = cut_ui.preview_active
+                    && !cut_ui.preview_cut_mode
+                    && card.cue_index.is_some()
+                    && cut_ui.preview_cue_index == card.cue_index;
+                let bg = if is_marked_cut {
+                    0x2b1820
+                } else if is_editing {
                     0x1b2738
                 } else if is_active {
                     0x1b2230
@@ -1041,7 +1138,18 @@ fn rasterize_sidebar(
                 };
                 rgb(&ctx, bg, 1.0);
                 fill_rounded_top(&ctx, h, PAD, cy, card_w, card.h, 6.0);
-                if is_editing {
+                if is_marked_cut {
+                    rgb_stroke(&ctx, 0xe05668, 1.0);
+                    stroke_rect_top(
+                        &ctx,
+                        h,
+                        PAD + 0.5,
+                        cy + 0.5,
+                        card_w - 1.0,
+                        card.h - 1.0,
+                        1.5,
+                    );
+                } else if is_editing {
                     rgb_stroke(&ctx, 0x56e0d8, 1.0);
                     stroke_rect_top(
                         &ctx,
@@ -1086,14 +1194,31 @@ fn rasterize_sidebar(
                 } else {
                     format!("{t0} - {t1}")
                 };
-                let ts_line = make_ct_line(&ts_label, &small_font);
+                let mut ts_line = make_ct_line(&ts_label, &small_font);
+                let show_actions =
+                    !cut_ui.preview_active && card.cue_index.is_some() && (is_active || is_editing);
+                if (show_actions || is_marked_cut)
+                    && ts_line.get_typographic_bounds().width
+                        > f64::from((card.cut_rect[0] - (PAD + CARD_PAD_X + 6.0)).max(60.0))
+                {
+                    let short0 = t0.strip_prefix("00:").unwrap_or(&t0);
+                    let short1 = t1.strip_prefix("00:").unwrap_or(&t1);
+                    let compact_ts = if card.cue_index.is_none() {
+                        format!("New {short0}-{short1}")
+                    } else {
+                        format!("{short0} - {short1}")
+                    };
+                    ts_line = make_ct_line(&compact_ts, &small_font);
+                }
                 draw_line_top(
                     &ctx,
                     h,
                     PAD + CARD_PAD_X,
                     cy + 16.0,
                     &ts_line,
-                    if is_editing {
+                    if is_marked_cut {
+                        0xff7b8b
+                    } else if is_editing {
                         0x56e0d8
                     } else if is_active {
                         0xffc55b
@@ -1102,7 +1227,43 @@ fn rasterize_sidebar(
                     },
                 );
 
-                if card.cue_index.is_some() && (is_active || is_editing) {
+                if is_marked_cut {
+                    let dr = [
+                        card.cut_rect[0] + 24.0,
+                        card.del_rect[1] - scroll,
+                        card.del_rect[2] + 12.0,
+                        card.del_rect[3],
+                    ];
+                    rgb(&ctx, 0x276456, 1.0);
+                    fill_rounded_top(&ctx, h, dr[0], dr[1], dr[2], dr[3], 3.0);
+                    draw_centered_text(
+                        &ctx,
+                        h,
+                        dr[0] + dr[2] * 0.5,
+                        dr[1] + dr[3] * 0.5,
+                        "Apply",
+                        &small_font,
+                        0xffffff,
+                    );
+                } else if show_actions {
+                    let cr = [
+                        card.cut_rect[0],
+                        card.cut_rect[1] - scroll,
+                        card.cut_rect[2],
+                        card.cut_rect[3],
+                    ];
+                    rgb(&ctx, 0x3d3522, 1.0);
+                    fill_rounded_top(&ctx, h, cr[0], cr[1], cr[2], cr[3], 3.0);
+                    draw_centered_text(
+                        &ctx,
+                        h,
+                        cr[0] + cr[2] * 0.5,
+                        cr[1] + cr[3] * 0.5,
+                        "Cut",
+                        &small_font,
+                        0xffd480,
+                    );
+
                     let dr = [
                         card.del_rect[0],
                         card.del_rect[1] - scroll,
@@ -1344,6 +1505,96 @@ fn rasterize_sidebar(
             );
         }
 
+        let CutRowRects {
+            silence,
+            preset,
+            apply,
+            mode,
+            cancel: cut_cancel,
+        } = cut_row_rects(width);
+        if cut_ui.preview_active {
+            let apply_label = if width < 265.0 {
+                "Apply Cut".to_owned()
+            } else {
+                format!(
+                    "Apply (-{:.1}s)",
+                    f64::from(cut_ui.removed_tenths_sec) / 10.0
+                )
+            };
+            rgb(&ctx, 0x276456, 1.0);
+            fill_rounded_top(&ctx, h, apply[0], apply[1], apply[2], apply[3], 4.0);
+            draw_centered_text(
+                &ctx,
+                h,
+                apply[0] + apply[2] * 0.5,
+                apply[1] + apply[3] * 0.5,
+                &apply_label,
+                &small_font,
+                0xffffff,
+            );
+
+            let (mode_bg, mode_fg, mode_label) = if cut_ui.preview_cut_mode {
+                (0x244866, 0x9fe8e2, "B: Cut")
+            } else {
+                (0x354660, 0xffd480, "A: Orig")
+            };
+            rgb(&ctx, mode_bg, 1.0);
+            fill_rounded_top(&ctx, h, mode[0], mode[1], mode[2], mode[3], 4.0);
+            draw_centered_text(
+                &ctx,
+                h,
+                mode[0] + mode[2] * 0.5,
+                mode[1] + mode[3] * 0.5,
+                mode_label,
+                &small_font,
+                mode_fg,
+            );
+
+            rgb(&ctx, 0x5a2630, 1.0);
+            fill_rounded_top(
+                &ctx,
+                h,
+                cut_cancel[0],
+                cut_cancel[1],
+                cut_cancel[2],
+                cut_cancel[3],
+                4.0,
+            );
+            draw_centered_text(
+                &ctx,
+                h,
+                cut_cancel[0] + cut_cancel[2] * 0.5,
+                cut_cancel[1] + cut_cancel[3] * 0.5,
+                "Cancel",
+                &small_font,
+                0xffccd5,
+            );
+        } else {
+            rgb(&ctx, 0x2a3b52, 1.0);
+            fill_rounded_top(&ctx, h, silence[0], silence[1], silence[2], silence[3], 4.0);
+            draw_centered_text(
+                &ctx,
+                h,
+                silence[0] + silence[2] * 0.5,
+                silence[1] + silence[3] * 0.5,
+                "Cut Silence",
+                &btn_font,
+                0xffffff,
+            );
+
+            rgb(&ctx, 0x222c3c, 1.0);
+            fill_rounded_top(&ctx, h, preset[0], preset[1], preset[2], preset[3], 4.0);
+            draw_centered_text(
+                &ctx,
+                h,
+                preset[0] + preset[2] * 0.5,
+                preset[1] + preset[3] * 0.5,
+                cut_ui.silence_preset.pill_label(),
+                &small_font,
+                0xffd480,
+            );
+        }
+
         ctx.set_line_join(CGLineJoin::CGLineJoinMiter);
         ctx.data().to_vec()
     })
@@ -1413,6 +1664,14 @@ mod tests {
             model: ModelPreset::Small,
             active_progress: Some((2, 42)),
         };
+        let cut_idle = CutUiState::default();
+        let cut_active = CutUiState {
+            silence_preset: super::super::cut_preview::SilencePreset::Normal05,
+            preview_active: true,
+            preview_cut_mode: false,
+            preview_cue_index: Some(0),
+            removed_tenths_sec: 20,
+        };
         for [win_w, win_h] in [[800.0_f32, 620.0_f32], [1000.0, 820.0]] {
             let sw = sidebar_width(win_w);
             let sh = win_h - super::super::panel::height(1);
@@ -1424,6 +1683,13 @@ mod tests {
                 cancel,
                 ..
             } = whisper_row_rects(sw);
+            let CutRowRects {
+                silence,
+                preset,
+                apply,
+                mode,
+                cancel: cut_cancel,
+            } = cut_row_rects(sw);
             assert_eq!(
                 hit_test(
                     [close[0] + 4.0, close[1] + 4.0],
@@ -1432,7 +1698,8 @@ mod tests {
                     10,
                     &p,
                     None,
-                    idle
+                    idle,
+                    cut_idle
                 ),
                 SidebarHit::Close
             );
@@ -1444,7 +1711,8 @@ mod tests {
                     10,
                     &p,
                     None,
-                    idle
+                    idle,
+                    cut_idle
                 ),
                 SidebarHit::Add
             );
@@ -1456,7 +1724,8 @@ mod tests {
                     10,
                     &p,
                     None,
-                    idle
+                    idle,
+                    cut_idle
                 ),
                 SidebarHit::ToggleBurn
             );
@@ -1468,7 +1737,8 @@ mod tests {
                     10,
                     &p,
                     None,
-                    idle
+                    idle,
+                    cut_idle
                 ),
                 SidebarHit::ExportSrt
             );
@@ -1480,7 +1750,8 @@ mod tests {
                     10,
                     &p,
                     None,
-                    idle
+                    idle,
+                    cut_idle
                 ),
                 SidebarHit::AutoTranscribe
             );
@@ -1492,7 +1763,8 @@ mod tests {
                     10,
                     &p,
                     None,
-                    idle
+                    idle,
+                    cut_idle
                 ),
                 SidebarHit::CycleLanguage
             );
@@ -1504,7 +1776,8 @@ mod tests {
                     10,
                     &p,
                     None,
-                    idle
+                    idle,
+                    cut_idle
                 ),
                 SidebarHit::CycleModel
             );
@@ -1516,9 +1789,117 @@ mod tests {
                     10,
                     &p,
                     None,
-                    active
+                    active,
+                    cut_idle
                 ),
                 SidebarHit::CancelTranscribe
+            );
+            assert_eq!(
+                hit_test(
+                    [silence[0] + 4.0, silence[1] + 4.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    idle,
+                    cut_idle
+                ),
+                SidebarHit::PreviewSilence
+            );
+            assert_eq!(
+                hit_test(
+                    [preset[0] + 4.0, preset[1] + 4.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    idle,
+                    cut_idle
+                ),
+                SidebarHit::CycleSilence
+            );
+            assert_eq!(
+                hit_test(
+                    [apply[0] + 4.0, apply[1] + 4.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    idle,
+                    cut_active
+                ),
+                SidebarHit::ApplyCutPreview
+            );
+            assert_eq!(
+                hit_test(
+                    [mode[0] + 4.0, mode[1] + 4.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    idle,
+                    cut_active
+                ),
+                SidebarHit::ToggleCutMode
+            );
+            assert_eq!(
+                hit_test(
+                    [cut_cancel[0] + 4.0, cut_cancel[1] + 4.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    idle,
+                    cut_active
+                ),
+                SidebarHit::CancelCutPreview
+            );
+            // Active card exposes Cut beside Del when idle, and Apply during A: Orig preview.
+            let body_font = new_ui_font_for_language(kCTFontSystemFontType, BODY_FONT_SIZE, None);
+            let (cards, _) = layout_cards(&p, None, sw, &body_font);
+            assert_eq!(
+                hit_test(
+                    [cards[0].cut_rect[0] + 4.0, cards[0].cut_rect[1] + 4.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    idle,
+                    cut_idle
+                ),
+                SidebarHit::CutCue(0)
+            );
+            assert_eq!(
+                hit_test(
+                    [cards[0].del_rect[0] + 4.0, cards[0].del_rect[1] + 4.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    idle,
+                    cut_idle
+                ),
+                SidebarHit::DeleteCue(0)
+            );
+            assert_eq!(
+                hit_test(
+                    [cards[0].del_rect[0] + 4.0, cards[0].del_rect[1] + 4.0],
+                    [sw, sh],
+                    0.0,
+                    10,
+                    &p,
+                    None,
+                    idle,
+                    cut_active
+                ),
+                SidebarHit::ApplyCutPreview
             );
             assert_eq!(
                 hit_test(
@@ -1528,7 +1909,8 @@ mod tests {
                     10,
                     &p,
                     None,
-                    idle
+                    idle,
+                    cut_idle
                 ),
                 SidebarHit::Cue(0)
             );
@@ -1544,6 +1926,7 @@ mod tests {
                 &edited,
                 Some(&pending),
                 idle,
+                cut_idle,
             );
             let SidebarHit::Cue(at) = hit else {
                 panic!("Expected the second cue")
@@ -1563,6 +1946,7 @@ mod tests {
                 &p,
                 Some(&ed),
                 idle,
+                cut_idle,
             );
             assert_eq!(rgba.len(), sw as usize * sh as usize * 4);
             assert!(
@@ -1578,6 +1962,7 @@ mod tests {
                 &p,
                 None,
                 active,
+                cut_active,
             );
             assert_eq!(rgba_active.len(), sw as usize * sh as usize * 4);
             p.hide_captions = true;

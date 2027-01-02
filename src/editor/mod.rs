@@ -1,5 +1,6 @@
 mod captions;
 use captions::ModelControls;
+mod cut_preview;
 mod diagnostics;
 mod dialogue;
 use dialogue::DialogueModelUi;
@@ -307,6 +308,8 @@ struct Editor {
     dialogue_job: Option<dialogue::Job>,
     dialogue_preview: Option<dialogue::AbPreview>,
     dialogue_model: rust_video_engine::dialogue::DialoguePreset,
+    cut_preview: Option<cut_preview::CutPreview>,
+    silence_preset: cut_preview::SilencePreset,
     export: Option<export::Job>,
     history: History,
     modifiers: ModifiersState,
@@ -440,6 +443,8 @@ impl Editor {
             dialogue_job: None,
             dialogue_preview: None,
             dialogue_model: rust_video_engine::dialogue::DialoguePreset::default(),
+            cut_preview: None,
+            silence_preset: cut_preview::SilencePreset::default(),
             export: None,
             modifiers: ModifiersState::empty(),
             smoke,
@@ -453,15 +458,30 @@ impl Editor {
             self.config.height as f32 / scale,
         ]
     }
+    fn active_project(&self) -> &Project {
+        if self.drag.active() {
+            return self.drag.preview(&self.project);
+        }
+        if let Some(cp) = &self.cut_preview
+            && cp.matches(&self.project)
+        {
+            if cp.preview_cut {
+                return &cp.project_after;
+            }
+            return &self.project;
+        }
+        &self.project
+    }
     fn scale(&self) -> view::Scale {
-        self.view.scale(self.project.info().frames, self.size()[0])
+        self.view
+            .scale(self.active_project().info().frames, self.size()[0])
     }
     fn snap_active(&self) -> bool {
         self.snap_enabled && !self.modifiers.alt_key()
     }
     fn viewport(&self) -> [u32; 2] {
         let scale = self.window.scale_factor() as f32;
-        let bar = (panel::height(self.project.tracks.len()) * scale) as u32;
+        let bar = (panel::height(self.active_project().tracks.len()) * scale) as u32;
         let sidebar = if self.captions_open && !self.smoke {
             (captions::sidebar_width(self.size()[0]) * scale).round() as u32
         } else {
@@ -474,7 +494,7 @@ impl Editor {
     }
 
     fn preview_project(&self) -> &Project {
-        self.drag.preview(&self.project)
+        self.active_project()
     }
     fn prepare(&mut self, frame: u32) -> Result<()> {
         if self.replaying
@@ -487,9 +507,19 @@ impl Editor {
         }
         if self.prepared != Some(frame) {
             let start = Instant::now();
+            let active = if self.drag.active() {
+                self.drag.preview(&self.project)
+            } else if let Some(cp) = &self.cut_preview
+                && cp.matches(&self.project)
+                && cp.preview_cut
+            {
+                &cp.project_after
+            } else {
+                &self.project
+            };
             let count = if self.start.is_some() {
                 if !self.smoke && !self.missing.is_empty() {
-                    let online = without_missing(&self.project, &self.missing);
+                    let online = without_missing(active, &self.missing);
                     if frame < online.info().frames {
                         self.video.prepare_playback(&online, frame)?
                     } else {
@@ -497,21 +527,18 @@ impl Editor {
                         0
                     }
                 } else {
-                    self.video.prepare_playback(&self.project, frame)?
+                    self.video.prepare_playback(active, frame)?
+                }
+            } else if !self.smoke && !self.missing.is_empty() {
+                let online = without_missing(active, &self.missing);
+                if frame < online.info().frames {
+                    self.video.prepare(&online, frame)?
+                } else {
+                    self.video.clear();
+                    0
                 }
             } else {
-                let project = self.drag.preview(&self.project);
-                if !self.smoke && !self.missing.is_empty() {
-                    let online = without_missing(project, &self.missing);
-                    if frame < online.info().frames {
-                        self.video.prepare(&online, frame)?
-                    } else {
-                        self.video.clear();
-                        0
-                    }
-                } else {
-                    self.video.prepare(project, frame)?
-                }
+                self.video.prepare(active, frame)?
             };
             self.paused_cost = if self.start.is_none() {
                 start.elapsed()
@@ -595,12 +622,10 @@ impl Editor {
         let view = output.texture.create_view(&Default::default());
         let draw = self.video.measure.then(Instant::now);
         let size = self.viewport();
-        let replay = self
-            .replay
-            .as_mut()
-            .filter(|_| self.replaying && self.scrub.is_none());
+        let cut_ui = self.cut_ui_state();
+        let hide_captions = self.active_project().hide_captions;
         let live_caption_storage = self.caption_edit.as_ref().and_then(|ed| {
-            if self.project.hide_captions {
+            if hide_captions {
                 return None;
             }
             let (at, len) = ed.range;
@@ -614,6 +639,10 @@ impl Editor {
         let caption_override = live_caption_storage
             .as_deref()
             .map(|text| (!text.trim().is_empty()).then_some(text));
+        let replay = self
+            .replay
+            .as_mut()
+            .filter(|_| self.replaying && self.scrub.is_none());
         if replay
             .as_ref()
             .is_some_and(|r| r.restore(&video.gpu, &output.texture, shown))
@@ -626,11 +655,23 @@ impl Editor {
             }
         }
         let panel = self.video.measure.then(Instant::now);
+        let win_size = self.size();
+        let scale_factor = self.window.scale_factor();
         if self.captions_open && self.mode.panel() && !self.smoke {
-            let [win_w, win_h] = self.size();
+            let [win_w, win_h] = win_size;
             let sw = captions::sidebar_width(win_w);
-            let sh = (win_h - panel::height(self.project.tracks.len())).max(1.0);
-            let max_sc = captions::max_scroll(&self.project, self.caption_edit.as_ref(), sw, sh);
+            let active_proj = if self.drag.active() {
+                self.drag.preview(&self.project)
+            } else if let Some(cp) = &self.cut_preview
+                && cp.matches(&self.project)
+                && cp.preview_cut
+            {
+                &cp.project_after
+            } else {
+                &self.project
+            };
+            let sh = (win_h - panel::height(active_proj.tracks.len())).max(1.0);
+            let max_sc = captions::max_scroll(active_proj, self.caption_edit.as_ref(), sw, sh);
             self.captions_scroll = self.captions_scroll.clamp(0.0, max_sc);
             let px_x = size[0] as f32;
             let px_w = self.config.width.saturating_sub(size[0]) as f32;
@@ -640,19 +681,33 @@ impl Editor {
                 &view,
                 [px_x, 0.0, px_w, px_h],
                 [sw, sh],
-                self.window.scale_factor(),
+                scale_factor,
                 self.captions_scroll,
                 shown,
-                &self.project,
+                active_proj,
                 self.caption_edit.as_ref(),
                 captions::WhisperUiState {
                     lang: self.whisper_lang,
                     model: self.whisper_model,
                     active_progress: self.transcribe.as_ref().map(transcribe::Job::ui_progress),
                 },
+                cut_ui,
             );
         }
         if self.mode.panel() {
+            let active_cp = self
+                .cut_preview
+                .as_ref()
+                .filter(|cp| cp.matches(&self.project));
+            let active_proj = if self.drag.active() {
+                self.drag.preview(&self.project)
+            } else if let Some(cp) = active_cp
+                && cp.preview_cut
+            {
+                &cp.project_after
+            } else {
+                &self.project
+            };
             let job_label = self.dialogue_job.as_ref().map(dialogue::Job::button_label);
             let dialogue_ui = if let Some(label) = job_label.as_deref() {
                 Some(panel::DialogueUi {
@@ -675,11 +730,16 @@ impl Editor {
             } else {
                 None
             };
+            let cut_overlay = active_cp.map(|cp| panel::CutOverlay {
+                preview_cut: cp.preview_cut,
+                ranges: &cp.ranges,
+                seams: &cp.seams,
+            });
             self.panel.draw(
                 &self.video.gpu,
                 &view,
-                self.size(),
-                self.preview_project(),
+                win_size,
+                active_proj,
                 panel::Status {
                     scale_override: self
                         .drag
@@ -698,6 +758,7 @@ impl Editor {
                     waveforms: self.waveforms.as_ref().map(panel::Waveforms::Cache),
                     missing: (!self.missing.is_empty()).then_some(&self.missing),
                     dialogue: dialogue_ui,
+                    cut_preview: cut_overlay,
                     note,
                 },
             );
@@ -730,22 +791,45 @@ impl Editor {
             return Ok(());
         }
         self.sync_dialogue_preview_selection();
+        if let Some(cp) = &self.cut_preview {
+            if cp.matches(&self.project) {
+                let (ws, we) = cp.active_window();
+                if self.frame < ws || self.frame >= we {
+                    self.frame = ws;
+                    self.prepared = None;
+                }
+            } else {
+                self.cut_preview = None;
+                self.audio = None;
+                self.prepared = None;
+            }
+        }
         if let Some(ab) = &self.dialogue_preview
             && ab.matches_clip(&self.project, self.lane, self.frame)
             && (self.frame < ab.start_frame || self.frame >= ab.end_frame)
         {
             self.frame = ab.start_frame;
         }
-        if self.frame + 1 >= self.project.info().frames {
+        let active_total = self.active_project().info().frames;
+        if self.frame + 1 >= active_total {
             self.frame = 0;
         }
         if self.audio.is_none() && (self.smoke || std::env::var("RVE_AUDIO").as_deref() != Ok("0"))
         {
-            let active_project = self
-                .dialogue_preview
-                .as_ref()
-                .filter(|ab| ab.mode_b && ab.matches_clip(&self.project, self.lane, self.frame))
-                .map_or(&self.project, |ab| &ab.project_b);
+            let active_project = if let Some(cp) = &self.cut_preview
+                && cp.matches(&self.project)
+            {
+                if cp.preview_cut {
+                    &cp.project_after
+                } else {
+                    &self.project
+                }
+            } else {
+                self.dialogue_preview
+                    .as_ref()
+                    .filter(|ab| ab.mode_b && ab.matches_clip(&self.project, self.lane, self.frame))
+                    .map_or(&self.project, |ab| &ab.project_b)
+            };
             if !self.smoke && !self.missing.is_empty() {
                 let online = without_missing(active_project, &self.missing);
                 if online
@@ -766,7 +850,8 @@ impl Editor {
         }
         ensure!(!self.smoke || self.audio.is_some(), "Smoke needs audio");
         self.prepare(self.frame)?;
-        self.video.prime_start(&self.project, self.frame);
+        let active_clone = self.active_project().clone();
+        self.video.prime_start(&active_clone, self.frame);
         self.start = Some((self.frame, Instant::now()));
         let t = self.present()?;
         self.start = Some((self.frame, t));
@@ -774,7 +859,9 @@ impl Editor {
             a.play(self.frame);
         }
         let viewport = self.viewport();
-        if let Some(saved) = &self.replay
+        if self.cut_preview.is_some() {
+            self.replaying = false;
+        } else if let Some(saved) = &self.replay
             && saved.matches(&self.project, viewport, self.frame)
         {
             self.replaying = true;
@@ -1100,7 +1187,24 @@ impl Editor {
         let Some((first, epoch)) = self.start else {
             return Ok(());
         };
-        let info = self.project.info();
+        let info = self.active_project().info();
+        if let Some(cp) = &self.cut_preview
+            && cp.matches(&self.project)
+        {
+            let (ws, we) = cp.active_window();
+            if self.frame >= ws && self.frame + 1 >= we {
+                self.frame = ws;
+                self.view.ensure_visible(self.frame, info.frames);
+                self.prepared = None;
+                let now = self.present()?;
+                self.start = Some((self.frame, now));
+                if let Some(a) = &self.audio {
+                    a.play(self.frame);
+                }
+                el.set_control_flow(ControlFlow::Poll);
+                return Ok(());
+            }
+        }
         if let Some(ab) = &self.dialogue_preview
             && ab.matches_clip(&self.project, self.lane, self.frame)
             && self.frame + 1 >= ab.end_frame
@@ -1158,7 +1262,7 @@ impl Editor {
         }
         self.frame = next;
         self.view
-            .ensure_visible(self.frame, self.project.info().frames);
+            .ensure_visible(self.frame, self.active_project().info().frames);
         let now = self.present()?;
         if self.smoke {
             if self.video.measure {
@@ -1215,6 +1319,7 @@ impl Editor {
         self.drag = Drag::Idle;
         self.caption_edit = None;
         self.dialogue_preview = None;
+        self.cut_preview = None;
         self.window.set_ime_allowed(false);
         self.lane = position.lane;
         self.frame = position.frame;
@@ -1267,6 +1372,7 @@ impl Editor {
         self.change(Change::Clip(op))
     }
     fn restore(&mut self, direction: Direction) {
+        self.dismiss_cut_preview();
         if let Some(position) = self.history.restore(&mut self.project, direction) {
             self.changed(
                 position,
@@ -1284,6 +1390,7 @@ impl Editor {
         }
     }
     fn detach_audio(&mut self) -> Result<()> {
+        self.dismiss_cut_preview();
         self.pause();
         let before = Position {
             lane: self.lane,
@@ -1298,6 +1405,7 @@ impl Editor {
         Ok(())
     }
     fn trigger_dialogue(&mut self, force_full: bool) -> Result<()> {
+        self.dismiss_cut_preview();
         if self.modifiers.alt_key() && !force_full {
             self.dialogue_model = self.dialogue_model.next();
             self.dialogue_preview = None;
@@ -1412,7 +1520,160 @@ impl Editor {
         Ok(())
     }
 
+    fn cut_ui_state(&self) -> captions::CutUiState {
+        let active_cp = self
+            .cut_preview
+            .as_ref()
+            .filter(|cp| cp.matches(&self.project));
+        captions::CutUiState {
+            silence_preset: self.silence_preset,
+            preview_active: active_cp.is_some(),
+            preview_cut_mode: active_cp.is_some_and(|cp| cp.preview_cut),
+            preview_cue_index: active_cp.and_then(cut_preview::CutPreview::cue_index),
+            removed_tenths_sec: active_cp
+                .map_or(0, |cp| (cp.removed_sec * 10.0).round().max(0.0) as u32),
+        }
+    }
+
+    fn dismiss_cut_preview(&mut self) {
+        if let Some(cp) = self.cut_preview.take() {
+            self.pause();
+            self.audio = None;
+            self.prepared = None;
+            self.frame = cp
+                .before_pos
+                .frame
+                .min(self.project.info().frames.saturating_sub(1));
+            self.view
+                .ensure_visible(self.frame, self.project.info().frames);
+            if self.note.contains("Cut ") || self.note.contains("Pause") {
+                self.note = HELP.into();
+            }
+            self.window.request_redraw();
+        }
+    }
+
+    fn start_caption_cut_preview(&mut self, index: usize) -> Result<()> {
+        self.pause();
+        self.commit_caption_edit()?;
+        self.dialogue_preview = None;
+        let before = Position {
+            lane: self.lane,
+            frame: self.frame,
+        };
+        let cp = cut_preview::CutPreview::for_caption(&self.project, index, before)?;
+        self.frame = cp.window_cut.0;
+        self.view
+            .ensure_visible(self.frame, cp.project_after.info().frames);
+        self.audio = None;
+        self.prepared = None;
+        self.replay = None;
+        self.note = cp.status();
+        self.cut_preview = Some(cp);
+        if !self.smoke && self.toggle().is_err() {
+            self.pause();
+        }
+        self.window.request_redraw();
+        Ok(())
+    }
+
+    fn start_silence_cut_preview(&mut self) -> Result<()> {
+        self.pause();
+        self.commit_caption_edit()?;
+        self.dialogue_preview = None;
+        let before = Position {
+            lane: self.lane,
+            frame: self.frame,
+        };
+        let Some(cp) =
+            cut_preview::CutPreview::for_silence(&self.project, self.silence_preset, before)?
+        else {
+            self.cut_preview = None;
+            self.audio = None;
+            self.prepared = None;
+            self.note = format!(
+                "No silent pauses found (>= {:.1}s)",
+                self.silence_preset.min_silence_sec()
+            );
+            self.window.request_redraw();
+            return Ok(());
+        };
+        self.frame = cp.window_cut.0;
+        self.view
+            .ensure_visible(self.frame, cp.project_after.info().frames);
+        self.audio = None;
+        self.prepared = None;
+        self.replay = None;
+        self.note = cp.status();
+        self.cut_preview = Some(cp);
+        if !self.smoke && self.toggle().is_err() {
+            self.pause();
+        }
+        self.window.request_redraw();
+        Ok(())
+    }
+
+    fn toggle_cut_preview_mode(&mut self) {
+        let Some(matches) = self
+            .cut_preview
+            .as_ref()
+            .map(|cp| cp.matches(&self.project))
+        else {
+            return;
+        };
+        if !matches {
+            self.dismiss_cut_preview();
+            return;
+        }
+        let was_playing = self.start.is_some();
+        self.pause();
+        let (target_frame, total, status) = {
+            let cp = self.cut_preview.as_mut().unwrap();
+            cp.preview_cut = !cp.preview_cut;
+            let total = if cp.preview_cut {
+                cp.project_after.info().frames
+            } else {
+                self.project.info().frames
+            };
+            (cp.active_window().0, total, cp.status())
+        };
+        self.frame = target_frame.min(total.saturating_sub(1));
+        self.view.ensure_visible(self.frame, total);
+        self.note = status;
+        self.audio = None;
+        self.prepared = None;
+        if was_playing {
+            let _ = self.toggle();
+        }
+        self.window.request_redraw();
+    }
+
+    fn commit_cut_preview(&mut self) -> Result<()> {
+        let Some(cp) = self.cut_preview.take() else {
+            return Ok(());
+        };
+        self.pause();
+        if !cp.matches(&self.project) {
+            self.audio = None;
+            self.prepared = None;
+            self.note = "Project changed during cut preview".into();
+            self.window.request_redraw();
+            return Ok(());
+        }
+        let label = cp.commit_label();
+        if let Some(next) = self.history.record(
+            &mut self.project,
+            cp.before_pos,
+            cp.after_pos,
+            cp.project_after,
+        ) {
+            self.changed(next, &label);
+        }
+        Ok(())
+    }
+
     fn toggle_duck(&mut self, force_refresh: bool) -> Result<()> {
+        self.dismiss_cut_preview();
         self.pause();
         let clip = self
             .project
@@ -1441,6 +1702,7 @@ impl Editor {
         Ok(())
     }
     fn ripple_delete(&mut self) -> Result<()> {
+        self.dismiss_cut_preview();
         self.pause();
         ensure!(
             self.project.tracks.iter().flatten().nth(1).is_some(),
@@ -1453,6 +1715,7 @@ impl Editor {
         if key == Space {
             return self.toggle();
         }
+        self.dismiss_cut_preview();
         self.pause();
         if key == KeyE {
             ensure!(self.missing.is_empty(), "{}", missing_note(&self.project));
@@ -1522,6 +1785,9 @@ impl Editor {
         self.scale().frame_at(self.mouse[0])
     }
     fn trim_handle(&self) -> Option<(usize, usize, trim::Edge)> {
+        if self.cut_preview.is_some() {
+            return None;
+        }
         let [_, h] = self.size();
         let [x, y] = self.mouse;
         let row_h = panel::row_height(self.project.tracks.len());
@@ -1557,7 +1823,7 @@ impl Editor {
     }
 
     fn zoom_with_action(&mut self, action: view::ZoomAction) {
-        let total = self.project.info().frames;
+        let total = self.active_project().info().frames;
         let width = self.size()[0];
         let changed = match action {
             view::ZoomAction::In => self.view.zoom_on_frame(ZOOM_STEP, self.frame, width, total),
@@ -1586,7 +1852,7 @@ impl Editor {
 
     fn zoom_pointer(&mut self, factor: f64) {
         let [width, height] = self.size();
-        let total = self.project.info().frames;
+        let total = self.active_project().info().frames;
         let top = height - panel::height(self.project.tracks.len());
         let over_timeline = self.mouse[1] >= top + panel::RULER
             && self.mouse[0] >= panel::LEFT
@@ -1691,6 +1957,7 @@ impl Editor {
     }
 
     fn toggle_burn_captions(&mut self) -> Result<()> {
+        self.dismiss_cut_preview();
         self.pause();
         self.commit_caption_edit()?;
         let mut draft = self.project.clone();
@@ -1711,6 +1978,7 @@ impl Editor {
     }
 
     fn begin_add_caption(&mut self) -> Result<()> {
+        self.dismiss_cut_preview();
         self.pause();
         self.commit_caption_edit()?;
         self.captions_open = true;
@@ -1734,6 +2002,7 @@ impl Editor {
     }
 
     fn export_project_srt(&mut self) -> Result<()> {
+        self.dismiss_cut_preview();
         self.commit_caption_edit()?;
         ensure!(!self.project.captions.is_empty(), "No captions to export");
         let dest = captions::srt_destination(self.file.path())?;
@@ -1747,6 +2016,7 @@ impl Editor {
     }
 
     fn delete_caption_index(&mut self, index: usize) -> Result<()> {
+        self.dismiss_cut_preview();
         self.pause();
         self.caption_edit = None;
         self.window.set_ime_allowed(false);
@@ -1763,6 +2033,7 @@ impl Editor {
     }
 
     fn start_transcribe(&mut self) -> Result<()> {
+        self.dismiss_cut_preview();
         self.pause();
         self.commit_caption_edit()?;
         self.captions_open = true;
@@ -1790,21 +2061,24 @@ impl Editor {
 
     fn sidebar_click(&mut self, sx: f32, sy: f32) -> Result<()> {
         let [win_w, win_h] = self.size();
+        let active_proj = self.active_project();
         let sw = captions::sidebar_width(win_w);
-        let sh = (win_h - panel::height(self.project.tracks.len())).max(1.0);
+        let sh = (win_h - panel::height(active_proj.tracks.len())).max(1.0);
         let whisper_ui = captions::WhisperUiState {
             lang: self.whisper_lang,
             model: self.whisper_model,
             active_progress: self.transcribe.as_ref().map(transcribe::Job::ui_progress),
         };
+        let cut_ui = self.cut_ui_state();
         let hit = captions::hit_test(
             [sx, sy],
             [sw, sh],
             self.captions_scroll,
             self.frame,
-            &self.project,
+            active_proj,
             self.caption_edit.as_ref(),
             whisper_ui,
+            cut_ui,
         );
         match hit {
             captions::SidebarHit::Close => self.toggle_captions_sidebar()?,
@@ -1829,8 +2103,34 @@ impl Editor {
                     self.window.request_redraw();
                 }
             }
+            captions::SidebarHit::PreviewSilence => self.start_silence_cut_preview()?,
+            captions::SidebarHit::CycleSilence => {
+                self.silence_preset = self.silence_preset.next();
+                if matches!(
+                    self.cut_preview.as_ref().map(|cp| cp.kind),
+                    Some(cut_preview::CutKind::Silence { .. })
+                ) {
+                    self.start_silence_cut_preview()?;
+                } else {
+                    self.note = format!("Silence threshold: {}", self.silence_preset.pill_label());
+                    self.window.request_redraw();
+                }
+            }
+            captions::SidebarHit::ApplyCutPreview => self.commit_cut_preview()?,
+            captions::SidebarHit::ToggleCutMode => self.toggle_cut_preview_mode(),
+            captions::SidebarHit::CancelCutPreview => self.dismiss_cut_preview(),
+            captions::SidebarHit::CutCue(idx) => self.start_caption_cut_preview(idx)?,
             captions::SidebarHit::DeleteCue(idx) => self.delete_caption_index(idx)?,
             captions::SidebarHit::Cue(at) => {
+                if self.cut_preview.is_some() {
+                    self.pause();
+                    let total = self.active_project().info().frames;
+                    self.frame = at.min(total.saturating_sub(1));
+                    self.view.ensure_visible(self.frame, total);
+                    self.prepared = None;
+                    self.window.request_redraw();
+                    return Ok(());
+                }
                 let Some((idx, _)) = self.project.active_caption(at) else {
                     return Ok(());
                 };
@@ -1926,8 +2226,10 @@ impl Editor {
     }
     fn pointer(&mut self, pressed: bool) -> Result<()> {
         let [w, h] = self.size();
-        let top = h - panel::height(self.project.tracks.len());
-        let bar_y = panel::scrollbar_y(h, self.project.tracks.len());
+        let active_tracks = self.active_project().tracks.len();
+        let active_frames = self.active_project().info().frames;
+        let top = h - panel::height(active_tracks);
+        let bar_y = panel::scrollbar_y(h, active_tracks);
         let [x, y] = self.mouse;
         let frame = self.cursor_frame();
         if pressed && self.captions_open && !self.smoke && y < top {
@@ -1947,26 +2249,20 @@ impl Editor {
             }
             return self.release_drag(x, w);
         }
-        if self
-            .panel
-            .over_captions_pill(x, y, [w, h], self.project.info().frames)
-        {
+        if self.panel.over_captions_pill(x, y, [w, h], active_frames) {
             self.toggle_captions_sidebar()?;
             return Ok(());
         }
-        if self
-            .panel
-            .over_snap_pill(x, y, [w, h], self.project.info().frames)
-        {
+        if self.panel.over_snap_pill(x, y, [w, h], active_frames) {
             self.toggle_snap();
             return Ok(());
         }
-        if panel::over_zoom_reset(x, y, h, self.project.tracks.len()) {
+        if panel::over_zoom_reset(x, y, h, active_tracks) {
             self.zoom_with_action(view::ZoomAction::Fit);
             return Ok(());
         }
-        if panel::over_scrollbar(x, y, w, h, self.project.tracks.len()) {
-            let total = self.project.info().frames;
+        if panel::over_scrollbar(x, y, w, h, active_tracks) {
+            let total = active_frames;
             if self.view.is_zoomed(total) {
                 let (thumb_left, thumb_w) = self.view.scrollbar_thumb(total, w);
                 let offset = if (thumb_left..=thumb_left + thumb_w).contains(&x) {
@@ -2003,7 +2299,7 @@ impl Editor {
         {
             self.pause();
             self.sample_after = Instant::now() + Duration::from_millis(66);
-            let scrub_project = without_missing(&self.project, &self.missing);
+            let scrub_project = without_missing(self.active_project(), &self.missing);
             if frame >= scrub_project.info().frames {
                 self.frame = frame;
                 return Ok(());
@@ -2030,45 +2326,57 @@ impl Editor {
                     Some(panel::Tool::History(direction)) => self.restore(direction),
                     None => {}
                 }
-            } else if let Some(hit) = panel::inspector_at(
-                x,
-                y - top,
-                w,
-                self.preview_project(),
-                self.lane,
-                self.frame,
-                self.dialogue_job.is_some()
-                    || self
-                        .dialogue_preview
-                        .as_ref()
-                        .is_some_and(|ab| ab.matches_clip(&self.project, self.lane, self.frame)),
-            ) {
-                self.pause();
-                match hit {
-                    panel::InspectorHit::Rotate => self.edit(Edit::Rotate)?,
-                    panel::InspectorHit::DetachAudio => self.detach_audio()?,
-                    panel::InspectorHit::Duck => self.toggle_duck(self.modifiers.shift_key())?,
-                    panel::InspectorHit::Dialogue => {
-                        self.trigger_dialogue(self.modifiers.shift_key())?
-                    }
-                    panel::InspectorHit::Slider(kind) => {
-                        if let Some(drag) =
-                            LevelDrag::start(&self.project, self.lane, self.frame, kind, x, w)
-                        {
-                            if kind == panel::SliderKind::Opacity {
-                                self.prepared = None;
+            } else {
+                if self.cut_preview.is_some() {
+                    self.dismiss_cut_preview();
+                }
+                if let Some(hit) = panel::inspector_at(
+                    x,
+                    y - top,
+                    w,
+                    self.preview_project(),
+                    self.lane,
+                    self.frame,
+                    self.dialogue_job.is_some()
+                        || self.dialogue_preview.as_ref().is_some_and(|ab| {
+                            ab.matches_clip(&self.project, self.lane, self.frame)
+                        }),
+                ) {
+                    self.pause();
+                    match hit {
+                        panel::InspectorHit::Rotate => self.edit(Edit::Rotate)?,
+                        panel::InspectorHit::DetachAudio => self.detach_audio()?,
+                        panel::InspectorHit::Duck => {
+                            self.toggle_duck(self.modifiers.shift_key())?
+                        }
+                        panel::InspectorHit::Dialogue => {
+                            self.trigger_dialogue(self.modifiers.shift_key())?
+                        }
+                        panel::InspectorHit::Slider(kind) => {
+                            if let Some(drag) =
+                                LevelDrag::start(&self.project, self.lane, self.frame, kind, x, w)
+                            {
+                                if kind == panel::SliderKind::Opacity {
+                                    self.prepared = None;
+                                }
+                                self.drag = Drag::Level(drag);
+                                self.window.set_cursor(CursorIcon::EwResize);
                             }
-                            self.drag = Drag::Level(drag);
-                            self.window.set_cursor(CursorIcon::EwResize);
                         }
                     }
                 }
             }
         } else if y < bar_y {
-            let row_h = panel::row_height(self.project.tracks.len());
+            let row_h = panel::row_height(self.active_project().tracks.len());
             let lane = ((y - top - panel::TOOLS) / row_h) as usize;
-            if lane < self.project.tracks.len() {
+            if lane < self.active_project().tracks.len() {
                 self.pause();
+                if self.cut_preview.is_some() {
+                    self.lane = lane.min(self.project.tracks.len().saturating_sub(1));
+                    self.frame = frame.min(self.active_project().info().frames.saturating_sub(1));
+                    self.prepared = None;
+                    return Ok(());
+                }
                 if x >= panel::LEFT && x <= w - panel::RIGHT {
                     if let Some(index) = self.project.tracks[lane]
                         .iter()
@@ -2121,6 +2429,113 @@ impl Editor {
             return self.trigger_dialogue(self.modifiers.shift_key());
         }
         if key == KeyA
+            && self.cut_preview.is_some()
+            && !self.modifiers.super_key()
+            && !self.modifiers.control_key()
+            && !self.modifiers.alt_key()
+        {
+            self.toggle_cut_preview_mode();
+            return Ok(());
+        }
+        if matches!(key, Enter | NumpadEnter) && self.cut_preview.is_some() {
+            return self.commit_cut_preview();
+        }
+        if key == KeyU && !self.modifiers.super_key() && !self.modifiers.control_key() {
+            if self.cut_preview.is_some() {
+                return self.commit_cut_preview();
+            }
+            let (idx, _) = self
+                .project
+                .active_caption(self.frame)
+                .context("No caption at playhead to cut")?;
+            if self.modifiers.shift_key() {
+                self.pause();
+                let before = Position {
+                    lane: self.lane,
+                    frame: self.frame,
+                };
+                let mut draft = self.project.clone();
+                let report = draft.cut_caption_index(idx, false)?;
+                let after = Position {
+                    lane: self.lane,
+                    frame: report.ranges[0]
+                        .mapped_frame
+                        .min(draft.info().frames.saturating_sub(1)),
+                };
+                if let Some(next) = self.history.record(&mut self.project, before, after, draft) {
+                    self.changed(
+                        next,
+                        &format!(
+                            "Cut caption #{} (-{:.1}s)",
+                            idx + 1,
+                            report.duration_removed_sec
+                        ),
+                    );
+                }
+                return Ok(());
+            }
+            return self.start_caption_cut_preview(idx);
+        }
+        if key == KeyL && !self.modifiers.super_key() && !self.modifiers.control_key() {
+            if self.modifiers.alt_key() {
+                self.silence_preset = self.silence_preset.next();
+                if matches!(
+                    self.cut_preview.as_ref().map(|cp| cp.kind),
+                    Some(cut_preview::CutKind::Silence { .. })
+                ) {
+                    return self.start_silence_cut_preview();
+                }
+                self.note = format!("Silence threshold: {}", self.silence_preset.pill_label());
+                self.window.request_redraw();
+                return Ok(());
+            }
+            if matches!(
+                self.cut_preview.as_ref().map(|cp| cp.kind),
+                Some(cut_preview::CutKind::Silence { .. })
+            ) {
+                return self.commit_cut_preview();
+            }
+            if self.modifiers.shift_key() {
+                self.pause();
+                let opts = rust_video_engine::timeline::cuts::SilenceOptions {
+                    min_silence_sec: self.silence_preset.min_silence_sec(),
+                    ..Default::default()
+                };
+                let before = Position {
+                    lane: self.lane,
+                    frame: self.frame,
+                };
+                let mut draft = self.project.clone();
+                let report = draft.strip_silence(&opts)?;
+                if report.ranges.is_empty() {
+                    self.note = format!(
+                        "No silent pauses found (>= {:.1}s)",
+                        self.silence_preset.min_silence_sec()
+                    );
+                    self.window.request_redraw();
+                    return Ok(());
+                }
+                let after = Position {
+                    lane: self.lane,
+                    frame: report.ranges[0]
+                        .mapped_frame
+                        .min(draft.info().frames.saturating_sub(1)),
+                };
+                if let Some(next) = self.history.record(&mut self.project, before, after, draft) {
+                    self.changed(
+                        next,
+                        &format!(
+                            "Stripped {} silent pause(s) (-{:.1}s)",
+                            report.ranges.len(),
+                            report.duration_removed_sec
+                        ),
+                    );
+                }
+                return Ok(());
+            }
+            return self.start_silence_cut_preview();
+        }
+        if key == KeyA
             && self.dialogue_preview.is_some()
             && !self.modifiers.super_key()
             && !self.modifiers.control_key()
@@ -2133,6 +2548,7 @@ impl Editor {
             && !self.modifiers.super_key()
             && !self.modifiers.control_key()
         {
+            self.dismiss_cut_preview();
             self.pause();
             let delta = if key == Minus { -0.05 } else { 0.05 };
             let before = Position {
@@ -2186,7 +2602,7 @@ impl Editor {
             return Ok(());
         }
         self.pause();
-        let total = self.project.info().frames;
+        let total = self.active_project().info().frames;
         match key {
             ArrowLeft => {
                 self.frame = self.frame.saturating_sub(1);
@@ -2216,8 +2632,12 @@ impl Editor {
                 self.lane = (self.lane + 1).min(self.project.tracks.len() - 1);
                 self.sync_dialogue_preview_selection();
             }
-            KeyG => self.change(Change::Grid)?,
+            KeyG => {
+                self.dismiss_cut_preview();
+                self.change(Change::Grid)?;
+            }
             Minus | Equal | BracketLeft | BracketRight => {
+                self.dismiss_cut_preview();
                 let c = self
                     .project
                     .active(self.lane, self.frame)
@@ -2240,6 +2660,7 @@ impl Editor {
         Ok(())
     }
     fn drop_media(&mut self, path: &Path) -> Result<()> {
+        self.dismiss_cut_preview();
         self.pause();
         if path
             .extension()
@@ -2324,6 +2745,7 @@ impl Editor {
             self.transcribe = None;
             self.dialogue_job = None;
             self.dialogue_preview = None;
+            self.cut_preview = None;
             self.window.set_ime_allowed(false);
             self.autosave_due = None;
             if let Some(wf) = &mut self.waveforms {
@@ -2473,6 +2895,11 @@ impl ApplicationHandler for App {
                     e.window.request_redraw();
                     return;
                 }
+                if e.cut_preview.is_some() && matches!(event, WindowEvent::KeyboardInput { .. }) {
+                    e.dismiss_cut_preview();
+                    return;
+                }
+                e.cut_preview = None;
                 if e.dialogue_preview.is_some()
                     && matches!(event, WindowEvent::KeyboardInput { .. })
                 {
@@ -2577,7 +3004,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let [win_w, win_h] = e.size();
-                let top = win_h - panel::height(e.project.tracks.len());
+                let top = win_h - panel::height(e.active_project().tracks.len());
                 if e.captions_open
                     && !e.smoke
                     && e.mouse[1] < top
@@ -2591,7 +3018,7 @@ impl ApplicationHandler for App {
                     if dy != 0.0 {
                         let sw = captions::sidebar_width(win_w);
                         let max_sc = captions::max_scroll(
-                            &e.project,
+                            e.active_project(),
                             e.caption_edit.as_ref(),
                             sw,
                             top.max(1.0),
@@ -2623,8 +3050,11 @@ impl ApplicationHandler for App {
                             0.0
                         };
                         if scroll_px != 0.0
-                            && e.view
-                                .scroll_pixels(scroll_px, e.size()[0], e.project.info().frames)
+                            && e.view.scroll_pixels(
+                                scroll_px,
+                                e.size()[0],
+                                e.active_project().info().frames,
+                            )
                         {
                             e.window.request_redraw();
                         }
@@ -2637,7 +3067,7 @@ impl ApplicationHandler for App {
                 let snap = e.snap_active();
                 if let Drag::Scroll(grab_offset) = e.drag {
                     let [w, _] = e.size();
-                    let total = e.project.info().frames;
+                    let total = e.active_project().info().frames;
                     let start = e
                         .view
                         .start_from_thumb_left(e.mouse[0] - grab_offset, total, w);
@@ -2876,6 +3306,7 @@ pub fn poster(
             waveforms: Some(panel::Waveforms::Map(&waveforms)),
             missing: None,
             dialogue: None,
+            cut_preview: None,
             note: HELP,
         },
     );
@@ -3035,6 +3466,7 @@ mod tests {
                     waveforms: None,
                     missing: None,
                     dialogue: None,
+                    cut_preview: None,
                     note: HELP,
                 },
             );
@@ -3228,6 +3660,7 @@ mod tests {
                 waveforms: Some(panel::Waveforms::Map(&map)),
                 missing: None,
                 dialogue: None,
+                cut_preview: None,
                 note: HELP,
             },
         );

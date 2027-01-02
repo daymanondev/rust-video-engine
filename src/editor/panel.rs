@@ -47,6 +47,13 @@ const CC_PILL_W: f32 = 34.;
 const PILL_GAP: f32 = 6.;
 
 #[derive(Clone, Copy, Debug)]
+pub(super) struct CutOverlay<'a> {
+    pub preview_cut: bool,
+    pub ranges: &'a [(u32, u32)],
+    pub seams: &'a [u32],
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) struct DialogueUi<'a> {
     pub label: &'a str,
     pub active: bool,
@@ -323,6 +330,7 @@ pub struct Status<'a> {
     pub waveforms: Option<Waveforms<'a>>,
     pub missing: Option<&'a std::collections::HashSet<std::path::PathBuf>>,
     pub dialogue: Option<DialogueUi<'a>>,
+    pub cut_preview: Option<CutOverlay<'a>>,
     pub note: &'a str,
 }
 impl Panel {
@@ -404,6 +412,7 @@ impl Panel {
             waveforms,
             missing,
             dialogue,
+            cut_preview,
             note,
         } = status;
         let mut c = Canvas {
@@ -666,6 +675,51 @@ impl Panel {
         }
         let playhead_x = x(frame);
         let playhead_visible = playhead_x >= track_left - 0.5 && playhead_x <= track_right + 0.5;
+        if let Some(ov) = cut_preview {
+            let ov_top = ruler;
+            let ov_h = (top + TOOLS + row_h * p.tracks.len() as f32) - ov_top;
+            if ov.preview_cut {
+                for &seam in ov.seams {
+                    if seam == 0 || seam >= frames {
+                        continue;
+                    }
+                    let sx = x(seam);
+                    if sx >= track_left - 0.5 && sx <= track_right + 0.5 {
+                        let clamped = sx.clamp(track_left, track_right);
+                        c.rect_alpha(clamped - 1., ov_top, 2., ov_h, 0xff8c5b, 0.90);
+                    }
+                }
+            } else {
+                for &(s, e) in ov.ranges {
+                    let vis_l = x(s).max(track_left);
+                    let vis_r = x(e).min(track_right);
+                    let w = (vis_r - vis_l).max(0.);
+                    if w > 0. {
+                        c.rect_alpha(vis_l, ov_top, w, ov_h, 0xe05668, 0.22);
+                        if x(s) >= track_left - 0.5 && x(s) <= track_right + 0.5 {
+                            c.rect_alpha(
+                                x(s).clamp(track_left, track_right),
+                                ov_top,
+                                1.5,
+                                ov_h,
+                                0xff7b8b,
+                                0.85,
+                            );
+                        }
+                        if x(e) >= track_left - 0.5 && x(e) <= track_right + 0.5 {
+                            c.rect_alpha(
+                                (x(e) - 1.5).clamp(track_left, track_right),
+                                ov_top,
+                                1.5,
+                                ov_h,
+                                0xff7b8b,
+                                0.85,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if playhead_visible {
             let kx = playhead_x.clamp(track_left, track_right);
             c.rect(kx - 4., ruler + 2., 8., 10., gold);
@@ -946,6 +1000,51 @@ impl Panel {
                 }
             }
         }
+        if let Some(ov) = cut_preview {
+            let ov_top = ruler;
+            let ov_h = (top + TOOLS + row_h * p.tracks.len() as f32) - ov_top;
+            if ov.preview_cut {
+                for &seam in ov.seams {
+                    if seam == 0 || seam >= frames {
+                        continue;
+                    }
+                    let sx = x(seam);
+                    if sx >= track_left - 0.5 && sx <= track_right + 0.5 {
+                        let clamped = sx.clamp(track_left, track_right);
+                        c.rect_alpha(clamped - 1., ov_top, 2., ov_h, 0xff8c5b, 0.90);
+                    }
+                }
+            } else {
+                for &(s, e) in ov.ranges {
+                    let vis_l = x(s).max(track_left);
+                    let vis_r = x(e).min(track_right);
+                    let w = (vis_r - vis_l).max(0.);
+                    if w > 0. {
+                        c.rect_alpha(vis_l, ov_top, w, ov_h, 0xe05668, 0.22);
+                        if x(s) >= track_left - 0.5 && x(s) <= track_right + 0.5 {
+                            c.rect_alpha(
+                                x(s).clamp(track_left, track_right),
+                                ov_top,
+                                1.5,
+                                ov_h,
+                                0xff7b8b,
+                                0.85,
+                            );
+                        }
+                        if x(e) >= track_left - 0.5 && x(e) <= track_right + 0.5 {
+                            c.rect_alpha(
+                                (x(e) - 1.5).clamp(track_left, track_right),
+                                ov_top,
+                                1.5,
+                                ov_h,
+                                0xff7b8b,
+                                0.85,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if playhead_visible {
             let pos = playhead_x.clamp(track_left, track_right);
             c.rect(
@@ -1113,6 +1212,7 @@ mod tests {
                         waveforms: None,
                         missing: None,
                         dialogue: None,
+                        cut_preview: None,
                         note: super::super::HELP,
                     },
                 );
@@ -1159,6 +1259,7 @@ mod tests {
                 waveforms: None,
                 missing: None,
                 dialogue: None,
+                cut_preview: None,
                 note: super::super::HELP,
             },
         );
@@ -1216,6 +1317,7 @@ mod tests {
                 waveforms: None,
                 missing: None,
                 dialogue: None,
+                cut_preview: None,
                 note: super::super::HELP,
             },
         );
@@ -1257,6 +1359,7 @@ mod tests {
                 waveforms: None,
                 missing: None,
                 dialogue: None,
+                cut_preview: None,
                 note: super::super::HELP,
             },
         );
@@ -1333,6 +1436,7 @@ mod tests {
                 waveforms: Some(Waveforms::Map(&map)),
                 missing: None,
                 dialogue: None,
+                cut_preview: None,
                 note: super::super::HELP,
             },
         );
@@ -1394,6 +1498,7 @@ mod tests {
                 waveforms: Some(Waveforms::Map(&map)),
                 missing: None,
                 dialogue: None,
+                cut_preview: None,
                 note: super::super::HELP,
             },
         );
@@ -1522,6 +1627,7 @@ mod tests {
                     waveforms: None,
                     missing: None,
                     dialogue: None,
+                    cut_preview: None,
                     note: super::super::HELP,
                 },
             );
@@ -1596,6 +1702,7 @@ mod tests {
                 waveforms: Some(Waveforms::Map(&map)),
                 missing: None,
                 dialogue: None,
+                cut_preview: None,
                 note: super::super::HELP,
             },
         );

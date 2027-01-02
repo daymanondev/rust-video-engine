@@ -213,6 +213,134 @@ pub fn run(args: &[String]) -> Result<()> {
                 p.remove_caption_at(target.parse()?)?;
             }
         }
+        ("caption-cut", rest_args) => {
+            let (dry_run, args) = match rest_args {
+                [head @ .., flag] if flag == "--dry-run" => (true, head),
+                _ => (false, rest_args),
+            };
+            let mut draft = p.clone();
+            let report = match args {
+                [flag, idx_str] if flag == "--index" => {
+                    let idx = idx_str
+                        .parse::<usize>()?
+                        .checked_sub(1)
+                        .context("Caption indices start at 1")?;
+                    draft.cut_caption_index(idx, false)?
+                }
+                [frame_str] => draft.cut_caption_at(frame_str.parse()?, false)?,
+                _ => {
+                    bail!("Usage: timeline caption-cut PROJECT.rvt (FRAME | --index N) [--dry-run]")
+                }
+            };
+            if dry_run {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ranges": report.ranges,
+                        "framesBefore": report.frames_before,
+                        "framesAfter": report.frames_after,
+                        "framesRemoved": report.frames_removed,
+                        "durationRemovedSec": report.duration_removed_sec,
+                        "captionsRemoved": report.captions_removed,
+                    }))?
+                );
+                return Ok(());
+            }
+            p = draft;
+            println!(
+                "Cut {} frame(s) ({:.3}s), removed {} caption(s): {} -> {} frames",
+                report.frames_removed,
+                report.duration_removed_sec,
+                report.captions_removed,
+                report.frames_before,
+                report.frames_after
+            );
+        }
+        ("cut-range", rest_args) => {
+            let (dry_run, args) = match rest_args {
+                [head @ .., flag] if flag == "--dry-run" => (true, head),
+                _ => (false, rest_args),
+            };
+            let [start_s, end_s] = args else {
+                bail!("Usage: timeline cut-range PROJECT.rvt START_FRAME END_FRAME [--dry-run]")
+            };
+            let mut draft = p.clone();
+            let report = draft.cut_ranges(&[(start_s.parse()?, end_s.parse()?)], false)?;
+            if dry_run {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ranges": report.ranges,
+                        "framesBefore": report.frames_before,
+                        "framesAfter": report.frames_after,
+                        "framesRemoved": report.frames_removed,
+                        "durationRemovedSec": report.duration_removed_sec,
+                        "captionsRemoved": report.captions_removed,
+                    }))?
+                );
+                return Ok(());
+            }
+            p = draft;
+            println!(
+                "Cut {} frame(s) ({:.3}s), removed {} caption(s): {} -> {} frames",
+                report.frames_removed,
+                report.duration_removed_sec,
+                report.captions_removed,
+                report.frames_before,
+                report.frames_after
+            );
+        }
+        ("strip-silence", rest_args) => {
+            let (dry_run, args) = match rest_args {
+                [head @ .., flag] if flag == "--dry-run" => (true, head),
+                _ => (false, rest_args),
+            };
+            ensure!(
+                args.len() <= 3,
+                "Usage: timeline strip-silence PROJECT.rvt [MIN_SILENCE_SEC] [PADDING_SEC] [THRESHOLD_DB|auto] [--dry-run]"
+            );
+            let mut opts = rust_video_engine::timeline::cuts::SilenceOptions::default();
+            if let Some(min_s) = args.first() {
+                opts.min_silence_sec = min_s.parse()?;
+            }
+            if let Some(pad_s) = args.get(1) {
+                opts.padding_sec = pad_s.parse()?;
+            }
+            if let Some(thresh_s) = args.get(2)
+                && !thresh_s.eq_ignore_ascii_case("auto")
+            {
+                opts.threshold_db = Some(thresh_s.parse()?);
+            }
+            let mut draft = p.clone();
+            let report = draft.strip_silence(&opts)?;
+            if dry_run {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ranges": report.ranges,
+                        "framesBefore": report.frames_before,
+                        "framesAfter": report.frames_after,
+                        "framesRemoved": report.frames_removed,
+                        "durationRemovedSec": report.duration_removed_sec,
+                        "captionsRemoved": report.captions_removed,
+                    }))?
+                );
+                return Ok(());
+            }
+            if report.ranges.is_empty() {
+                println!("No silent pauses detected. Project unchanged.");
+                return Ok(());
+            }
+            p = draft;
+            println!(
+                "Stripped {} silent pause(s), {} frame(s) ({:.3}s): {} -> {} frames",
+                report.ranges.len(),
+                report.frames_removed,
+                report.duration_removed_sec,
+                report.frames_before,
+                report.frames_after
+            );
+        }
         ("captions", [state]) => match state.as_str() {
             "on" => p.hide_captions = false,
             "off" => p.hide_captions = true,
@@ -534,7 +662,7 @@ pub fn run(args: &[String]) -> Result<()> {
             p.edit(lane(track)?, frame.parse()?, edit)?;
         }
         _ => bail!(
-            "Expected new, demo, inspect, propose, patch, mcp, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, isolate, isolate-preview, dialogue-models, clear-dialogue-cache, duck, unduck, envelope, srt-import, srt-export, transcribe, whisper-models, clear-whisper-cache, caption-add, caption-edit, caption-retime, caption-remove, captions, recover, relink, proxy, clear-proxies, levels, frame, poster, wav, sample-wav, mp4, show, scrub or bench"
+            "Expected new, demo, inspect, propose, patch, mcp, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, isolate, isolate-preview, dialogue-models, clear-dialogue-cache, duck, unduck, envelope, srt-import, srt-export, transcribe, whisper-models, clear-whisper-cache, caption-add, caption-edit, caption-retime, caption-remove, caption-cut, cut-range, strip-silence, captions, recover, relink, proxy, clear-proxies, levels, frame, poster, wav, sample-wav, mp4, show, scrub or bench"
         ),
     }
     file.save(&p)

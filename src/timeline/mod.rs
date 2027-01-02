@@ -1504,6 +1504,7 @@ mod tests {
 }
 pub mod agent;
 pub mod caption_overlay;
+pub mod cuts;
 pub mod mp4;
 pub mod srt;
 pub use srt::Caption;

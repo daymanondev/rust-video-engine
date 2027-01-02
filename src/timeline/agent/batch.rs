@@ -218,6 +218,28 @@ impl Batch {
                 length,
             } => self.retime_caption(caption_id, *at, *length),
             Operation::RemoveCaption { caption_id } => self.remove_caption(caption_id),
+            Operation::CutCaption {
+                caption_id,
+                caption_ids,
+                ripple_music,
+            } => self.cut_caption(caption_id.as_deref(), caption_ids, *ripple_music),
+            Operation::CutRanges {
+                ranges,
+                ripple_music,
+            } => self.cut_ranges(ranges, *ripple_music),
+            Operation::StripSilence {
+                min_silence_sec,
+                padding_sec,
+                threshold_db,
+                track,
+                ripple_music,
+            } => self.strip_silence(
+                *min_silence_sec,
+                *padding_sec,
+                *threshold_db,
+                *track,
+                *ripple_music,
+            ),
             Operation::ClearCaptions => self.clear_captions(),
             Operation::ImportSrt { asset_id, path } => {
                 self.import_srt(asset_id.as_deref(), path.as_deref())
@@ -823,6 +845,117 @@ impl Batch {
         self.draft.remove_caption_index(idx)?;
         let removed_id = self.caption_ids.remove(idx);
         self.used_caption_ids.remove(&removed_id);
+        Ok(())
+    }
+
+    fn sync_after_cut(&mut self, report: &super::super::cuts::CutReport) {
+        let mut next_clip_ids = Vec::with_capacity(report.surviving_clip_origins.len());
+        let mut next_used_clips = HashSet::new();
+        for (lane, origins) in report.surviving_clip_origins.iter().enumerate() {
+            let old_ids = self.clip_ids.get(lane).map(Vec::as_slice).unwrap_or(&[]);
+            let mut claimed = HashSet::new();
+            let mut lane_ids = Vec::with_capacity(origins.len());
+            for &orig_idx in origins {
+                if claimed.insert(orig_idx)
+                    && let Some(orig_id) = old_ids.get(orig_idx)
+                {
+                    lane_ids.push(orig_id.clone());
+                    next_used_clips.insert(orig_id.clone());
+                } else {
+                    lane_ids.push(next_free_id(
+                        "c",
+                        &mut self.clip_counter,
+                        &mut next_used_clips,
+                    ));
+                }
+            }
+            next_clip_ids.push(lane_ids);
+        }
+        self.clip_ids = next_clip_ids;
+        self.used_clip_ids = next_used_clips;
+
+        let mut next_cap_ids = Vec::with_capacity(report.surviving_caption_origins.len());
+        let mut next_used_caps = HashSet::new();
+        for &orig_idx in &report.surviving_caption_origins {
+            if let Some(orig_id) = self.caption_ids.get(orig_idx) {
+                next_cap_ids.push(orig_id.clone());
+                next_used_caps.insert(orig_id.clone());
+            } else {
+                next_cap_ids.push(next_free_id(
+                    "cap",
+                    &mut self.caption_counter,
+                    &mut next_used_caps,
+                ));
+            }
+        }
+        self.caption_ids = next_cap_ids;
+        self.used_caption_ids = next_used_caps;
+
+        if !report.ranges.is_empty() {
+            self.touched_audio = true;
+            if let Some(first) = report.ranges.first() {
+                self.focus = Some((
+                    0,
+                    first
+                        .mapped_frame
+                        .min(report.frames_after.saturating_sub(1)),
+                ));
+            }
+        }
+    }
+
+    fn cut_caption(
+        &mut self,
+        caption_id: Option<&str>,
+        caption_ids: &[String],
+        ripple_music: Option<bool>,
+    ) -> Result<()> {
+        let mut indices = Vec::with_capacity(caption_ids.len() + usize::from(caption_id.is_some()));
+        if let Some(id) = caption_id {
+            indices.push(find_caption_by_id(&self.caption_ids, id)?);
+        }
+        for id in caption_ids {
+            indices.push(find_caption_by_id(&self.caption_ids, id)?);
+        }
+        ensure!(!indices.is_empty(), "Provide captionId or captionIds");
+        let report = self
+            .draft
+            .cut_caption_indices(&indices, ripple_music.unwrap_or(false))?;
+        self.sync_after_cut(&report);
+        Ok(())
+    }
+
+    fn cut_ranges(&mut self, ranges: &[[u32; 2]], ripple_music: Option<bool>) -> Result<()> {
+        let pairs: Vec<(u32, u32)> = ranges.iter().map(|&[s, e]| (s, e)).collect();
+        let report = self
+            .draft
+            .cut_ranges(&pairs, ripple_music.unwrap_or(false))?;
+        self.sync_after_cut(&report);
+        Ok(())
+    }
+
+    fn strip_silence(
+        &mut self,
+        min_silence_sec: Option<f64>,
+        padding_sec: Option<f64>,
+        threshold_db: Option<f32>,
+        track: Option<usize>,
+        ripple_music: Option<bool>,
+    ) -> Result<()> {
+        let defaults = super::super::cuts::SilenceOptions::default();
+        let lane = match track {
+            Some(t) => Some(t.checked_sub(1).context("Tracks start at 1")?),
+            None => None,
+        };
+        let opts = super::super::cuts::SilenceOptions {
+            min_silence_sec: min_silence_sec.unwrap_or(defaults.min_silence_sec),
+            padding_sec: padding_sec.unwrap_or(defaults.padding_sec),
+            threshold_db,
+            lane,
+            ripple_music: ripple_music.unwrap_or(defaults.ripple_music),
+        };
+        let report = self.draft.strip_silence(&opts)?;
+        self.sync_after_cut(&report);
         Ok(())
     }
 

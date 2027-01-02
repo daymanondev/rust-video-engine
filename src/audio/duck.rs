@@ -42,27 +42,25 @@ fn eval_curve(pts: &[(i64, f64)], t: i64) -> f64 {
 }
 
 /// Detect active speech intervals `[start, end)` in timeline frames from
-/// per-frame stereo RMS values using adaptive dBFS hysteresis.
-pub fn detect_speech_from_rms(frame_rms: &[f32], fps: f64) -> Vec<(u32, u32)> {
-    if frame_rms.is_empty() || !fps.is_finite() || fps <= 0.0 {
+/// per-frame stereo RMS values using an explicit open threshold in dBFS.
+pub fn detect_speech_with_threshold(frame_rms: &[f32], fps: f64, open_db: f32) -> Vec<(u32, u32)> {
+    let close_db = (open_db - HYSTERESIS_DB).max(-80.0);
+    detect_speech_hysteresis(frame_rms, fps, open_db, close_db)
+}
+
+fn detect_speech_hysteresis(
+    frame_rms: &[f32],
+    fps: f64,
+    open_db: f32,
+    close_db: f32,
+) -> Vec<(u32, u32)> {
+    if frame_rms.is_empty() || !fps.is_finite() || fps <= 0.0 || !open_db.is_finite() {
         return Vec::new();
     }
     let db: Vec<f32> = frame_rms
         .iter()
         .map(|&r| 20.0 * r.max(1e-6).log10())
         .collect();
-    let mut active: Vec<f32> = db.iter().copied().filter(|&v| v > ABS_FLOOR_DB).collect();
-    if active.is_empty() {
-        return Vec::new();
-    }
-    active.sort_by(f32::total_cmp);
-    let p90 = active[((active.len() - 1) * 9) / 10];
-    if p90 < GATE_OPEN_MIN_DB {
-        return Vec::new();
-    }
-    let open_db = (p90 - RELATIVE_OPEN_BELOW_P90_DB).max(GATE_OPEN_MIN_DB);
-    let close_db = (open_db - HYSTERESIS_DB).max(ABS_FLOOR_DB);
-
     let mut raw: Vec<(u32, u32)> = Vec::new();
     let mut in_speech: Option<u32> = None;
     for (i, &level) in db.iter().enumerate() {
@@ -100,6 +98,30 @@ pub fn detect_speech_from_rms(frame_rms: &[f32], fps: f64) -> Vec<(u32, u32)> {
         .into_iter()
         .filter(|&(start, end)| end.saturating_sub(start) >= min_speech)
         .collect()
+}
+
+/// Detect active speech intervals `[start, end)` in timeline frames from
+/// per-frame stereo RMS values using adaptive dBFS hysteresis.
+pub fn detect_speech_from_rms(frame_rms: &[f32], fps: f64) -> Vec<(u32, u32)> {
+    if frame_rms.is_empty() || !fps.is_finite() || fps <= 0.0 {
+        return Vec::new();
+    }
+    let mut active: Vec<f32> = frame_rms
+        .iter()
+        .map(|&r| 20.0 * r.max(1e-6).log10())
+        .filter(|&v| v > ABS_FLOOR_DB)
+        .collect();
+    if active.is_empty() {
+        return Vec::new();
+    }
+    active.sort_by(f32::total_cmp);
+    let p90 = active[((active.len() - 1) * 9) / 10];
+    if p90 < GATE_OPEN_MIN_DB {
+        return Vec::new();
+    }
+    let open_db = (p90 - RELATIVE_OPEN_BELOW_P90_DB).max(GATE_OPEN_MIN_DB);
+    let close_db = (open_db - HYSTERESIS_DB).max(ABS_FLOOR_DB);
+    detect_speech_hysteresis(frame_rms, fps, open_db, close_db)
 }
 
 /// Convert speech intervals `[start, end)` in timeline frames into a smooth,

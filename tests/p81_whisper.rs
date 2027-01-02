@@ -86,7 +86,7 @@ fn p81_mock_whisper_mcp_cli_and_autosave_guard() -> Result<()> {
 
     mcp.notify("notifications/initialized")?;
     let list = mcp.call("tools/list", json!({}))?;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
 
     // 1. Dry-run transcribe_captions leaves the source project intact and exports SRT.
     let dry = mcp.tool(

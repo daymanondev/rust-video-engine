@@ -142,6 +142,7 @@ enum Tool {
     ReadTranscript,
     TranscribeCaptions,
     IsolateDialogue,
+    CutSegments,
     RenderThumbnail,
     RenderAudioSample,
     ProposeEdits,
@@ -220,6 +221,42 @@ fn tool_definitions() -> Value {
                     "previewSeconds": { "type": "number", "minimum": 0.1, "maximum": 60.0, "description": "If set, isolate only a preview window (cannot be combined with inPlace or outputProjectPath)." },
                     "outputOriginalWavPath": { "type": "string", "description": "Optional new .wav path for the A (original) listening clip." },
                     "outputWavPath": { "type": "string", "description": "Optional new .wav path for the B (isolated dialogue) listening clip." },
+                    "outputProjectPath": { "type": "string", "description": "Optional new .rvt destination path." },
+                    "inPlace": { "type": "boolean", "default": false },
+                    "baseRevision": { "type": "string", "description": "Expected project revision token." }
+                }
+            }
+        },
+        {
+            "name": Tool::CutSegments,
+            "description": "Synchronously ripple-cut caption cues, detected silent pauses, and/or explicit [startFrame, endFrame) intervals across video, dialogue, and captions while keeping background music continuous. Defaults to dry-run preview without modifying projectPath; pass outputOriginalWavPath / outputPreviewWavPath to export A/B listening samples around the first cut seam, or outputProjectPath / inPlace=true (with optional baseRevision) to commit.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "required": ["projectPath"],
+                "additionalProperties": false,
+                "properties": {
+                    "projectPath": { "type": "string" },
+                    "captionIds": { "type": "array", "items": { "type": "string" }, "description": "Optional caption IDs from read_transcript / inspect_project (e.g. cap1)." },
+                    "stripSilence": { "type": "boolean", "default": false, "description": "Detect and remove silent pauses on dialogue/video tracks." },
+                    "ranges": {
+                        "type": "array",
+                        "description": "Optional half-open [startFrame, endFrame) frame intervals to cut.",
+                        "items": {
+                            "type": "array",
+                            "minItems": 2,
+                            "maxItems": 2,
+                            "items": { "type": "integer", "minimum": 0 }
+                        }
+                    },
+                    "minSilenceSec": { "type": "number", "minimum": 0.15, "maximum": 30.0, "default": 0.5 },
+                    "paddingSec": { "type": "number", "minimum": 0.0, "maximum": 5.0, "default": 0.12 },
+                    "thresholdDb": { "type": "number", "minimum": -80.0, "maximum": -6.0 },
+                    "track": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Optional 1-based track for silence detection." },
+                    "rippleMusic": { "type": "boolean", "default": false },
+                    "previewLeadSec": { "type": "number", "minimum": 0.1, "maximum": 15.0, "default": 1.5 },
+                    "outputOriginalWavPath": { "type": "string", "description": "Optional new .wav path for the pre-cut A listening sample." },
+                    "outputPreviewWavPath": { "type": "string", "description": "Optional new .wav path for the post-cut B listening sample around the first cut seam." },
                     "outputProjectPath": { "type": "string", "description": "Optional new .rvt destination path." },
                     "inPlace": { "type": "boolean", "default": false },
                     "baseRevision": { "type": "string", "description": "Expected project revision token." }
@@ -417,6 +454,41 @@ struct IsolateArgs {
     output_original_wav_path: Option<PathBuf>,
     #[serde(default, alias = "output_wav_path")]
     output_wav_path: Option<PathBuf>,
+    #[serde(default, alias = "output_project_path")]
+    output_project_path: Option<PathBuf>,
+    #[serde(default, alias = "in_place")]
+    in_place: bool,
+    #[serde(default, alias = "base_revision")]
+    base_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CutSegmentsArgs {
+    #[serde(alias = "project_path")]
+    project_path: PathBuf,
+    #[serde(default, alias = "caption_ids")]
+    caption_ids: Vec<String>,
+    #[serde(default, alias = "strip_silence")]
+    strip_silence: bool,
+    #[serde(default)]
+    ranges: Vec<[u32; 2]>,
+    #[serde(default, alias = "min_silence_sec")]
+    min_silence_sec: Option<f64>,
+    #[serde(default, alias = "padding_sec")]
+    padding_sec: Option<f64>,
+    #[serde(default, alias = "threshold_db")]
+    threshold_db: Option<f32>,
+    #[serde(default)]
+    track: Option<usize>,
+    #[serde(default, alias = "ripple_music")]
+    ripple_music: bool,
+    #[serde(default, alias = "preview_lead_sec")]
+    preview_lead_sec: Option<f64>,
+    #[serde(default, alias = "output_original_wav_path")]
+    output_original_wav_path: Option<PathBuf>,
+    #[serde(default, alias = "output_preview_wav_path")]
+    output_preview_wav_path: Option<PathBuf>,
     #[serde(default, alias = "output_project_path")]
     output_project_path: Option<PathBuf>,
     #[serde(default, alias = "in_place")]
@@ -858,6 +930,199 @@ fn call_tool(name: &str, args: Value, raw: &[u8]) -> std::result::Result<Value, 
                     "elapsedMs": report.elapsed_ms,
                 }))
             }
+            Tool::CutSegments => {
+                let a: CutSegmentsArgs = serde_json::from_value(args)?;
+                ensure!(
+                    a.output_project_path.is_none() || !a.in_place,
+                    "Provide either outputProjectPath or inPlace, not both"
+                );
+                ensure!(
+                    !a.caption_ids.is_empty() || a.strip_silence || !a.ranges.is_empty(),
+                    "Provide at least one of captionIds, stripSilence=true, or ranges"
+                );
+                let lead_sec = a.preview_lead_sec.unwrap_or(1.5);
+                ensure!(
+                    lead_sec.is_finite() && (0.1..=15.0).contains(&lead_sec),
+                    "previewLeadSec must be between 0.1 and 15.0"
+                );
+                let source_canon = a.project_path.canonicalize()?;
+                let base = Project::open(&source_canon)?;
+                let base_rev = base.revision();
+                if let Some(expected) = a.base_revision.as_deref() {
+                    ensure!(
+                        base_rev == expected,
+                        "Revision mismatch: expected {expected}, current project is {base_rev}"
+                    );
+                }
+                if a.in_place {
+                    ensure!(
+                        !crate::timeline::Project::autosave_path(&source_canon).try_exists()?,
+                        "Pending or changed autosave. Reopen the project or use timeline recover before editing in place"
+                    );
+                }
+                let destination = if let Some(out_rvt) = a.output_project_path.as_deref() {
+                    ensure!(
+                        out_rvt
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("rvt")),
+                        "Expected a .rvt output file"
+                    );
+                    ensure!(
+                        !out_rvt.try_exists()?,
+                        "Output already exists: {}",
+                        out_rvt.display()
+                    );
+                    let parent = out_rvt
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
+                    let dest_canon = parent
+                        .canonicalize()?
+                        .join(out_rvt.file_name().context("Invalid output filename")?);
+                    ensure!(
+                        dest_canon != source_canon,
+                        "outputProjectPath matches projectPath; pass inPlace=true to overwrite"
+                    );
+                    Some(dest_canon)
+                } else {
+                    None
+                };
+                let validated_orig = a
+                    .output_original_wav_path
+                    .as_deref()
+                    .map(crate::dialogue::PublishedWavs::validate_new_wav_target)
+                    .transpose()?;
+                let validated_prev = a
+                    .output_preview_wav_path
+                    .as_deref()
+                    .map(crate::dialogue::PublishedWavs::validate_new_wav_target)
+                    .transpose()?;
+                if let (Some(o), Some(p)) = (validated_orig.as_ref(), validated_prev.as_ref()) {
+                    ensure!(
+                        o != p,
+                        "outputOriginalWavPath and outputPreviewWavPath must be distinct"
+                    );
+                }
+
+                let mut combined: Vec<(u32, u32)> = Vec::new();
+                if !a.caption_ids.is_empty() {
+                    let snap = base.inspect();
+                    for id in &a.caption_ids {
+                        let cap = snap
+                            .captions
+                            .iter()
+                            .find(|c| &c.id == id)
+                            .with_context(|| format!("Unknown caption ID: {id}"))?;
+                        combined.push((cap.at, cap.end));
+                    }
+                }
+                for &[s, e] in &a.ranges {
+                    combined.push((s, e));
+                }
+                if a.strip_silence {
+                    let defaults = crate::timeline::cuts::SilenceOptions::default();
+                    let lane = match a.track {
+                        Some(t) => Some(t.checked_sub(1).context("Tracks start at 1")?),
+                        None => None,
+                    };
+                    let opts = crate::timeline::cuts::SilenceOptions {
+                        min_silence_sec: a.min_silence_sec.unwrap_or(defaults.min_silence_sec),
+                        padding_sec: a.padding_sec.unwrap_or(defaults.padding_sec),
+                        threshold_db: a.threshold_db,
+                        lane,
+                        ripple_music: a.ripple_music,
+                    };
+                    for r in base.detect_silence(&opts)? {
+                        combined.push((r.start_frame, r.end_frame));
+                    }
+                }
+                if combined.is_empty() {
+                    let snap = base.inspect();
+                    return Ok(json!({
+                        "projectPath": source_canon,
+                        "baseRevision": base_rev,
+                        "proposedRevision": base_rev,
+                        "appliedToDisk": false,
+                        "noCuts": true,
+                        "outputProjectPath": Value::Null,
+                        "outputOriginalWavPath": Value::Null,
+                        "outputPreviewWavPath": Value::Null,
+                        "framesBefore": snap.frames,
+                        "framesAfter": snap.frames,
+                        "framesRemoved": 0,
+                        "durationRemovedSec": 0.0,
+                        "captionsRemoved": 0,
+                        "ranges": [],
+                        "snapshot": snap,
+                    }));
+                }
+
+                let mut draft = base.clone();
+                let report = draft.cut_ranges(&combined, a.ripple_music)?;
+                let proposed_rev = draft.revision();
+                let fps = base.info().fps().max(1.0);
+                let lead = (lead_sec * fps).round().max(1.0) as u32;
+                let first = &report.ranges[0];
+
+                let mut wavs = crate::dialogue::PublishedWavs::default();
+                let written_orig = if let Some(dest) = validated_orig.as_deref() {
+                    let orig_s = first.start_frame.saturating_sub(lead);
+                    let orig_e = first
+                        .end_frame
+                        .saturating_add(lead)
+                        .min(base.info().frames)
+                        .max(orig_s.saturating_add(1));
+                    let tmp_dir = tempfile::tempdir()?;
+                    let tmp_wav = tmp_dir.path().join("orig.wav");
+                    render_audio_sample_wav(&base, orig_s, orig_e, &tmp_wav)?;
+                    Some(wavs.publish_noclobber(&tmp_wav, dest)?)
+                } else {
+                    None
+                };
+                let written_prev = if let Some(dest) = validated_prev.as_deref() {
+                    let prev_s = first.mapped_frame.saturating_sub(lead);
+                    let prev_e = first
+                        .mapped_frame
+                        .saturating_add(lead)
+                        .min(draft.info().frames)
+                        .max(prev_s.saturating_add(1));
+                    let tmp_dir = tempfile::tempdir()?;
+                    let tmp_wav = tmp_dir.path().join("preview.wav");
+                    render_audio_sample_wav(&draft, prev_s, prev_e, &tmp_wav)?;
+                    Some(wavs.publish_noclobber(&tmp_wav, dest)?)
+                } else {
+                    None
+                };
+
+                let output_project_path = if a.in_place {
+                    crate::timeline::ProjectFile::new(&source_canon, &base)?.save(&draft)?;
+                    Some(source_canon.clone())
+                } else if let Some(path) = destination {
+                    draft.save(&path, false)?;
+                    Some(path)
+                } else {
+                    None
+                };
+                wavs.commit();
+
+                Ok(json!({
+                    "projectPath": source_canon,
+                    "baseRevision": base_rev,
+                    "proposedRevision": proposed_rev,
+                    "appliedToDisk": output_project_path.is_some(),
+                    "noCuts": false,
+                    "outputProjectPath": output_project_path,
+                    "outputOriginalWavPath": written_orig,
+                    "outputPreviewWavPath": written_prev,
+                    "framesBefore": report.frames_before,
+                    "framesAfter": report.frames_after,
+                    "framesRemoved": report.frames_removed,
+                    "durationRemovedSec": report.duration_removed_sec,
+                    "captionsRemoved": report.captions_removed,
+                    "ranges": report.ranges,
+                    "snapshot": draft.inspect(),
+                }))
+            }
             Tool::RenderThumbnail => {
                 let a: ThumbnailArgs = serde_json::from_value(args)?;
                 let p = Project::open(&a.project_path)?;
@@ -1115,7 +1380,7 @@ mod tests {
         assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "bee-editor");
         assert_eq!(lines[1]["id"], 2);
-        assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 10);
         assert_eq!(
             lines[3]["result"]["structuredContent"]["clipCount"],
             json!(1)

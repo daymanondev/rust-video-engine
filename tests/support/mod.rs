@@ -83,6 +83,7 @@ impl McpClient {
     }
 }
 
+#[allow(dead_code)]
 pub fn write_sine_wav(path: &Path, seconds: usize, freq_hz: f32, amplitude: f32) -> Result<()> {
     let rate = EXPORT_RATE;
     let samples = seconds * rate as usize;

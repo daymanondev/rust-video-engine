@@ -596,6 +596,34 @@ pub enum Operation {
         #[serde(alias = "caption_id")]
         caption_id: String,
     },
+    #[serde(alias = "cut_caption")]
+    CutCaption {
+        #[serde(default, alias = "caption_id")]
+        caption_id: Option<String>,
+        #[serde(default, alias = "caption_ids")]
+        caption_ids: Vec<String>,
+        #[serde(default, alias = "ripple_music")]
+        ripple_music: Option<bool>,
+    },
+    #[serde(alias = "cut_ranges", alias = "cut_range", alias = "cutRange")]
+    CutRanges {
+        ranges: Vec<[u32; 2]>,
+        #[serde(default, alias = "ripple_music")]
+        ripple_music: Option<bool>,
+    },
+    #[serde(alias = "strip_silence", alias = "cut_silence", alias = "cutSilence")]
+    StripSilence {
+        #[serde(default, alias = "min_silence_sec")]
+        min_silence_sec: Option<f64>,
+        #[serde(default, alias = "padding_sec")]
+        padding_sec: Option<f64>,
+        #[serde(default, alias = "threshold_db")]
+        threshold_db: Option<f32>,
+        #[serde(default)]
+        track: Option<usize>,
+        #[serde(default, alias = "ripple_music")]
+        ripple_music: Option<bool>,
+    },
     #[serde(alias = "clear_captions")]
     ClearCaptions,
     #[serde(alias = "import_srt")]
@@ -776,6 +804,24 @@ fn operation_label(op: &Operation) -> String {
             length,
         } => format!("retimeCaption {caption_id} at={at} length={length}"),
         Operation::RemoveCaption { caption_id } => format!("removeCaption {caption_id}"),
+        Operation::CutCaption {
+            caption_id,
+            caption_ids,
+            ..
+        } => {
+            if let Some(id) = caption_id {
+                format!("cutCaption {id}")
+            } else {
+                format!("cutCaption count={}", caption_ids.len())
+            }
+        }
+        Operation::CutRanges { ranges, .. } => format!("cutRanges count={}", ranges.len()),
+        Operation::StripSilence {
+            min_silence_sec, ..
+        } => format!(
+            "stripSilence min={}s",
+            min_silence_sec.unwrap_or(super::cuts::DEFAULT_MIN_SILENCE_SEC)
+        ),
         Operation::ClearCaptions => "clearCaptions".into(),
         Operation::ImportSrt { .. } => "importSrt".into(),
         Operation::TranscribeCaptions {

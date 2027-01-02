@@ -139,7 +139,7 @@ fn p82_mock_dialogue_cli_agent_mcp_and_rollback() -> Result<()> {
         ("RVE_WHISPER_CACHE_DIR", &whisper_cache),
     ])?;
     let list = mcp.call("tools/list", json!({}))?;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
     mcp.notify("notifications/initialized")?;
 
     let inspected = mcp.tool("inspect_project", json!({ "projectPath": rvt_path }))?;
