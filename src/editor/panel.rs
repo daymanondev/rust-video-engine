@@ -11,10 +11,10 @@ pub const LEFT: f32 = 60.;
 pub const RIGHT: f32 = 20.;
 pub const RULER: f32 = 35.;
 pub const TOOLS: f32 = 52.;
-pub const BUTTONS: [&str; 8] = [
-    "Play", "Split", "Join", "Trim In", "Trim Out", "Mute", "Delete", "Save",
+pub const BUTTONS: [&str; 9] = [
+    "Play", "Split", "Join", "Trim In", "Trim Out", "Mute", "Delete", "Save", "Export",
 ];
-pub const BUTTON: f32 = 77.;
+pub const BUTTON: f32 = 73.;
 pub fn height(n: usize) -> f32 {
     TOOLS + ROW * n as f32 + 22.
 }
@@ -180,7 +180,11 @@ impl Panel {
                 top + 5.,
                 BUTTON - 6.,
                 27.,
-                if i == 0 { gold } else { 0x293241 },
+                match i {
+                    0 => gold,
+                    8 => 0x276456,
+                    _ => 0x293241,
+                },
             );
             c.centered(
                 Button,

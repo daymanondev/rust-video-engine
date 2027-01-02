@@ -1,4 +1,5 @@
 mod diagnostics;
+mod export;
 pub use diagnostics::stages;
 mod panel;
 mod replay;
@@ -25,7 +26,7 @@ use winit::{
     window::{Window, WindowId},
 };
 
-const HELP: &str = "Space  Play / pause     |     Arrows  Step / track     |     X  Split     |     J  Join     |     G  Grid     |     Drop media to add";
+const HELP: &str = "Space  Play / pause     |     Arrows  Step / track     |     X  Split     |     J  Join     |     G  Grid     |     E  Export MP4     |     Drop media to add";
 struct Editor {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -48,6 +49,7 @@ struct Editor {
     scrub: Option<scrub::Scrub>,
     sample_after: Instant,
     drag: Option<(usize, u32, u32)>,
+    export: Option<export::Job>,
     dirty: bool,
     smoke: bool,
     mode: Mode,
@@ -131,6 +133,7 @@ impl Editor {
             scrub: None,
             sample_after: Instant::now(),
             drag: None,
+            export: None,
             dirty: false,
             smoke,
             times: vec![],
@@ -312,6 +315,21 @@ impl Editor {
     }
     fn tick(&mut self, el: &ActiveEventLoop) -> Result<()> {
         el.set_control_flow(ControlFlow::Wait);
+        if let Some(job) = &self.export {
+            let note = if job.finished() {
+                self.export.take().unwrap().finish()
+            } else {
+                el.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(100),
+                ));
+                job.status()
+            };
+            if self.note != note {
+                self.note = note;
+                self.window.request_redraw();
+            }
+            return Ok(());
+        }
         let cursor = if self.scrub.is_some() {
             self.cursor_frame()
         } else {
@@ -458,6 +476,14 @@ impl Editor {
             return self.toggle();
         }
         self.pause();
+        if index == 8 {
+            self.drag = None;
+            self.scrub = None;
+            let job = export::Job::start(self.project.clone(), &self.path)?;
+            self.note = job.status();
+            self.export = Some(job);
+            return Ok(());
+        }
         if index == 7 {
             self.project.save(&self.path, true)?;
             self.dirty = false;
@@ -564,7 +590,7 @@ impl Editor {
     }
     fn key(&mut self, key: KeyCode) -> Result<()> {
         use KeyCode::*;
-        if let Some(i) = [Space, KeyX, KeyJ, KeyI, KeyO, KeyM, Delete, KeyS]
+        if let Some(i) = [Space, KeyX, KeyJ, KeyI, KeyO, KeyM, Delete, KeyS, KeyE]
             .iter()
             .position(|k| *k == key)
         {
@@ -709,6 +735,12 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => {
+                if let Some(job) = &e.export {
+                    job.cancel();
+                    e.note = job.status();
+                    e.window.request_redraw();
+                    return;
+                }
                 if e.dirty && !self.confirming {
                     e.pause();
                     e.note = "Unsaved changes     |     Press S to save or close again to discard"
@@ -745,7 +777,7 @@ impl ApplicationHandler for App {
                 }
                 return;
             }
-            _ if e.smoke => return,
+            _ if e.smoke || e.export.is_some() => return,
             WindowEvent::CursorMoved { position, .. } => {
                 e.mouse = position.to_logical::<f32>(e.window.scale_factor()).into();
                 return;
