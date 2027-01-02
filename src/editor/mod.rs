@@ -40,6 +40,7 @@ struct MoveDrag {
     from_lane: usize,
     clip_index: usize,
     initial_at: u32,
+    grab_frame: u32,
     length: u32,
     origin_x: f32,
     scale: view::Scale,
@@ -56,6 +57,7 @@ impl MoveDrag {
         lane: usize,
         clip_index: usize,
         origin_x: f32,
+        grab_frame: u32,
         scale: view::Scale,
         playhead: u32,
     ) -> Self {
@@ -64,6 +66,7 @@ impl MoveDrag {
             from_lane: lane,
             clip_index,
             initial_at: clip.at,
+            grab_frame,
             length: clip.length,
             origin_x,
             scale,
@@ -374,7 +377,11 @@ impl Editor {
                 self.size(),
                 self.trim.as_ref().map_or(&self.project, |t| &t.preview),
                 panel::Status {
-                    timeline_frames: self.trim.as_ref().map(|t| t.timeline_frames),
+                    scale_override: self
+                        .trim
+                        .as_ref()
+                        .map(|t| t.scale)
+                        .or_else(|| self.move_drag.as_ref().filter(|d| d.moved).map(|d| d.scale)),
                     view: self.view,
                     lane: pos.lane,
                     frame: shown,
@@ -842,17 +849,25 @@ impl Editor {
         }
         if !pressed && let Some(drag) = self.move_drag.take() {
             self.window.set_cursor(CursorIcon::Default);
-            if drag.moved
-                && y >= top + panel::TOOLS
-                && y < bar_y
-                && (drag.dest_lane != drag.from_lane || drag.target_at != drag.initial_at)
-            {
+            if !drag.moved {
+                self.lane = drag.from_lane;
+                self.frame = drag.grab_frame;
+                self.view
+                    .ensure_visible(self.frame, self.project.info().frames);
+                return Ok(());
+            }
+            if drag.dest_lane != drag.from_lane || drag.target_at != drag.initial_at {
+                let (prev_lane, prev_frame) = (self.lane, self.frame);
                 self.lane = drag.from_lane;
                 self.frame = drag.initial_at;
-                self.edit(Edit::Move {
+                if let Err(err) = self.edit(Edit::Move {
                     lane: drag.dest_lane,
                     at: drag.target_at,
-                })?;
+                }) {
+                    self.lane = prev_lane;
+                    self.frame = prev_frame;
+                    return Err(err);
+                }
             }
             return Ok(());
         }
@@ -937,7 +952,6 @@ impl Editor {
                 self.pause();
                 self.lane = lane;
                 if x >= panel::LEFT && x <= w - panel::RIGHT {
-                    self.frame = frame;
                     if let Some(index) = self.project.tracks[lane]
                         .iter()
                         .position(|c| c.contains(frame))
@@ -947,9 +961,12 @@ impl Editor {
                             lane,
                             index,
                             x,
+                            frame,
                             self.scale(),
                             self.frame,
                         ));
+                    } else {
+                        self.frame = frame;
                     }
                 }
             }
@@ -1409,7 +1426,7 @@ pub fn poster(
         [width as f32, height as f32],
         project,
         panel::Status {
-            timeline_frames: None,
+            scale_override: None,
             view: view::View::fit(),
             frame,
             lane: 0,
@@ -1491,7 +1508,7 @@ mod tests {
         // 2. Move Track 2 overlay clip near frame 90 seam on Track 1 -> snaps to exact frame 90.
         view.reset();
         let fit_scale = view.scale(total, width);
-        let mut drag = MoveDrag::start(&p, 1, 0, fit_scale.x_of(75.0), fit_scale, 0);
+        let mut drag = MoveDrag::start(&p, 1, 0, fit_scale.x_of(75.0), 75, fit_scale, 0);
         assert!(drag.update(fit_scale.x_of(75.0 + 44.0), 1, true));
         assert_eq!(drag.target_at, 90);
         assert_eq!(drag.snapped, Some(90));
@@ -1559,7 +1576,7 @@ mod tests {
                 [w as f32, h as f32],
                 &p,
                 panel::Status {
-                    timeline_frames: Some(270),
+                    scale_override: Some(zoom_scale),
                     view: zoom,
                     frame: 240,
                     lane: 0,
@@ -1592,5 +1609,32 @@ mod tests {
         mix.render(EXPORT_RATE as usize, &mut block);
         assert!(block.iter().any(|&s| s.abs() > 0.001));
         Ok(())
+    }
+
+    #[test]
+    fn move_drag_snaps_to_parked_playhead_and_plain_click_seeks_to_grab_frame() {
+        let p: Project = serde_json::from_str(
+            r#"{
+            "version":1,"size":[640,360],"rate":[30,1],
+            "tracks":[[
+                {"path":"a.mp4","at":45,"source":0,"length":40,
+                 "gain":1.0,"opacity":1.0,"rect":[0,0,1,1],"audio_only":false},
+                {"path":"a.mp4","at":200,"source":0,"length":40,
+                 "gain":1.0,"opacity":1.0,"rect":[0,0,1,1],"audio_only":false}
+            ]]
+        }"#,
+        )
+        .unwrap();
+        let scale = view::View::fit().scale(p.info().frames, 1000.0);
+        // Playhead is parked at 120; user clicks clip at frame 75 (origin_x).
+        let mut drag = MoveDrag::start(&p, 0, 0, scale.x_of(75.0), 75, scale, 120);
+        assert_eq!(drag.grab_frame, 75);
+        assert!(drag.targets.contains(&120));
+        assert!(!drag.targets.contains(&75));
+        assert!(!drag.moved);
+        // Dragging right by +74 frames puts raw leading edge at 119 -> snaps to parked playhead 120.
+        assert!(drag.update(scale.x_of(75.0 + 74.0), 0, true));
+        assert_eq!(drag.target_at, 120);
+        assert_eq!(drag.snapped, Some(120));
     }
 }

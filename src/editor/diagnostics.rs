@@ -295,7 +295,7 @@ pub fn stages(path: &std::path::Path) -> Result<()> {
             [1000., 820.],
             &p,
             panel::Status {
-                timeline_frames: None,
+                scale_override: None,
                 view: super::view::View::fit(),
                 lane: 0,
                 frame,

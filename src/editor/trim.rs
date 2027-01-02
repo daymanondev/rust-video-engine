@@ -41,13 +41,12 @@ pub(super) fn hit(
 
 pub(super) struct Trim {
     pub preview: Project,
-    pub timeline_frames: u32,
+    pub scale: view::Scale,
     pub snapped: Option<u32>,
     lane: usize,
     index: usize,
     edge: Edge,
     origin: f32,
-    scale: view::Scale,
     targets: Vec<u32>,
     initial: u32,
     min: u32,
@@ -96,13 +95,12 @@ impl Trim {
         let targets = snap::targets(project, playhead, Some((lane, index)));
         Ok(Self {
             preview: project.clone(),
-            timeline_frames,
+            scale,
             snapped: None,
             lane,
             index,
             edge,
             origin: x,
-            scale,
             targets,
             initial,
             min,

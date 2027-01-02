@@ -4,7 +4,7 @@ use super::typeface::{
     Style::{self, Body, Button, Hint},
     Typeface,
 };
-use super::view::View;
+use super::view::{Scale, View};
 use rust_video_engine::timeline::Project;
 use wgpu::{util::DeviceExt, *};
 use winit::keyboard::KeyCode::{self, *};
@@ -185,7 +185,7 @@ pub struct Panel {
     font: Typeface,
 }
 pub struct Status<'a> {
-    pub timeline_frames: Option<u32>,
+    pub scale_override: Option<Scale>,
     pub view: View,
     pub frame: u32,
     pub lane: usize,
@@ -252,7 +252,7 @@ impl Panel {
         status: Status<'_>,
     ) {
         let Status {
-            timeline_frames,
+            scale_override,
             view,
             frame,
             lane,
@@ -271,8 +271,8 @@ impl Panel {
         };
         let top = h - height(p.tracks.len());
         let frames = p.info().frames;
-        let span_total = timeline_frames.unwrap_or(frames).max(frames);
-        let scale = view.scale(span_total, width);
+        let scale = scale_override.unwrap_or_else(|| view.scale(frames, width));
+        let span_total = scale.total.max(1);
         let range = scale.range as f32;
         let track_left = scale.left;
         let track_right = scale.right();
@@ -357,11 +357,10 @@ impl Panel {
                 let raw_right = x(clip.end());
                 let vis_left = raw_left.max(track_left);
                 let vis_right = (raw_right - 1.).min(track_right);
-                let w = vis_right - vis_left;
-                if w <= 0. {
+                let draw_w = (vis_right - vis_left).max(1.).min(track_right - vis_left);
+                if draw_w <= 0. {
                     continue;
                 }
-                let draw_w = w.max(1.);
                 let color = if clip.audio_only {
                     0x1e756e
                 } else {
@@ -436,9 +435,9 @@ impl Panel {
             let g_right = x(ghost.at.saturating_add(ghost.length));
             let vis_left = g_left.max(track_left);
             let vis_right = (g_right - 1.).min(track_right);
-            if vis_right > vis_left {
+            let w = (vis_right - vis_left).max(1.).min(track_right - vis_left);
+            if w > 0. {
                 let y = top + TOOLS + ghost.lane as f32 * ROW;
-                let w = vis_right - vis_left;
                 let h_row = ROW - 3.;
                 let color = if ghost.valid { gold } else { 0xe05a5a };
                 c.rect(vis_left, y, w, 2., color);
@@ -447,7 +446,7 @@ impl Panel {
                     c.rect(vis_left, y, 2., h_row, color);
                 }
                 if g_right <= track_right + 0.5 {
-                    c.rect(vis_right - 2., y, 2., h_row, color);
+                    c.rect(vis_left + w - 2., y, 2., h_row, color);
                 }
             }
         }
@@ -584,7 +583,7 @@ mod tests {
                     [width as f32, height as f32],
                     &p,
                     Status {
-                        timeline_frames: None,
+                        scale_override: None,
                         view: View::fit(),
                         frame: 30,
                         lane: 0,
@@ -626,7 +625,7 @@ mod tests {
             [width as f32, height as f32],
             &p,
             Status {
-                timeline_frames: None,
+                scale_override: None,
                 view,
                 frame: 30,
                 lane: 0,
@@ -654,6 +653,87 @@ mod tests {
         let tx = (thumb_left + thumb_w * 0.5) as usize;
         let thumb = (bar_y * width as usize + tx) * 4;
         assert_eq!(&pixels[thumb..thumb + 3], &[107, 123, 149]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Metal and VIDEO_SAMPLE with at least 60 frames"]
+    fn short_clip_stays_visible_on_long_timeline_and_scale_override_locks_edge()
+    -> anyhow::Result<()> {
+        let path = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let mut p = Project::demo(std::path::Path::new(&path), 1, 60, false)?;
+        // One-frame clip at 1000 and an end clip at 3304 force sub-pixel clip width at 1.0x.
+        p.tracks[0][0].at = 1000;
+        p.tracks[0][0].length = 1;
+        let mut tail = p.tracks[0][0].clone();
+        tail.at = 3304;
+        p.tracks[0].push(tail);
+        let gpu = gpu::Gpu::new(&gpu::instance(), p.info(), None)?;
+        let panel = Panel::new(&gpu, 1.);
+        let [width, height] = [800u32, 620u32];
+        let target = gpu.target_size([width, height]);
+        panel.draw(
+            &gpu,
+            &target.create_view(&Default::default()),
+            [width as f32, height as f32],
+            &p,
+            Status {
+                scale_override: None,
+                view: View::fit(),
+                frame: 0,
+                lane: 0,
+                playing: false,
+                history: None,
+                snap_enabled: true,
+                snap_guide: None,
+                move_ghost: None,
+                note: super::super::HELP,
+            },
+        );
+        let pixels = gpu.readback(&target)?;
+        let scale = View::fit().scale(p.info().frames, width as f32);
+        let cx = scale.x_of(1000.0).max(LEFT).round() as usize;
+        let mid_y = height as usize - super::height(1) as usize + TOOLS as usize + 12;
+        let idx = (mid_y * width as usize + cx) * 4;
+        // Clip color is 0x385799 (56, 87, 153), distinct from lane bg 0x202738 (32, 39, 56).
+        assert_eq!(&pixels[idx..idx + 3], &[56, 87, 153]);
+
+        // With scale_override locked at 2000 frames, a clip covering [0..1000) fills half the track
+        // even when the project itself extends to 3305 frames.
+        let mut p2 = Project::demo(std::path::Path::new(&path), 1, 60, false)?;
+        p2.tracks[0][0].at = 0;
+        p2.tracks[0][0].length = 1000;
+        let mut end = p2.tracks[0][0].clone();
+        end.at = 3245;
+        end.length = 60;
+        p2.tracks[0].push(end);
+        let frozen = View::fit().scale(2000, width as f32);
+        let target2 = gpu.target_size([width, height]);
+        panel.draw(
+            &gpu,
+            &target2.create_view(&Default::default()),
+            [width as f32, height as f32],
+            &p2,
+            Status {
+                scale_override: Some(frozen),
+                view: View::fit(),
+                frame: 0,
+                lane: 0,
+                playing: false,
+                history: None,
+                snap_enabled: true,
+                snap_guide: None,
+                move_ghost: None,
+                note: super::super::HELP,
+            },
+        );
+        let pixels2 = gpu.readback(&target2)?;
+        // Midpoint under frozen 2000-frame scale is frame 1000; pixel just left of it is clip blue.
+        let seam = frozen.x_of(1000.0).round() as usize;
+        let inside = (mid_y * width as usize + seam - 4) * 4;
+        let outside = (mid_y * width as usize + seam + 4) * 4;
+        assert_eq!(&pixels2[inside..inside + 3], &[56, 87, 153]);
+        assert_eq!(&pixels2[outside..outside + 3], &[32, 39, 56]);
         Ok(())
     }
 }
