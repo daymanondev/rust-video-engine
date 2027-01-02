@@ -186,7 +186,16 @@ pub fn run(args: &[String]) -> Result<()> {
             return Ok(());
         }
         ("mp4", [out]) => {
-            return rust_video_engine::timeline::mp4::export(&p, Path::new(out), |_| Ok(()));
+            let report =
+                rust_video_engine::timeline::mp4::export_with_report(&p, Path::new(out), |_| {
+                    Ok(())
+                })?;
+            println!(
+                "Exported {} frames ({})",
+                report.frames,
+                report.mode.as_str()
+            );
+            return Ok(());
         }
         ("srt-export", [out]) => {
             let count = p.export_srt(Path::new(out), false)?;

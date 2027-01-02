@@ -186,21 +186,29 @@ fn native_worker(
 
 // Keep one picture of lookahead. At a cut only continue the same source
 // or rewind it to frame zero. Arbitrary offsets can require a long preroll.
-fn playback_target(p: &Project, lane: usize, frame: u32, across_cut: bool) -> Option<u32> {
+fn playback_target(
+    p: &Project,
+    lane: usize,
+    frame: u32,
+    layer_info: crate::decode::Info,
+    across_cut: bool,
+) -> Option<u32> {
     let clip = p.active(lane, frame)?;
+    let cur = super::map_frame_to_media(clip.source_frame(frame), p.rate, layer_info);
     let next = frame + 1;
     if next < clip.end() {
-        return Some(clip.source_frame(next));
+        let nxt = super::map_frame_to_media(clip.source_frame(next), p.rate, layer_info);
+        return (nxt == cur + 1).then_some(nxt);
     }
     if !across_cut {
         return None;
     }
     let following = p.active(lane, next)?;
-    (following.path == clip.path
-        && !following.audio_only
-        && following.opacity > 0.
-        && (following.source == 0 || following.source == clip.source_frame(frame) + 1))
-        .then_some(following.source)
+    if following.path != clip.path || following.audio_only || following.opacity <= 0. {
+        return None;
+    }
+    let next_start = super::map_frame_to_media(following.source, p.rate, layer_info);
+    (next_start == 0 || next_start == cur + 1).then_some(next_start)
 }
 
 #[derive(Clone)]
@@ -407,7 +415,7 @@ impl Layer {
                 && high_rate
                 && other.high_rate
                 && other.native.is_none()
-                && other.gpu.source_size() == gpu.source_size()
+                && other.gpu.coded_size() == gpu.coded_size()
         });
         let shared = partner.is_some();
         let slot = match partner {
@@ -536,9 +544,9 @@ impl Compositor {
             let clip = p.active(lane, end).context("Missing replay clip")?;
             let layer = self.layers[lane].as_ref().unwrap();
             ensure!(clip.path == layer.path, "Replay source changed");
-            layer
-                .request
-                .send(Request::CatchUp(clip.source_frame(end)))?;
+            let mapped =
+                super::map_frame_to_media(clip.source_frame(end), p.rate, layer.gpu.info());
+            layer.request.send(Request::CatchUp(mapped))?;
         }
         Ok(())
     }
@@ -563,9 +571,9 @@ impl Compositor {
                 && frame + 1 < clip.end()
                 && clip.path == layer.path
             {
-                let _ = layer
-                    .request
-                    .send(Request::Remember(clip.source_frame(frame)));
+                let mapped =
+                    super::map_frame_to_media(clip.source_frame(frame), p.rate, layer.gpu.info());
+                let _ = layer.request.send(Request::Remember(mapped));
             }
         }
     }
@@ -576,7 +584,7 @@ impl Compositor {
         for &(lane, _, _, _) in &self.visible {
             let layer = self.layers[lane].as_ref().unwrap();
             if layer.high_rate
-                && let Some(index) = playback_target(project, lane, frame, true)
+                && let Some(index) = playback_target(project, lane, frame, layer.gpu.info(), true)
             {
                 let _ = layer.request.send(Request::Prime(index, self.measure));
             }
@@ -670,11 +678,12 @@ impl Compositor {
             }
             // Earlier lanes can start preroll while later inputs are opening.
             let layer = slot.as_ref().unwrap();
+            let layer_info = layer.gpu.info();
             let request = Request::Picture {
-                frame: clip.source_frame(frame),
+                frame: super::map_frame_to_media(clip.source_frame(frame), p.rate, layer_info),
                 measure: self.measure,
                 next: if playing {
-                    playback_target(p, lane, frame, layer.high_rate)
+                    playback_target(p, lane, frame, layer_info, layer.high_rate)
                 } else {
                     None
                 },
@@ -885,26 +894,27 @@ mod tests {
             captions: Vec::new(),
             hide_captions: false,
         };
-        assert_eq!(playback_target(&project, 0, 8, false), Some(13));
-        assert_eq!(playback_target(&project, 0, 9, false), None);
-        assert_eq!(playback_target(&project, 0, 9, true), Some(0));
-        assert_eq!(playback_target(&project, 0, 19, true), None);
+        let layer_info = project.info();
+        assert_eq!(playback_target(&project, 0, 8, layer_info, false), Some(13));
+        assert_eq!(playback_target(&project, 0, 9, layer_info, false), None);
+        assert_eq!(playback_target(&project, 0, 9, layer_info, true), Some(0));
+        assert_eq!(playback_target(&project, 0, 19, layer_info, true), None);
         for (source, expected) in [(14, Some(14)), (11, None)] {
             project.tracks[0][1].source = source;
-            assert_eq!(playback_target(&project, 0, 9, true), expected);
+            assert_eq!(playback_target(&project, 0, 9, layer_info, true), expected);
         }
         project.tracks[0][1].source = 0;
         project.tracks[0][1].audio_only = true;
-        assert_eq!(playback_target(&project, 0, 9, true), None);
+        assert_eq!(playback_target(&project, 0, 9, layer_info, true), None);
         project.tracks[0][1].audio_only = false;
         project.tracks[0][1].opacity = 0.;
-        assert_eq!(playback_target(&project, 0, 9, true), None);
+        assert_eq!(playback_target(&project, 0, 9, layer_info, true), None);
         project.tracks[0][1].opacity = 1.;
         project.tracks[0][1].path = "second.mp4".into();
-        assert_eq!(playback_target(&project, 0, 9, true), None);
+        assert_eq!(playback_target(&project, 0, 9, layer_info, true), None);
         project.tracks[0][1].path = "first.mp4".into();
         project.tracks[0][1].at = 11;
-        assert_eq!(playback_target(&project, 0, 9, true), None);
+        assert_eq!(playback_target(&project, 0, 9, layer_info, true), None);
     }
 
     #[test]

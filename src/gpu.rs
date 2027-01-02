@@ -141,7 +141,7 @@ impl Gpu {
         let nv12 = matches!(mode, Mode::Native | Mode::NativeLayer);
         // Native inputs bind imported textures before their first draw.
         // Keep placeholder bindings small to avoid a second full image.
-        let [width, height] = if nv12 { [2, 2] } else { info.size(0) };
+        let [width, height] = if nv12 { [2, 2] } else { info.coded_size() };
         let planes = std::array::from_fn(|i| {
             let shift = usize::from(i > 0);
             texture(
@@ -261,8 +261,14 @@ impl Gpu {
             ],
         });
     }
+    pub(crate) fn info(&self) -> Info {
+        self.info
+    }
     pub(crate) fn source_size(&self) -> [u32; 2] {
         self.info.size(0)
+    }
+    pub(crate) fn coded_size(&self) -> [u32; 2] {
+        self.info.coded_size()
     }
     pub fn target(&self, turn: u32) -> Texture {
         self.target_size(self.info.size(turn))
@@ -329,7 +335,8 @@ impl Gpu {
         pass.set_viewport(x + (vw - dw) / 2., y + (vh - dh) / 2., dw, dh, 0., 1.);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
-        pass.draw(0..3, turn..turn + 1);
+        let instance = self.info.shader_flags(turn);
+        pass.draw(0..3, instance..instance + 1);
     }
 
     /// Isolated steady-state pass timings. Keep timestamp features and query

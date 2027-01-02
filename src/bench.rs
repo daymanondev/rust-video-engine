@@ -124,11 +124,17 @@ fn png(path: &Path, [w, h]: [u32; 2], bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn verify_color(frame: &Frame<'_>, rgba: &[u8]) -> u8 {
+fn verify_color(frame: &Frame<'_>, info: decode::Info, rgba: &[u8]) -> u8 {
     let mut worst = 0;
-    let w = frame.planes[0].width;
-    for y in (0..frame.planes[0].height).step_by(29) {
-        for x in (0..w).step_by(31) {
+    let cw = frame.planes[0].width;
+    let ch = frame.planes[0].height;
+    let [dw, _] = info.size(0);
+    let (kr, kg_u, kg_v, kb) = match info.matrix {
+        decode::ColorMatrix::Bt709 => (1.5748, 0.187324, 0.468124, 1.8556),
+        decode::ColorMatrix::Bt601 => (1.402, 0.344136, 0.714136, 1.772),
+    };
+    for y in (0..ch).step_by(29) {
+        for x in (0..cw).step_by(31) {
             let read = |p: usize, px: u32, py: u32| {
                 frame.planes[p].bytes[(py * frame.planes[p].stride + px) as usize] as f64
             };
@@ -140,7 +146,7 @@ fn verify_color(frame: &Frame<'_>, rgba: &[u8]) -> u8 {
                     let i = sx as u32;
                     mix(
                         read(p, i, j),
-                        read(p, (i + 1).min(w / 2 - 1), j),
+                        read(p, (i + 1).min(cw / 2 - 1), j),
                         sx.fract(),
                     )
                 };
@@ -150,17 +156,30 @@ fn verify_color(frame: &Frame<'_>, rgba: &[u8]) -> u8 {
                     sy.fract(),
                 ) - 128.
             };
-            let l = (read(0, x, y) - 16.) * 255. / 219.;
-            let u = chroma(1) * 255. / 224.;
-            let v = chroma(2) * 255. / 224.;
+            let (l, u, v) = if info.full_range {
+                (read(0, x, y), chroma(1), chroma(2))
+            } else {
+                (
+                    (read(0, x, y) - 16.) * 255. / 219.,
+                    chroma(1) * 255. / 224.,
+                    chroma(2) * 255. / 224.,
+                )
+            };
             let expected = [
-                l + 1.5748 * v,
-                l - 0.187324 * u - 0.468124 * v,
-                l + 1.8556 * u,
+                (l + kr * v).clamp(0., 255.),
+                (l - kg_u * u - kg_v * v).clamp(0., 255.),
+                (l + kb * u).clamp(0., 255.),
                 255.,
             ];
+            let (dx, dy) = match info.rotation {
+                1 => (ch - 1 - y, x),
+                2 => (cw - 1 - x, ch - 1 - y),
+                3 => (y, cw - 1 - x),
+                _ => (x, y),
+            };
             for (i, c) in expected.iter().enumerate() {
-                worst = worst.max(rgba[((y * w + x) * 4) as usize + i].abs_diff(c.round() as u8));
+                worst =
+                    worst.max(rgba[((dy * dw + dx) * 4) as usize + i].abs_diff(c.round() as u8));
             }
         }
     }
@@ -191,7 +210,7 @@ pub fn verify(path: &Path, dir: &Path) -> Result<()> {
                 )?;
             }
             if turn == 0 {
-                color = color.max(verify_color(&frame, &rgba));
+                color = color.max(verify_color(&frame, info, &rgba));
                 base = rgba;
                 continue;
             }

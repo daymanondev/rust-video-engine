@@ -18,16 +18,17 @@ struct Entry {
 
 impl Entry {
     fn view(&self, info: Info) -> Frame<'_> {
-        let luma = (info.width * info.height) as usize;
+        let [cw, ch] = info.coded_size();
+        let luma = (cw * ch) as usize;
         let (y, uv) = self.data.split_at(luma);
         let (u, v) = uv.split_at(luma / 4);
         let planes = std::array::from_fn(|i| {
             let shift = usize::from(i != 0);
-            let width = info.width >> shift;
+            let width = cw >> shift;
             Plane {
                 bytes: [y, u, v][i],
                 width,
-                height: info.height >> shift,
+                height: ch >> shift,
                 stride: width,
             }
         });
@@ -76,9 +77,10 @@ impl CachedDecoder {
     }
 
     pub(crate) fn timeline_frame(&mut self, index: u32) -> Result<Frame<'_>> {
-        if self
-            .last
-            .is_none_or(|last| last.checked_add(1) == Some(index))
+        if !self.slots.iter().any(|e| e.index == index)
+            && self
+                .last
+                .is_none_or(|last| index >= last && index - last <= 4)
         {
             self.last = Some(index);
             return self.decoder.read(index);

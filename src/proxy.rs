@@ -146,17 +146,30 @@ pub fn ensure_cached(
         .prefix(".tmp-proxy-")
         .suffix(".log")
         .tempfile_in(cache_dir)?;
-    let mut child = ffmpeg_command()
-        .args(["-nostdin", "-v", "error", "-y", "-i"])
+    let mut cmd = ffmpeg_command();
+    cmd.args(["-nostdin", "-v", "error", "-y", "-i"])
         .arg(&canonical)
-        .args([
-            "-map",
-            "0:v:0",
-            "-an",
+        .args(["-map", "0:v:0", "-an"]);
+    if Decoder::is_zero_based_cfr(&canonical) {
+        cmd.args([
             "-vf",
-            "scale=trunc(iw/4)*2:trunc(ih/4)*2",
+            "scale=trunc(iw/4)*2:trunc(ih/4)*2:out_color_matrix=bt709:out_range=tv,format=yuv420p",
             "-fps_mode",
             "passthrough",
+        ]);
+    } else {
+        cmd.args([
+            "-vf",
+            &format!(
+                "fps={}/{},scale=trunc(iw/4)*2:trunc(ih/4)*2:out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                source.rate[0], source.rate[1]
+            ),
+            "-frames:v",
+            &source.frames.to_string(),
+        ]);
+    }
+    let mut child = cmd
+        .args([
             "-c:v",
             "h264_videotoolbox",
             "-b:v",
@@ -293,6 +306,9 @@ mod tests {
             height: 1920,
             frames: 3305,
             rate: [30, 1],
+            rotation: 0,
+            full_range: false,
+            matrix: crate::decode::ColorMatrix::Bt709,
         };
         let proxy = Info {
             width: 540,

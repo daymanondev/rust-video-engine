@@ -166,6 +166,28 @@ pub enum Edit {
     },
 }
 
+pub fn media_frames_at_rate(media: Info, project_rate: [i32; 2]) -> u32 {
+    if i64::from(media.rate[0]) * i64::from(project_rate[1])
+        == i64::from(project_rate[0]) * i64::from(media.rate[1])
+    {
+        return media.frames;
+    }
+    let den = media.rate[0] as u128 * project_rate[1] as u128;
+    let num = u128::from(media.frames) * media.rate[1] as u128 * project_rate[0] as u128;
+    ((num + den / 2) / den).clamp(1, u32::MAX as u128) as u32
+}
+
+pub fn map_frame_to_media(project_source_frame: u32, project_rate: [i32; 2], media: Info) -> u32 {
+    if i64::from(media.rate[0]) * i64::from(project_rate[1])
+        == i64::from(project_rate[0]) * i64::from(media.rate[1])
+    {
+        return project_source_frame.min(media.frames.saturating_sub(1));
+    }
+    let den = project_rate[0] as u128 * media.rate[1] as u128;
+    let num = u128::from(project_source_frame) * project_rate[1] as u128 * media.rate[0] as u128;
+    ((num / den).min(u128::from(media.frames.saturating_sub(1)))) as u32
+}
+
 impl Project {
     pub fn info(&self) -> Info {
         Info {
@@ -179,6 +201,9 @@ impl Project {
                 .map(Clip::end)
                 .max()
                 .unwrap_or(0),
+            rotation: 0,
+            full_range: false,
+            matrix: crate::decode::ColorMatrix::Bt709,
         }
     }
     pub fn active(&self, lane: usize, frame: u32) -> Option<&Clip> {
@@ -506,12 +531,7 @@ impl Project {
             }
             let info = known[&c.path];
             ensure!(
-                i64::from(info.rate[0]) * i64::from(self.rate[1])
-                    == i64::from(self.rate[0]) * i64::from(info.rate[1]),
-                "Clip frame rate differs from project"
-            );
-            ensure!(
-                c.source + c.length <= info.frames,
+                c.source + c.length <= media_frames_at_rate(info, self.rate),
                 "Clip exceeds video length"
             );
         }
@@ -542,12 +562,7 @@ impl Project {
         if !clip.audio_only {
             let info = Decoder::open(&clip.path)?.info();
             ensure!(
-                i64::from(info.rate[0]) * i64::from(self.rate[1])
-                    == i64::from(self.rate[0]) * i64::from(info.rate[1]),
-                "Clip frame rate differs from project"
-            );
-            ensure!(
-                clip.source + clip.length <= info.frames,
+                clip.source + clip.length <= media_frames_at_rate(info, self.rate),
                 "Clip exceeds video length"
             );
         } else {
@@ -1113,6 +1128,32 @@ mod tests {
             hide_captions: false,
         }
     }
+    #[test]
+    fn mixed_fps_frame_mapping_is_rational_and_bounded() {
+        let info = |frames, rate| Info {
+            width: 320,
+            height: 180,
+            frames,
+            rate,
+            rotation: 0,
+            full_range: false,
+            matrix: crate::decode::ColorMatrix::Bt709,
+        };
+        let c60 = info(60, [60, 1]);
+        assert_eq!(media_frames_at_rate(c60, [30, 1]), 30);
+        assert_eq!(map_frame_to_media(0, [30, 1], c60), 0);
+        assert_eq!(map_frame_to_media(1, [30, 1], c60), 2);
+        assert_eq!(map_frame_to_media(29, [30, 1], c60), 58);
+
+        let c24 = info(24, [24, 1]);
+        assert_eq!(media_frames_at_rate(c24, [30, 1]), 30);
+        assert_eq!(map_frame_to_media(0, [30, 1], c24), 0);
+        assert_eq!(map_frame_to_media(1, [30, 1], c24), 0);
+        assert_eq!(map_frame_to_media(2, [30, 1], c24), 1);
+        assert_eq!(map_frame_to_media(29, [30, 1], c24), 23);
+        assert_eq!(map_frame_to_media(999, [30, 1], c24), 23);
+    }
+
     #[test]
     fn ripple_delete_preserves_gaps_and_other_tracks() -> Result<()> {
         let mut p = project();

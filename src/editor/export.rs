@@ -23,7 +23,7 @@ struct Progress {
 pub(super) struct Job {
     progress: Arc<Progress>,
     total: u32,
-    worker: JoinHandle<Result<PathBuf>>,
+    worker: JoinHandle<Result<(PathBuf, mp4::ExportMode)>>,
 }
 
 impl Job {
@@ -43,12 +43,12 @@ impl Job {
         let worker = thread::Builder::new()
             .name("mp4-export".into())
             .spawn(move || {
-                mp4::export(&project, &output, |done| {
+                let report = mp4::export_with_report(&project, &output, |done| {
                     ensure!(!state.cancel.load(Ordering::Relaxed), "Export canceled");
                     state.frames.store(done, Ordering::Relaxed);
                     Ok(())
                 })?;
-                Ok(output)
+                Ok((output, report.mode))
             })?;
         Ok(Self {
             progress,
@@ -84,7 +84,11 @@ impl Job {
 
     pub fn finish(self) -> String {
         match self.worker.join() {
-            Ok(Ok(path)) => format!(
+            Ok(Ok((path, mp4::ExportMode::StreamCopy))) => format!(
+                "Exported (fast streamcopy)     |     {}",
+                super::typeface::ascii_label(&path.file_name().unwrap().to_string_lossy())
+            ),
+            Ok(Ok((path, mp4::ExportMode::Render))) => format!(
                 "Exported to project folder     |     {}",
                 super::typeface::ascii_label(&path.file_name().unwrap().to_string_lossy())
             ),

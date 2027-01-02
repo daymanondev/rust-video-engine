@@ -371,7 +371,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": Tool::ExportMp4,
-            "description": "Render and export a project to a new H.264/AAC MP4 file (never overwrites existing files).",
+            "description": "Export a project to a new MP4 file (never overwrites existing files). Automatically uses lossless video streamcopy (remuxing only the mixed 48 kHz AAC audio) when video pixels are unmodified, otherwise renders through the GPU compositor.",
             "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
@@ -1184,13 +1184,14 @@ fn call_tool(name: &str, args: Value, raw: &[u8]) -> std::result::Result<Value, 
             Tool::ExportMp4 => {
                 let a: ExportArgs = serde_json::from_value(args)?;
                 let p = Project::open(&a.project_path)?;
-                mp4::export(&p, &a.output_path, |_| Ok(()))?;
+                let report = mp4::export_with_report(&p, &a.output_path, |_| Ok(()))?;
                 let canon_out = a.output_path.canonicalize()?;
                 Ok(json!({
                     "projectPath": a.project_path.canonicalize()?,
                     "revision": p.revision(),
                     "outputPath": canon_out,
-                    "frames": p.info().frames,
+                    "mode": report.mode.as_str(),
+                    "frames": report.frames,
                     "size": p.size,
                     "rate": p.rate,
                 }))

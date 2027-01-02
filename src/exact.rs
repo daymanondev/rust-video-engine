@@ -74,6 +74,11 @@ pub fn prepare_compact(path: &Path) -> Result<()> {
 fn encode(path: &Path, gop: &str) -> Result<()> {
     let dir = directory(path);
     ensure!(!dir.try_exists()?, "Edit directory already exists");
+    let info = Decoder::open_with(path, Backend::Software)?.info();
+    ensure!(
+        info.rotation == 0 && !info.full_range && info.matrix == crate::decode::ColorMatrix::Bt709,
+        "Lossless edit sidecars require unrotated limited-range BT.709 input"
+    );
     let tmp = dir.with_extension(format!("rve-{}.tmp", std::process::id()));
     fs::create_dir(&tmp)?;
     let result = (|| {

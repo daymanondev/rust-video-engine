@@ -122,6 +122,9 @@ mod tests {
             frames: 30000,
             width: 2,
             height: 2,
+            rotation: 0,
+            full_range: false,
+            matrix: crate::decode::ColorMatrix::Bt709,
         };
         assert_eq!(sample_at(30000, info, 48000), 48000 * 1001);
         assert_eq!(sample_at(1, info, 48000), 1602);

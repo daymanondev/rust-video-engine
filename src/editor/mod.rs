@@ -2792,7 +2792,14 @@ impl Editor {
             return Ok(());
         }
         let clip = match Project::from_video(path) {
-            Ok(mut p) => p.tracks[0].remove(0),
+            Ok(mut p) => {
+                let mut clip = p.tracks[0].remove(0);
+                clip.length = rust_video_engine::timeline::media_frames_at_rate(
+                    rust_video_engine::decode::Decoder::open(&clip.path)?.info(),
+                    self.project.rate,
+                );
+                clip
+            }
             Err(_)
                 if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                     matches!(

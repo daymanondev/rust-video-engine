@@ -114,6 +114,36 @@ pub(crate) fn decode(
         let st = *(*a.format).streams.add(stream as usize);
         let tb = (*st).time_base;
         ensure!(tb.num > 0 && tb.den > 0, "Invalid audio time base");
+        let v_idx = av_find_best_stream(
+            a.format,
+            AVMediaType::AVMEDIA_TYPE_VIDEO,
+            -1,
+            -1,
+            null_mut(),
+            0,
+        );
+        let origin_tb = if v_idx >= 0 {
+            let vst = *(*a.format).streams.add(v_idx as usize);
+            if (*vst).start_time != AV_NOPTS_VALUE
+                && (*vst).start_time > 0
+                && (*vst).time_base.num > 0
+                && (*vst).time_base.den > 0
+            {
+                av_rescale_q((*vst).start_time, (*vst).time_base, tb)
+            } else {
+                0
+            }
+        } else if (*st).start_time != AV_NOPTS_VALUE && (*st).start_time > 0 {
+            (*st).start_time
+        } else {
+            0
+        };
+        for i in 0..(*a.format).nb_streams {
+            if i as i32 != stream {
+                let other = *(*a.format).streams.add(i as usize);
+                (*other).discard = AVDiscard::AVDISCARD_ALL;
+            }
+        }
         a.codec = avcodec_alloc_context3(codec);
         a.frame = av_frame_alloc();
         a.packet = av_packet_alloc();
@@ -180,13 +210,14 @@ pub(crate) fn decode(
                     null_mut(),
                 ))?;
                 check(swr_init(a.swr))?;
-                let first = if f.best_effort_timestamp == AV_NOPTS_VALUE {
-                    0
+                let raw_first = if f.best_effort_timestamp == AV_NOPTS_VALUE {
+                    origin_tb
                 } else {
                     f.best_effort_timestamp
                 };
+                let rel_first = raw_first.saturating_sub(origin_tb);
                 let offset = av_rescale_q(
-                    first,
+                    rel_first,
                     tb,
                     AVRational {
                         num: 1,
@@ -206,7 +237,7 @@ pub(crate) fn decode(
                 }
                 trim = (-offset).max(0) as usize;
                 expected = av_rescale_q(
-                    first,
+                    raw_first,
                     tb,
                     AVRational {
                         num: 1,

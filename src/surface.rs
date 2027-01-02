@@ -1,5 +1,5 @@
 //! macOS-only zero-copy handoff from a decoded VideoToolbox surface to wgpu.
-//! Only NV12 video-range IOSurfaces are accepted. No CPU base-address lock.
+//! Only NV12 IOSurfaces (video-range `420v` or full-range `420f`) are accepted. No CPU base-address lock.
 use crate::gpu::Gpu;
 use anyhow::{Context, Result, ensure};
 use foreign_types::{ForeignType, ForeignTypeRef};
@@ -58,11 +58,12 @@ impl PixelBuffer {
     pub(crate) unsafe fn retain(raw: Ptr) -> Result<Self> {
         ensure!(!raw.is_null(), "Missing VideoToolbox buffer");
         unsafe {
+            let fmt = CVPixelBufferGetPixelFormatType(raw);
             ensure!(
-                CVPixelBufferGetPixelFormatType(raw) == u32::from_be_bytes(*b"420v")
+                (fmt == u32::from_be_bytes(*b"420v") || fmt == u32::from_be_bytes(*b"420f"))
                     && CVPixelBufferGetPlaneCount(raw) == 2
                     && !CVPixelBufferGetIOSurface(raw).is_null(),
-                "Expected IOSurface-backed video-range NV12"
+                "Expected IOSurface-backed 8-bit NV12"
             );
             Ok(Self(Owned(CFRetain(raw))))
         }
@@ -114,7 +115,7 @@ impl NativeInput {
     }
 
     fn plane(&self, gpu: &Gpu, image: &PixelBuffer, i: usize) -> Result<(Owned, TextureView)> {
-        let [w, h] = gpu.source_size().map(|n| n >> i);
+        let [w, h] = gpu.coded_size().map(|n| n >> i);
         let (format, native) = if i == 0 {
             (TextureFormat::R8Unorm, MTLPixelFormat::R8Unorm)
         } else {

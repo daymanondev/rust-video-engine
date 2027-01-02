@@ -36,6 +36,7 @@ impl McpClient {
         })
     }
 
+    #[allow(dead_code)]
     pub fn notify(&mut self, method: &str) -> Result<()> {
         let msg = json!({ "jsonrpc": "2.0", "method": method });
         writeln!(self.stdin, "{}", serde_json::to_string(&msg)?)?;

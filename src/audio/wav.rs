@@ -185,6 +185,9 @@ mod tests {
             rate: [30, 1],
             width: 2,
             height: 2,
+            rotation: 0,
+            full_range: false,
+            matrix: crate::decode::ColorMatrix::Bt709,
         };
         let gain = [0.7, 0.6];
         let (expected, actual) = (path("expected.wav"), path("actual.wav"));

@@ -487,7 +487,7 @@ impl Batch {
             Some(l) => l,
             None if !is_audio => {
                 let info = Decoder::open(&resolved)?.info();
-                info.frames
+                crate::timeline::media_frames_at_rate(info, self.draft.rate)
                     .checked_sub(source_frame)
                     .filter(|&l| l > 0)
                     .context("Source offset exceeds video length")?

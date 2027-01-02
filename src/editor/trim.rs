@@ -86,7 +86,10 @@ impl Trim {
                 } else if clip.audio_only {
                     timeline_frames.min(clip.at.saturating_add(u32::MAX - clip.source))
                 } else {
-                    let frames = Decoder::open(&clip.path)?.info().frames;
+                    let frames = rust_video_engine::timeline::media_frames_at_rate(
+                        Decoder::open(&clip.path)?.info(),
+                        project.rate,
+                    );
                     clip.at.saturating_add(frames.saturating_sub(clip.source))
                 };
                 (clip.end(), clip.at + 1, next.min(limit.max(clip.end())))

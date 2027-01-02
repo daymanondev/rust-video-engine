@@ -2,15 +2,111 @@
 use super::{Project, video::Compositor};
 use crate::{
     audio::{EXPORT_RATE, timeline::TimelineMix},
+    decode::{Decoder, VideoCodec},
     gpu,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::File,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    thread,
+    time::Duration,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportMode {
+    StreamCopy,
+    Render,
+}
+
+impl ExportMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StreamCopy => "streamcopy",
+            Self::Render => "render",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportReport {
+    pub mode: ExportMode,
+    pub frames: u32,
+}
+
+struct StreamCopySource {
+    path: PathBuf,
+    codec: VideoCodec,
+}
+
+fn streamcopy_source(project: &Project) -> Option<StreamCopySource> {
+    if !project.captions.is_empty() && !project.hide_captions {
+        return None;
+    }
+    let info = project.info();
+    if info.frames == 0 {
+        return None;
+    }
+    let mut video_clip = None;
+    for c in project.tracks.iter().flatten() {
+        if c.audio_only {
+            continue;
+        }
+        if video_clip.is_some() {
+            return None;
+        }
+        video_clip = Some(c);
+    }
+    let clip = video_clip?;
+    let full_rect = clip
+        .rect
+        .iter()
+        .zip([0.0f32, 0.0, 1.0, 1.0])
+        .all(|(a, b)| (a - b).abs() <= 1e-6);
+    if clip.at != 0
+        || clip.source != 0
+        || clip.length != info.frames
+        || clip.turn != 0
+        || (clip.opacity - 1.0).abs() > 1e-6
+        || !full_rect
+    {
+        return None;
+    }
+    let is_bmff = clip.path.extension().is_some_and(|e| {
+        e.eq_ignore_ascii_case("mp4")
+            || e.eq_ignore_ascii_case("mov")
+            || e.eq_ignore_ascii_case("m4v")
+    });
+    if !is_bmff {
+        return None;
+    }
+    let probe = Decoder::probe_streamcopy(&clip.path).ok()?;
+    let same_rate = i64::from(probe.info.rate[0]) * i64::from(project.rate[1])
+        == i64::from(project.rate[0]) * i64::from(probe.info.rate[1]);
+    if !matches!(probe.codec, VideoCodec::H264 | VideoCodec::Hevc)
+        || !probe.zero_start
+        || !probe.has_extradata
+        || probe.info.size(0) != project.size
+        || !same_rate
+        || probe.info.frames != clip.length
+    {
+        return None;
+    }
+    Some(StreamCopySource {
+        path: clip.path.clone(),
+        codec: probe.codec,
+    })
+}
+
+pub fn export_mode(project: &Project) -> ExportMode {
+    if streamcopy_source(project).is_some() {
+        ExportMode::StreamCopy
+    } else {
+        ExportMode::Render
+    }
+}
 
 fn encoder() -> Command {
     // Finder launches apps without the Homebrew directories on PATH.
@@ -30,8 +126,18 @@ fn encoder() -> Command {
 pub fn export(
     project: &Project,
     path: &Path,
-    mut progress: impl FnMut(u32) -> Result<()>,
+    progress: impl FnMut(u32) -> Result<()>,
 ) -> Result<()> {
+    export_with_report(project, path, progress).map(|_| ())
+}
+
+/// Export the current edit and return whether lossless video streamcopy or the
+/// full GPU compositor render path was used.
+pub fn export_with_report(
+    project: &Project,
+    path: &Path,
+    mut progress: impl FnMut(u32) -> Result<()>,
+) -> Result<ExportReport> {
     ensure!(
         path.extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("mp4")),
@@ -52,6 +158,65 @@ pub fn export(
     progress(0)?;
     TimelineMix::open(project, EXPORT_RATE)?.export(&audio)?;
     progress(0)?;
+
+    if let Some(source) = streamcopy_source(project) {
+        let mut cmd = encoder();
+        cmd.args(["-nostdin", "-v", "error", "-xerror", "-y", "-i"])
+            .arg(&source.path)
+            .arg("-i")
+            .arg(&audio)
+            .args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"]);
+        if source.codec == VideoCodec::Hevc {
+            cmd.args(["-tag:v", "hvc1"]);
+        }
+        let mut child = cmd
+            .args([
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+            ])
+            .arg(movie.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(File::create(&errors)?)
+            .spawn()
+            .context("Cannot start FFmpeg. Install ffmpeg with AAC support")?;
+        let status = loop {
+            if let Err(err) = progress(0) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        if !status.success() {
+            let mut message = String::new();
+            File::open(errors)?
+                .take(2048)
+                .read_to_string(&mut message)?;
+            if !message.trim().is_empty() {
+                bail!("FFmpeg failed: {}", message.trim());
+            }
+            bail!("FFmpeg exited with {status}");
+        }
+        progress(info.frames)?;
+        movie
+            .persist_noclobber(path)
+            .context("Cannot save MP4 to a new file")?;
+        return Ok(ExportReport {
+            mode: ExportMode::StreamCopy,
+            frames: info.frames,
+        });
+    }
+
     let gpu = gpu::Gpu::new(&gpu::instance(), info, None)?;
     let target = gpu.target_size(project.size);
     let view = target.create_view(&Default::default());
@@ -144,7 +309,10 @@ pub fn export(
     movie
         .persist_noclobber(path)
         .context("Cannot save MP4 to a new file")?;
-    Ok(())
+    Ok(ExportReport {
+        mode: ExportMode::Render,
+        frames: info.frames,
+    })
 }
 
 #[cfg(test)]

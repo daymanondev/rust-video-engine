@@ -141,6 +141,9 @@ mod tests {
             height: 160,
             frames: 30,
             rate: [30, 1],
+            rotation: 0,
+            full_range: false,
+            matrix: crate::decode::ColorMatrix::Bt709,
         };
         let gpu = crate::gpu::Gpu::new(&crate::gpu::instance(), info, None)?;
         let ui = Controls::new(&gpu.device, gpu.format);
