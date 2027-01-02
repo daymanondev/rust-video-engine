@@ -153,6 +153,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     gain: 1.,
                     muted: false,
                     audio_only,
+                    envelope: Vec::new(),
                 },
             )?;
             if audio_only {
@@ -161,6 +162,31 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         ("detach", [track, frame]) => {
             p.detach_audio_checked(lane(track)?, frame.parse()?)?;
+        }
+        ("duck", [track, frame]) => {
+            let count = p.duck_clip(
+                lane(track)?,
+                frame.parse()?,
+                rust_video_engine::audio::duck::DEFAULT_REDUCTION_DB,
+            )?;
+            println!("Ducked clip with {count} envelope point(s)");
+        }
+        ("duck", [track, frame, db]) => {
+            let count = p.duck_clip(lane(track)?, frame.parse()?, db.parse()?)?;
+            println!("Ducked clip with {count} envelope point(s)");
+        }
+        ("unduck", [track, frame]) => {
+            p.edit(lane(track)?, frame.parse()?, Edit::ClearEnvelope)?;
+        }
+        ("envelope", [track, frame, at, gain]) => {
+            p.edit(
+                lane(track)?,
+                frame.parse()?,
+                Edit::SetEnvelopePoint {
+                    at: at.parse()?,
+                    gain: gain.parse()?,
+                },
+            )?;
         }
         (action, [track, frame, params @ ..]) => {
             let edit = match (action, params) {
@@ -187,7 +213,7 @@ pub fn run(args: &[String]) -> Result<()> {
             p.edit(lane(track)?, frame.parse()?, edit)?;
         }
         _ => bail!(
-            "Expected new, demo, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, levels, srt-import, srt-export, caption-add, caption-edit, caption-retime, caption-remove, captions, recover, relink, proxy, clear-proxies, frame, poster, wav, mp4, show, scrub or bench"
+            "Expected new, demo, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, duck, unduck, envelope, levels, srt-import, srt-export, caption-add, caption-edit, caption-retime, caption-remove, captions, recover, relink, proxy, clear-proxies, frame, poster, wav, mp4, show, scrub or bench"
         ),
     }
     p.save(path, true)

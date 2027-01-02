@@ -46,6 +46,16 @@ fn resolve_clip_path(base_dir: &Path, raw: &Path) -> Result<PathBuf> {
 }
 
 pub const MAX_TRACKS: usize = 16;
+pub const MAX_ENVELOPE_POINTS: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GainPoint {
+    /// Frame index in the clip's source media timeline.
+    pub source: u32,
+    /// Linear gain multiplier in 0.0..=1.0 applied on top of `Clip::gain`.
+    pub gain: f32,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +74,8 @@ pub struct Clip {
     #[serde(default)]
     pub turn: u8,
     pub audio_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub envelope: Vec<GainPoint>,
 }
 
 impl Clip {
@@ -75,6 +87,32 @@ impl Clip {
     }
     pub fn source_frame(&self, frame: u32) -> u32 {
         self.source + (frame - self.at)
+    }
+    pub fn is_ducked(&self) -> bool {
+        !self.envelope.is_empty()
+    }
+    pub fn envelope_at_source(&self, source_frame: f64) -> f32 {
+        if self.envelope.is_empty() {
+            return 1.0;
+        }
+        if source_frame <= f64::from(self.envelope[0].source) {
+            return self.envelope[0].gain;
+        }
+        let last = *self.envelope.last().unwrap();
+        if source_frame >= f64::from(last.source) {
+            return last.gain;
+        }
+        let hi = self
+            .envelope
+            .partition_point(|p| f64::from(p.source) <= source_frame);
+        let a = self.envelope[hi - 1];
+        let b = self.envelope[hi];
+        let t = (source_frame - f64::from(a.source)) / f64::from(b.source - a.source);
+        (f64::from(a.gain) + (f64::from(b.gain) - f64::from(a.gain)) * t).clamp(0.0, 1.0) as f32
+    }
+    pub fn envelope_at_frame(&self, frame: u32) -> f32 {
+        let clamped = frame.clamp(self.at, self.end());
+        self.envelope_at_source(f64::from(self.source.saturating_add(clamped - self.at)))
     }
 }
 
@@ -113,6 +151,18 @@ pub enum Edit {
     },
     /// Rotate a video clip 90 degrees clockwise.
     Rotate,
+    /// Remove any gain envelope from the selected clip.
+    ClearEnvelope,
+    /// Set or insert a gain envelope keypoint at a timeline frame.
+    SetEnvelopePoint {
+        at: u32,
+        gain: f32,
+    },
+    /// Nudge the gain envelope keypoint at a timeline frame by delta.
+    NudgeEnvelopePoint {
+        at: u32,
+        delta: f32,
+    },
 }
 
 impl Project {
@@ -151,6 +201,7 @@ impl Project {
             turn: 0,
             muted: false,
             audio_only: false,
+            envelope: Vec::new(),
         };
         Ok(Self {
             version: 1,
@@ -256,6 +307,14 @@ impl Project {
                         && (0.0..=1.).contains(&c.gain)
                         && (0.0..=1.).contains(&c.opacity),
                     "Invalid placement, rotation or levels"
+                );
+                ensure!(
+                    c.envelope.len() <= MAX_ENVELOPE_POINTS
+                        && c.envelope
+                            .iter()
+                            .all(|pt| pt.gain.is_finite() && (0.0..=1.0).contains(&pt.gain))
+                        && c.envelope.windows(2).all(|w| w[0].source < w[1].source),
+                    "Invalid gain envelope"
                 );
             }
         }
@@ -496,6 +555,7 @@ impl Project {
                 tracks: vec![vec![Clip {
                     muted: false,
                     gain: 1.,
+                    envelope: Vec::new(),
                     ..clip.clone()
                 }]],
                 captions: Vec::new(),
@@ -592,6 +652,33 @@ impl Project {
         })
     }
 
+    pub fn can_duck(&self, lane: usize, frame: u32) -> bool {
+        let Some(clip) = self.active(lane, frame) else {
+            return false;
+        };
+        if !clip.envelope.is_empty() {
+            return true;
+        }
+        if clip.gain <= 0.0 {
+            return false;
+        }
+        let has_other_audio = self.tracks.iter().enumerate().any(|(l, track)| {
+            l != lane
+                && track
+                    .iter()
+                    .any(|o| !o.muted && o.gain > 0.0 && o.end() > clip.at && o.at < clip.end())
+        });
+        let has_caption = self
+            .captions
+            .iter()
+            .any(|cap| cap.end() > clip.at && cap.at < clip.end());
+        has_other_audio || has_caption
+    }
+
+    pub fn duck_clip(&mut self, lane: usize, frame: u32, reduction_db: f32) -> Result<usize> {
+        crate::audio::duck::duck_project_clip(self, lane, frame, reduction_db)
+    }
+
     /// Move a video clip's audio to an audio-only lane and silence the source clip.
     pub fn detach_audio(&mut self, lane: usize, frame: u32) -> Result<usize> {
         let mut draft = self.clone();
@@ -619,10 +706,12 @@ impl Project {
             rect: [0., 0., 1., 1.],
             turn: 0,
             audio_only: true,
+            envelope: clip.envelope,
         };
         let video = &mut draft.tracks[lane][index];
         video.gain = 0.;
         video.muted = false;
+        video.envelope.clear();
         draft.insert(dest, audio_clip)?;
         draft.validate()?;
         *self = draft;
@@ -645,6 +734,7 @@ impl Project {
             tracks: vec![vec![Clip {
                 muted: false,
                 gain: 1.,
+                envelope: Vec::new(),
                 ..detached.clone()
             }]],
             captions: Vec::new(),
@@ -700,6 +790,65 @@ impl Project {
                 c.turn = (c.turn + 1) % 4;
                 track.insert(i, c);
             }
+            Edit::ClearEnvelope => {
+                ensure!(!c.envelope.is_empty(), "Clip has no gain envelope");
+                c.envelope.clear();
+                track.insert(i, c);
+            }
+            Edit::SetEnvelopePoint { at, gain } => {
+                ensure!(
+                    (c.at..=c.end()).contains(&at),
+                    "Envelope point outside clip"
+                );
+                ensure!(
+                    gain.is_finite() && (0.0..=1.0).contains(&gain),
+                    "Invalid envelope gain"
+                );
+                let source = c
+                    .source
+                    .checked_add(at - c.at)
+                    .context("Invalid source frame")?;
+                let gain = (gain * 10_000.0).round() / 10_000.0;
+                match c.envelope.binary_search_by_key(&source, |p| p.source) {
+                    Ok(idx) => c.envelope[idx].gain = gain,
+                    Err(idx) => c.envelope.insert(idx, GainPoint { source, gain }),
+                }
+                track.insert(i, c);
+            }
+            Edit::NudgeEnvelopePoint { at, delta } => {
+                ensure!(
+                    (c.at..=c.end()).contains(&at) && delta.is_finite(),
+                    "Envelope point outside clip"
+                );
+                let source = c
+                    .source
+                    .checked_add(at - c.at)
+                    .context("Invalid source frame")?;
+                let current = c.envelope_at_source(f64::from(source));
+                let next = ((current + delta).clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0;
+                if c.envelope.is_empty() {
+                    let end_src = c.source.saturating_add(c.length);
+                    if source > c.source {
+                        c.envelope.push(GainPoint {
+                            source: c.source,
+                            gain: 1.0,
+                        });
+                    }
+                    c.envelope.push(GainPoint { source, gain: next });
+                    if source < end_src {
+                        c.envelope.push(GainPoint {
+                            source: end_src,
+                            gain: 1.0,
+                        });
+                    }
+                } else {
+                    match c.envelope.binary_search_by_key(&source, |p| p.source) {
+                        Ok(idx) => c.envelope[idx].gain = next,
+                        Err(idx) => c.envelope.insert(idx, GainPoint { source, gain: next }),
+                    }
+                }
+                track.insert(i, c);
+            }
             Edit::Split => {
                 ensure!(frame > c.at, "Split inside a clip");
                 let mut right = c.clone();
@@ -721,7 +870,8 @@ impl Project {
                         && c.opacity == right.opacity
                         && c.gain == right.gain
                         && c.muted == right.muted
-                        && c.audio_only == right.audio_only,
+                        && c.audio_only == right.audio_only
+                        && c.envelope == right.envelope,
                     "Join requires adjacent pieces of the same source with matching levels and placement"
                 );
                 c.length += right.length;
@@ -906,6 +1056,7 @@ mod tests {
                 turn: 0,
                 muted: false,
                 audio_only: false,
+                envelope: Vec::new(),
             }]],
             captions: Vec::new(),
             hide_captions: false,
@@ -1224,6 +1375,79 @@ mod tests {
         // Captions past end of video remain valid after clip trimming.
         p.captions[0].at = 100;
         p.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn envelope_is_backward_compatible_validated_and_preserved_on_detach_and_join() -> Result<()> {
+        let base = project();
+        let json = serde_json::to_value(&base)?;
+        assert!(json["tracks"][0][0].get("envelope").is_none());
+
+        let legacy: Project = serde_json::from_str(
+            r#"{
+            "version":1,"size":[640,360],"rate":[30,1],
+            "tracks":[[{"path":"a.mp4","at":10,"source":7,"length":20,
+                "gain":1.0,"opacity":1.0,"rect":[0,0,1,1],"audio_only":false}]]
+        }"#,
+        )?;
+        assert_eq!(legacy, base);
+
+        let mut p = base.clone();
+        assert!(!p.can_duck(0, 10));
+        // Nudge on unducked clip creates endpoint anchors at 1.0 around the edited point.
+        p.edit(
+            0,
+            15,
+            Edit::NudgeEnvelopePoint {
+                at: 15,
+                delta: -0.25,
+            },
+        )?;
+        assert_eq!(
+            p.tracks[0][0].envelope,
+            vec![
+                GainPoint {
+                    source: 7,
+                    gain: 1.0
+                },
+                GainPoint {
+                    source: 12,
+                    gain: 0.75
+                },
+                GainPoint {
+                    source: 27,
+                    gain: 1.0
+                },
+            ]
+        );
+        assert!((p.tracks[0][0].envelope_at_frame(15) - 0.75).abs() < 1e-4);
+        assert!((p.tracks[0][0].envelope_at_frame(12) - 0.9).abs() < 1e-4);
+        assert!(p.can_duck(0, 15));
+
+        // Invalid unordered or out-of-range envelopes are rejected.
+        let mut bad = p.clone();
+        bad.tracks[0][0].envelope[1].source = 7;
+        assert!(bad.validate().is_err());
+        let mut bad_gain = p.clone();
+        bad_gain.tracks[0][0].envelope[1].gain = 1.5;
+        assert!(bad_gain.validate().is_err());
+
+        // Split preserves envelope on both pieces; mismatched edit blocks Join until cleared.
+        let ducked = p.clone();
+        p.edit(0, 20, Edit::Split)?;
+        assert_eq!(p.tracks[0][0].envelope, p.tracks[0][1].envelope);
+        p.edit(0, 22, Edit::SetEnvelopePoint { at: 22, gain: 0.4 })?;
+        assert!(p.edit(0, 10, Edit::Join).is_err());
+        p.edit(0, 22, Edit::ClearEnvelope)?;
+        assert!(p.edit(0, 10, Edit::Join).is_err());
+
+        // Detach audio transfers the envelope to the detached audio lane and clears source.
+        let mut detached = ducked.clone();
+        let expected_env = detached.tracks[0][0].envelope.clone();
+        let dest = detached.detach_audio(0, 15)?;
+        assert!(detached.tracks[0][0].envelope.is_empty());
+        assert_eq!(detached.tracks[dest][0].envelope, expected_env);
         Ok(())
     }
 }

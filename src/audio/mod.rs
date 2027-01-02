@@ -138,6 +138,7 @@ mod tests {
         Ok(())
     }
 }
+pub mod duck;
 pub mod output;
 pub mod timeline;
 pub mod waveform;

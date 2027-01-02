@@ -32,8 +32,10 @@ fn compact(mut intervals: Vec<(usize, usize)>) -> Vec<Span> {
 struct Voice {
     at: usize,
     end: usize,
+    first: usize,
     offset: usize,
     gain: f32,
+    envelope: Vec<(usize, f32)>,
     samples: Arc<Vec<Stereo>>,
 }
 
@@ -140,11 +142,24 @@ impl TimelineMix {
                 "Audio-only clip has no samples at its source position"
             );
             if offset < data.len() {
+                let mut envelope: Vec<(usize, f32)> = Vec::with_capacity(c.envelope.len());
+                for pt in &c.envelope {
+                    let s = sample(pt.source);
+                    if let Some(last) = envelope.last_mut()
+                        && last.0 == s
+                    {
+                        last.1 = pt.gain;
+                    } else {
+                        envelope.push((s, pt.gain));
+                    }
+                }
                 voices.push(Voice {
                     at,
                     end,
+                    first,
                     offset,
                     gain: c.gain,
+                    envelope,
                     samples: data.clone(),
                 });
             }
@@ -179,9 +194,57 @@ impl TimelineMix {
                 continue;
             }
             active += 1;
-            for (dst, src) in buffer[from - start..end - start].iter_mut().zip(data) {
-                dst[0] += src[0] * v.gain;
-                dst[1] += src[1] * v.gain;
+            let out_slice = &mut buffer[from - start..end - start];
+            if v.envelope.is_empty() {
+                for (dst, src) in out_slice.iter_mut().zip(data) {
+                    dst[0] += src[0] * v.gain;
+                    dst[1] += src[1] * v.gain;
+                }
+            } else {
+                let len = out_slice.len().min(data.len());
+                let base_src = v.first + (from - v.at);
+                let env = &v.envelope;
+                let mut k = 0usize;
+                // Leading flat segment before first keypoint.
+                if base_src < env[0].0 {
+                    let stop = (env[0].0 - base_src).min(len);
+                    let g = v.gain * env[0].1;
+                    for i in k..stop {
+                        out_slice[i][0] += data[i][0] * g;
+                        out_slice[i][1] += data[i][1] * g;
+                    }
+                    k = stop;
+                }
+                // Interior piecewise-linear ramp segments.
+                if k < len && env.len() >= 2 {
+                    let mut seg = env.partition_point(|&(s, _)| s <= base_src + k);
+                    seg = seg.saturating_sub(1);
+                    while k < len && seg + 1 < env.len() {
+                        let (s0, g0) = env[seg];
+                        let (s1, g1) = env[seg + 1];
+                        let stop = s1.saturating_sub(base_src).min(len);
+                        let span = (s1 - s0) as f64;
+                        let dg = f64::from(g1) - f64::from(g0);
+                        for i in k..stop {
+                            let src_pos = base_src + i;
+                            let t = (src_pos - s0) as f64 / span;
+                            let mult = (f64::from(g0) + dg * t) as f32;
+                            let g = v.gain * mult;
+                            out_slice[i][0] += data[i][0] * g;
+                            out_slice[i][1] += data[i][1] * g;
+                        }
+                        k = stop;
+                        seg += 1;
+                    }
+                }
+                // Trailing flat segment at/after last keypoint.
+                if k < len {
+                    let g = v.gain * env.last().unwrap().1;
+                    for i in k..len {
+                        out_slice[i][0] += data[i][0] * g;
+                        out_slice[i][1] += data[i][1] * g;
+                    }
+                }
             }
         }
         for x in buffer.as_flattened_mut() {
@@ -232,8 +295,10 @@ mod tests {
         let voice = |at, end, value| Voice {
             at,
             end,
+            first: 0,
             offset: 0,
             gain: 1.,
+            envelope: vec![],
             samples: Arc::new(vec![[value; 2]; 8]),
         };
         let mix = TimelineMix {
@@ -262,6 +327,86 @@ mod tests {
         a.render(119000, &mut left);
         b.render(119000, &mut right);
         assert_eq!(left, right);
+        Ok(())
+    }
+
+    #[test]
+    fn gain_envelope_interpolates_identically_across_chunk_sizes_and_prevents_clipping() {
+        let samples: Vec<Stereo> = (0..120).map(|_| [0.8, -0.8]).collect();
+        let voice = Voice {
+            at: 10,
+            end: 110,
+            first: 20,
+            offset: 0,
+            gain: 1.0,
+            envelope: vec![(30, 1.0), (50, 0.25), (80, 0.25), (100, 1.0)],
+            samples: Arc::new(samples),
+        };
+        let mix = TimelineMix {
+            voices: vec![voice],
+            frames: 120,
+            rate: 48_000,
+        };
+        let mut full = vec![0.0f32; 120 * 2];
+        mix.render(0, &mut full);
+
+        // Render in odd chunk sizes and verify bit-for-bit equality.
+        let mut chunked = vec![0.0f32; 120 * 2];
+        let mut pos = 0usize;
+        for step in [1, 7, 13, 3, 29, 67] {
+            let end = (pos + step).min(120);
+            mix.render(pos, &mut chunked[pos * 2..end * 2]);
+            pos = end;
+        }
+        assert_eq!(pos, 120);
+        assert_eq!(full, chunked);
+
+        // Before clip -> silence; before first anchor -> 1.0; mid-ramp (src 40) -> 0.625; ducked (src 65) -> 0.25; tail -> 1.0.
+        assert_eq!(full[9 * 2], 0.0);
+        assert!((full[15 * 2] - 0.8).abs() < 1e-6);
+        assert!((full[30 * 2] - 0.8 * 0.625).abs() < 1e-5);
+        assert!((full[55 * 2] - 0.8 * 0.25).abs() < 1e-6);
+        assert!((full[105 * 2] - 0.8).abs() < 1e-6);
+        assert!((full[105 * 2 + 1] + 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    #[ignore = "Requires VIDEO_SAMPLE"]
+    fn split_and_join_preserve_ducked_samples_on_fractional_frame_rate() -> Result<()> {
+        let path = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let mut p = Project::demo(Path::new(&path), 1, 180, false)?;
+        p.rate = [30000, 1001];
+        p.tracks[0][0].envelope = vec![
+            crate::timeline::GainPoint {
+                source: 20,
+                gain: 1.0,
+            },
+            crate::timeline::GainPoint {
+                source: 30,
+                gain: 0.3162,
+            },
+            crate::timeline::GainPoint {
+                source: 90,
+                gain: 0.3162,
+            },
+            crate::timeline::GainPoint {
+                source: 110,
+                gain: 1.0,
+            },
+        ];
+        let a = TimelineMix::open(&p, 48_000)?;
+        p.edit(0, 60, crate::timeline::Edit::Split)?;
+        let b = TimelineMix::open(&p, 48_000)?;
+        let mut left = [0.0f32; 8192];
+        let mut right = left;
+        a.render(92_000, &mut left);
+        b.render(92_000, &mut right);
+        assert_eq!(left, right);
+        p.edit(0, 0, crate::timeline::Edit::Join)?;
+        let c = TimelineMix::open(&p, 48_000)?;
+        let mut rejoined = left;
+        c.render(92_000, &mut rejoined);
+        assert_eq!(left, rejoined);
         Ok(())
     }
 }

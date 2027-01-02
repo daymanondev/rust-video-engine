@@ -20,6 +20,7 @@ pub(super) enum Change {
     Grid,
     Add(Clip),
     DetachAudio,
+    Duck { reduction_db: f32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +107,9 @@ impl History {
             Change::DetachAudio => {
                 let dest = draft.detach_audio_checked(before.lane, before.frame)?;
                 after.lane = dest;
+            }
+            Change::Duck { reduction_db } => {
+                draft.duck_clip(before.lane, before.frame, reduction_db)?;
             }
         }
         Ok(self.record(project, before, after, draft))

@@ -30,7 +30,9 @@ const ROTATE_X: f32 = 62.;
 const ROTATE_W: f32 = 92.;
 const DETACH_X: f32 = 160.;
 const DETACH_W: f32 = 104.;
-const SLIDERS_LEFT: f32 = 276.;
+const DUCK_X: f32 = 270.;
+const DUCK_W: f32 = 68.;
+const SLIDERS_LEFT: f32 = 348.;
 const SLIDER_GAP: f32 = 16.;
 const VOL_LABEL_W: f32 = 80.;
 const OP_LABEL_W: f32 = 94.;
@@ -52,6 +54,7 @@ pub(super) enum SliderKind {
 pub(super) enum InspectorHit {
     Rotate,
     DetachAudio,
+    Duck,
     Slider(SliderKind),
 }
 
@@ -98,6 +101,9 @@ pub(super) fn inspector_at(
         }
         if (DETACH_X..DETACH_X + DETACH_W).contains(&x) && p.can_detach_audio(lane, frame) {
             return Some(InspectorHit::DetachAudio);
+        }
+        if (DUCK_X..DUCK_X + DUCK_W).contains(&x) && p.can_duck(lane, frame) {
+            return Some(InspectorHit::Duck);
         }
     }
     let (_, v_left, v_right) = slider_track(width, SliderKind::Volume);
@@ -492,6 +498,27 @@ impl Panel {
             "Detach Audio",
             if detach_enabled { white } else { 0x6f7c91 },
         );
+        let ducked = active.is_some_and(|c| c.is_ducked());
+        let duck_enabled = p.can_duck(lane, frame);
+        c.rect(
+            DUCK_X,
+            top + INSPECTOR_BTN_Y,
+            DUCK_W,
+            INSPECTOR_BTN_H,
+            if !duck_enabled {
+                0x1b222d
+            } else if ducked {
+                0x276456
+            } else {
+                0x293241
+            },
+        );
+        c.centered(
+            Hint,
+            [DUCK_X + DUCK_W / 2., top + INSPECTOR_MID_Y],
+            if ducked { "Ducked" } else { "Duck" },
+            if duck_enabled { white } else { 0x6f7c91 },
+        );
         for (kind, enabled, value, label, fill_color, thumb_color) in [
             (
                 SliderKind::Volume,
@@ -715,7 +742,8 @@ impl Panel {
                             let s1 = ((src1 * samples_per_frame).ceil().max(0.) as usize)
                                 .max(s0.saturating_add(1));
                             let peak = wf.peak_in_range(s0, s1);
-                            let amp = (peak * clip.gain).clamp(0., 1.).sqrt();
+                            let env = clip.envelope_at_source(0.5 * (src0 + src1));
+                            let amp = (peak * clip.gain * env).clamp(0., 1.).sqrt();
                             if amp > 0.01 {
                                 let bar_h = (amp * max_h).clamp(1., max_h);
                                 c.rect_alpha(
@@ -725,6 +753,19 @@ impl Panel {
                                     bar_h,
                                     bar_color,
                                     bar_alpha,
+                                );
+                            }
+                            if clip.is_ducked() {
+                                let curve_span = (max_h - 1.5).max(1.);
+                                let curve_y = (trough_bot - 1.5 - env.clamp(0., 1.) * curve_span)
+                                    .clamp(trough_top, trough_bot - 1.5);
+                                c.rect_alpha(
+                                    x0,
+                                    curve_y,
+                                    x1 - x0,
+                                    1.5,
+                                    if clip.muted { 0x8995a6 } else { gold },
+                                    if compact { 0.55 } else { 0.92 },
                                 );
                             }
                         }
@@ -783,11 +824,19 @@ impl Panel {
                 } else {
                     format!("In {}  {}deg", clip.source, u16::from(clip.turn) * 90)
                 };
-                let volume = format!(
-                    "{} {:.1}%",
-                    if clip.muted { "Muted" } else { "Volume" },
-                    clip.gain * 100.
-                );
+                let volume = if clip.is_ducked() {
+                    format!(
+                        "{} {:.1}%  Duck",
+                        if clip.muted { "Muted" } else { "Volume" },
+                        clip.gain * 100.
+                    )
+                } else {
+                    format!(
+                        "{} {:.1}%",
+                        if clip.muted { "Muted" } else { "Volume" },
+                        clip.gain * 100.
+                    )
+                };
                 let opacity = format!("Opacity {:.1}%", clip.opacity * 100.);
                 let volume_x = start + 82_f32.max(c.font.width(Body, &source) + 14.);
                 let opacity_x = volume_x + 132_f32.max(c.font.width(Body, &volume) + 14.);
@@ -796,9 +845,10 @@ impl Panel {
                     c.text(Body, volume_x, text_mid, &volume, white, text_end);
                     c.text(Body, opacity_x, text_mid, &opacity, white, text_end);
                 } else {
+                    let duck_suffix = if clip.is_ducked() { "  Duck" } else { "" };
                     let short = if clip.turn == 0 {
                         format!(
-                            "In {}   {}{:.1}%   Vis {:.1}%",
+                            "In {}   {}{:.1}%   Vis {:.1}%{duck_suffix}",
                             clip.source,
                             if clip.muted { "Muted " } else { "Vol " },
                             clip.gain * 100.,
@@ -806,7 +856,7 @@ impl Panel {
                         )
                     } else {
                         format!(
-                            "In {} {}deg   {}{:.1}%   Vis {:.1}%",
+                            "In {} {}deg   {}{:.1}%   Vis {:.1}%{duck_suffix}",
                             clip.source,
                             u16::from(clip.turn) * 90,
                             if clip.muted { "Muted " } else { "Vol " },
@@ -1319,7 +1369,7 @@ mod tests {
             );
             assert_eq!(slider_value(w, SliderKind::Opacity, o_right + 20.), 1.);
 
-            // Active video clip enables all four inspector controls.
+            // Active video clip enables all inspector controls (including Duck when another audio track overlaps).
             assert_eq!(
                 inspector_at(ROTATE_X + 10., 47., w, &p, 0, 15),
                 Some(InspectorHit::Rotate)
@@ -1327,6 +1377,10 @@ mod tests {
             assert_eq!(
                 inspector_at(DETACH_X + 10., 47., w, &p, 0, 15),
                 Some(InspectorHit::DetachAudio)
+            );
+            assert_eq!(
+                inspector_at(DUCK_X + 10., 47., w, &p, 0, 15),
+                Some(InspectorHit::Duck)
             );
             assert_eq!(
                 inspector_at(v_left + 10., 47., w, &p, 0, 15),
@@ -1337,17 +1391,22 @@ mod tests {
                 Some(InspectorHit::Slider(SliderKind::Opacity))
             );
 
-            // Audio-only clip enables Volume only.
+            // Audio-only clip enables Duck and Volume only.
             assert_eq!(inspector_at(ROTATE_X + 10., 47., w, &p, 1, 15), None);
             assert_eq!(inspector_at(DETACH_X + 10., 47., w, &p, 1, 15), None);
+            assert_eq!(
+                inspector_at(DUCK_X + 10., 47., w, &p, 1, 15),
+                Some(InspectorHit::Duck)
+            );
             assert_eq!(
                 inspector_at(v_left + 10., 47., w, &p, 1, 15),
                 Some(InspectorHit::Slider(SliderKind::Volume))
             );
             assert_eq!(inspector_at(o_left + 10., 47., w, &p, 1, 15), None);
 
-            // Zero-gain video clip disables Detach Audio while keeping Rotate/Volume/Opacity.
+            // Zero-gain video clip disables Detach Audio and Duck while keeping Rotate/Volume/Opacity.
             assert_eq!(inspector_at(DETACH_X + 10., 47., w, &p, 2, 15), None);
+            assert_eq!(inspector_at(DUCK_X + 10., 47., w, &p, 2, 15), None);
             assert_eq!(
                 inspector_at(ROTATE_X + 10., 47., w, &p, 2, 15),
                 Some(InspectorHit::Rotate)
@@ -1355,6 +1414,7 @@ mod tests {
 
             // Empty gap disables all inspector controls.
             assert_eq!(inspector_at(ROTATE_X + 10., 47., w, &p, 0, 0), None);
+            assert_eq!(inspector_at(DUCK_X + 10., 47., w, &p, 0, 0), None);
             assert_eq!(inspector_at(v_left + 10., 47., w, &p, 0, 0), None);
 
             // Render panel and verify inspector bar background + active gold Volume bar pixels.
@@ -1388,6 +1448,105 @@ mod tests {
             let vol_mid = (bar_y * width as usize + ((v_left + v_right) * 0.5) as usize) * 4;
             assert_eq!(&pixels[vol_mid..vol_mid + 3], &[255, 197, 91]);
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Metal and VIDEO_SAMPLE with at least 60 frames"]
+    fn ducked_waveform_renders_attenuated_bars_and_gold_envelope_curve() -> anyhow::Result<()> {
+        use rust_video_engine::{
+            audio::waveform::{RATE, Waveform},
+            timeline::GainPoint,
+        };
+        use std::{collections::HashMap, sync::Arc};
+
+        let path = std::path::PathBuf::from(std::env::var_os("VIDEO_SAMPLE").unwrap());
+        let mut p = Project::demo(&path, 1, 60, false)?;
+        p.tracks[0][0].audio_only = true;
+        p.tracks[0][0].gain = 1.0;
+        let src = p.tracks[0][0].source;
+        p.tracks[0][0].envelope = vec![
+            GainPoint {
+                source: src + 15,
+                gain: 1.0,
+            },
+            GainPoint {
+                source: src + 20,
+                gain: 0.25,
+            },
+            GainPoint {
+                source: src + 40,
+                gain: 0.25,
+            },
+            GainPoint {
+                source: src + 45,
+                gain: 1.0,
+            },
+        ];
+
+        let wf = Arc::new(Waveform::from_stereo(&[[0.9, -0.9]; 96_000], RATE));
+        let mut map = HashMap::new();
+        map.insert(p.tracks[0][0].path.clone(), wf);
+
+        let gpu = gpu::Gpu::new(&gpu::instance(), p.info(), None)?;
+        let panel = Panel::new(&gpu, 1.);
+        let [width, height] = [800u32, 620u32];
+        let target = gpu.target_size([width, height]);
+        panel.draw(
+            &gpu,
+            &target.create_view(&Default::default()),
+            [width as f32, height as f32],
+            &p,
+            Status {
+                scale_override: None,
+                view: View::fit(),
+                frame: 30,
+                lane: 0,
+                playing: false,
+                history: None,
+                snap_enabled: true,
+                captions_open: false,
+                snap_guide: None,
+                move_ghost: None,
+                waveforms: Some(Waveforms::Map(&map)),
+                missing: None,
+                note: super::super::HELP,
+            },
+        );
+        let pixels = gpu.readback(&target)?;
+        let top = height as usize - super::height(1) as usize;
+        // Ducked button renders emerald (0x276456 = 39, 100, 86).
+        let btn = ((top + 42) * width as usize + (DUCK_X + 6.) as usize) * 4;
+        assert_eq!(&pixels[btn..btn + 3], &[39, 100, 86]);
+
+        let scale = View::fit().scale(60, width as f32);
+        let row_y = top + TOOLS as usize;
+        let full_x = scale.x_of(55.0).round() as usize;
+        let duck_x = scale.x_of(35.0).round() as usize;
+        let upper_y = row_y + 18;
+        let px = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * width as usize + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        // Full region stays bright mint-teal near top of trough; ducked region drops well below upper_y.
+        let full_px = px(full_x, upper_y);
+        let duck_px = px(duck_x, upper_y);
+        assert!(
+            full_px[1] > duck_px[1] + 50,
+            "expected ducked upper trough {duck_px:?} darker than unducked {full_px:?}"
+        );
+        // Gold envelope line appears inside the ducked trough column.
+        let mut gold_hits = 0usize;
+        for y in (row_y + 16)..(row_y + 34) {
+            let p = px(duck_x, y);
+            if p[0] > 210 && p[1] > 165 && p[2] < 130 {
+                gold_hits += 1;
+            }
+        }
+        assert!(
+            gold_hits >= 1,
+            "expected gold envelope curve inside ducked column"
+        );
         Ok(())
     }
 }

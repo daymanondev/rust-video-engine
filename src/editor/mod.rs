@@ -36,7 +36,7 @@ use winit::{
 };
 
 const HELP: &str =
-    "R  Rotate 90    |    D  Detach audio    |    Cmd +/-  Zoom    |    N  Toggle snap";
+    "R  Rotate    |    D  Detach    |    K  Duck music    |    C  Captions    |    Cmd +/-  Zoom";
 const MOVE_THRESHOLD_PX: f32 = 3.0;
 const ZOOM_STEP: f64 = 1.4;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(1500);
@@ -1091,6 +1091,34 @@ impl Editor {
         }
         Ok(())
     }
+    fn toggle_duck(&mut self, force_refresh: bool) -> Result<()> {
+        self.pause();
+        let clip = self
+            .project
+            .active(self.lane, self.frame)
+            .context("No clip at playhead")?;
+        let before = Position {
+            lane: self.lane,
+            frame: self.frame,
+        };
+        if clip.is_ducked() && !force_refresh {
+            if let Some(next) =
+                self.history
+                    .apply(&mut self.project, before, Change::Clip(Edit::ClearEnvelope))?
+            {
+                self.changed(next, "Cleared ducking");
+            }
+        } else if let Some(next) = self.history.apply(
+            &mut self.project,
+            before,
+            Change::Duck {
+                reduction_db: rust_video_engine::audio::duck::DEFAULT_REDUCTION_DB,
+            },
+        )? {
+            self.changed(next, "Ducked music (-10 dB during speech)");
+        }
+        Ok(())
+    }
     fn ripple_delete(&mut self) -> Result<()> {
         self.pause();
         ensure!(
@@ -1625,6 +1653,7 @@ impl Editor {
                 match hit {
                     panel::InspectorHit::Rotate => self.edit(Edit::Rotate)?,
                     panel::InspectorHit::DetachAudio => self.detach_audio()?,
+                    panel::InspectorHit::Duck => self.toggle_duck(self.modifiers.shift_key())?,
                     panel::InspectorHit::Slider(kind) => {
                         if let Some(drag) =
                             LevelDrag::start(&self.project, self.lane, self.frame, kind, x, w)
@@ -1683,6 +1712,32 @@ impl Editor {
             && !self.modifiers.alt_key()
         {
             return self.detach_audio();
+        }
+        if key == KeyK && !self.modifiers.super_key() && !self.modifiers.control_key() {
+            return self.toggle_duck(self.modifiers.shift_key());
+        }
+        if matches!(key, Minus | Equal)
+            && self.modifiers.alt_key()
+            && !self.modifiers.super_key()
+            && !self.modifiers.control_key()
+        {
+            self.pause();
+            let delta = if key == Minus { -0.05 } else { 0.05 };
+            let before = Position {
+                lane: self.lane,
+                frame: self.frame,
+            };
+            if let Some(next) = self.history.apply(
+                &mut self.project,
+                before,
+                Change::Clip(Edit::NudgeEnvelopePoint {
+                    at: self.frame,
+                    delta,
+                }),
+            )? {
+                self.changed(next, "Adjusted gain envelope");
+            }
+            return Ok(());
         }
         if key == KeyC
             && !self.modifiers.super_key()
@@ -1898,11 +1953,19 @@ impl Editor {
                     turn: 0,
                     muted: false,
                     audio_only: true,
+                    envelope: Vec::new(),
                 }
             }
             Err(e) => return Err(e),
         };
-        self.change(Change::Add(clip))
+        let is_audio_drop = clip.audio_only;
+        self.change(Change::Add(clip))?;
+        if is_audio_drop && self.project.can_duck(self.lane, self.frame) {
+            self.note =
+                "Added music track     |     Press K or click Duck for speech ducking     |     S  Save"
+                    .into();
+        }
+        Ok(())
     }
 }
 
@@ -2622,6 +2685,7 @@ mod tests {
                 turn: 0,
                 muted: false,
                 audio_only: true,
+                envelope: Vec::new(),
             },
         )?;
 
@@ -3022,6 +3086,147 @@ mod tests {
             y_diff > 500,
             "expected burned-in subtitle in MP4 output, got {y_diff}"
         );
+        Ok(())
+    }
+
+    fn write_sine_wav(path: &Path, seconds: usize, freq_hz: f32, amplitude: f32) -> Result<()> {
+        let rate = EXPORT_RATE;
+        let samples = seconds * rate as usize;
+        let mut data = Vec::with_capacity(44 + samples * 4);
+        let data_bytes = (samples * 4) as u32;
+        data.extend_from_slice(b"RIFF");
+        data.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        data.extend_from_slice(b"WAVEfmt ");
+        data.extend_from_slice(&16u32.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&rate.to_le_bytes());
+        data.extend_from_slice(&(rate * 4).to_le_bytes());
+        data.extend_from_slice(&4u16.to_le_bytes());
+        data.extend_from_slice(&16u16.to_le_bytes());
+        data.extend_from_slice(b"data");
+        data.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..samples {
+            let t = i as f32 / rate as f32;
+            let s = (2.0 * std::f32::consts::PI * freq_hz * t).sin() * amplitude;
+            let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            data.extend_from_slice(&v.to_le_bytes());
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(path, data)?;
+        Ok(())
+    }
+
+    fn rms_range(mix: &TimelineMix, start_frame: u32, end_frame: u32, project: &Project) -> f32 {
+        let info = project.info();
+        let s0 = rust_video_engine::audio::sample_at(start_frame, info, mix.rate);
+        let s1 = rust_video_engine::audio::sample_at(end_frame, info, mix.rate);
+        let mut buf = vec![0.0f32; (s1 - s0) * 2];
+        mix.render(s0, &mut buf);
+        let sum_sq: f64 = buf.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        (sum_sq / buf.len() as f64).sqrt() as f32
+    }
+
+    #[test]
+    #[ignore = "requires VIDEO_SAMPLE with at least 300 frames, Metal and FFmpeg"]
+    fn p77_music_ducking_envelope_preview_wav_and_mp4_parity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = PathBuf::from(std::env::var_os("VIDEO_SAMPLE").unwrap());
+        let music = dir.path().canonicalize()?.join("music.wav");
+        write_sine_wav(&music, 6, 440.0, 0.8)?;
+
+        // Track 1: two dialogue video clips with a 2-second silent gap in between.
+        let mut p = Project::demo(&source, 1, 45, false)?;
+        p.tracks[0][0].at = 30;
+        let second = Clip {
+            at: 135,
+            source: 180,
+            length: 35,
+            ..p.tracks[0][0].clone()
+        };
+        p.add(0, second)?;
+        // Track 2: continuous background music bed (0..180 @ 50% base gain).
+        p.add(
+            1,
+            Clip {
+                path: music.clone(),
+                at: 0,
+                source: 0,
+                length: 180,
+                gain: 0.5,
+                opacity: 0.0,
+                rect: [0., 0., 1., 1.],
+                turn: 0,
+                muted: false,
+                audio_only: true,
+                envelope: Vec::new(),
+            },
+        )?;
+        let unducked = p.clone();
+        let mut history = History::new(&p);
+        let pos = Position { lane: 1, frame: 10 };
+        history
+            .apply(&mut p, pos, Change::Duck { reduction_db: 10.0 })?
+            .expect("expected ducking edit");
+        assert!(p.tracks[1][0].is_ducked());
+        assert!((p.tracks[1][0].envelope_at_frame(10) - 1.0).abs() < 1e-3);
+        assert!((p.tracks[1][0].envelope_at_frame(105) - 1.0).abs() < 1e-3);
+        let duck_mid = p.tracks[1][0].envelope_at_frame(50);
+        assert!(
+            (duck_mid - 0.3162).abs() < 0.01,
+            "expected ~0.3162 gain during speech, got {duck_mid}"
+        );
+
+        // Undo and redo restore cleanly in a single step.
+        assert_eq!(history.restore(&mut p, Direction::Undo), Some(pos));
+        assert_eq!(p, unducked);
+        assert_eq!(history.restore(&mut p, Direction::Redo), Some(pos));
+        assert!(p.tracks[1][0].is_ducked());
+
+        // Probe music-only attenuation directly through TimelineMix.
+        let mut probe = p.clone();
+        for c in &mut probe.tracks[0] {
+            c.muted = true;
+        }
+        let mix = TimelineMix::open(&probe, EXPORT_RATE)?;
+        let gap_start = rms_range(&mix, 0, 20, &probe);
+        let gap_mid = rms_range(&mix, 98, 115, &probe);
+        let ducked_rms = rms_range(&mix, 40, 68, &probe);
+        let ratio = ducked_rms / gap_start;
+        assert!(
+            (ratio - 0.3162).abs() < 0.015,
+            "expected ~0.3162 ratio, got {ratio} (ducked={ducked_rms}, gap={gap_start})"
+        );
+        assert!(
+            (gap_mid / gap_start - 1.0).abs() < 0.015,
+            "expected full recovery in silent gap, got mid={gap_mid} start={gap_start}"
+        );
+
+        // Save/reopen preserves envelope, renders poster, and exports WAV & MP4.
+        let rvt = dir.path().join("ducked.rvt");
+        p.save(&rvt, false)?;
+        assert_eq!(Project::open(&rvt)?, p);
+
+        let gpu = gpu::Gpu::new(&gpu::instance(), p.info(), None)?;
+        let target = gpu.target_size([1000, 820]);
+        let mut comp = Compositor::new(gpu);
+        comp.prepare(&p, 50)?;
+        poster(
+            &comp,
+            &target.create_view(&Default::default()),
+            [1000, 820],
+            &p,
+            50,
+        )?;
+        let _ = comp.gpu.readback(&target)?;
+
+        let wav_out = dir.path().join("ducked.wav");
+        TimelineMix::open(&p, EXPORT_RATE)?.export(&wav_out)?;
+        assert!(wav_out.is_file());
+
+        let mp4_out = dir.path().join("ducked.mp4");
+        mp4::export(&p, &mp4_out, |_| Ok(()))?;
+        assert_eq!(Decoder::open(&mp4_out)?.info(), p.info());
         Ok(())
     }
 }

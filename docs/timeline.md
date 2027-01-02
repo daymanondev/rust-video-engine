@@ -87,6 +87,9 @@ Click a clip to select its track and set the playhead. Drag the center of the cl
 | M | Toggle mute and retain the previous gain |
 | R | Rotate the selected video clip 90 degrees clockwise |
 | D | Detach the selected video clip's audio onto an audio-only track |
+| K or Duck | Toggle automatic speech ducking (-10 dB gain envelope) on the selected clip |
+| Shift+K or Shift+Click Duck | Recompute the ducking envelope after dialogue or caption changes |
+| Option+Minus / Option+Equals | Nudge the selected clip's gain envelope at the playhead by 5% |
 | Minus / Equals | Decrease or increase clip gain by five percentage points |
 | Left / Right bracket | Decrease or increase opacity by five percentage points |
 | G | Arrange video clips by track in a grid on the existing canvas and reset opacity to 100% |
@@ -139,8 +142,18 @@ Each timeline clip displays its audio peak waveform directly inside its bar so y
 The inspector strip directly below the toolbar acts on the clip selected at the playhead:
 
 - **Rotate 90 (`R`).** Rotates the selected video clip clockwise in 90-degree quarter-turns (`0`, `90`, `180`, `270`). The button and clip header show the current angle. Video frames fit inside the clip rectangle with black letterbox bars when rotated between portrait and landscape. Joining requires matching rotation angles.
-- **Detach Audio (`D`).** Moves the selected video clip's audio (preserving its source range, gain and mute state) onto the first non-overlapping audio-only track below it, creating a new track if needed (up to the 16-track limit). The original video clip's gain drops to `0%` to prevent audio doubling and clears its waveform. The operation checks that the media contains audio samples in that range and counts as one undo step.
+- **Detach Audio (`D`).** Moves the selected video clip's audio (preserving its source range, gain, mute state and gain envelope) onto the first non-overlapping audio-only track below it, creating a new track if needed (up to the 16-track limit). The original video clip's gain drops to `0%` to prevent audio doubling and clears its waveform and envelope. The operation checks that the media contains audio samples in that range and counts as one undo step.
+- **Duck (`K`).** Toggles automatic speech ducking on the selected clip using a smooth gain envelope stored in the project file. See [Background music and speech ducking](#background-music-and-speech-ducking).
 - **Volume and Opacity sliders.** Drag either slider for live visual feedback (waveform height updates immediately; video opacity updates live in the viewer). Releasing commits one undo step. Press **Escape** while dragging to cancel without changing the project or redo history. The **Minus / Equals** and **Left / Right bracket** shortcuts continue to adjust levels in 5% steps.
+
+## Background music and speech ducking
+
+Drop a background music file onto the timeline, select it, and press **K** (or click **Duck** in the inspector strip) to automatically lower the music whenever dialogue plays on other tracks:
+
+- **Adaptive speech detection.** The editor analyzes active audio on other unmuted tracks inside the clip's range (plus ramp margins) using adaptive dBFS hysteresis, bridging brief consonant gaps and ignoring short clicks and quiet noise floors. When no other audio tracks overlap, caption cue intervals are used as fallback triggers.
+- **Smooth gain envelope.** Speech regions generate a piecewise-linear envelope with `-10 dB` default reduction (`0.3162x`), a `180 ms` attack lead-in, `120 ms` hold, and `450 ms` recovery ramp. Phrases separated by short pauses merge automatically so music never pumps abruptly.
+- **Visual feedback and manual tweaks.** Ducked clips attenuate their waveform bars directly and draw a gold envelope curve across the waveform trough. Press **Option+Minus** or **Option+Equals** to nudge the envelope at the playhead by 5%, press **Shift+K** to recompute after trimming dialogue, or press **K** again to clear ducking. Every change is one undo step.
+- **Single envelope for preview and export.** Envelopes are stored as source-anchored keypoints in `.rvt` JSON (omitted when empty so older projects serialize identically). Real-time audio preview, `timeline wav`, and `timeline mp4` all evaluate the same sample-accurate envelope through `TimelineMix`. Splitting keeps the envelope on both pieces; joining requires matching envelopes.
 
 ## Autosave, crash recovery and missing media
 
@@ -209,6 +222,9 @@ Run `timeline COMMAND PROJECT.rvt` followed by the arguments below. Tracks start
 | `move` | `TRACK FRAME DEST START` | Set the destination track and new start |
 | `trim` | `TRACK FRAME SKIP LENGTH` | Drop SKIP frames at the beginning and keep LENGTH. The start advances by SKIP |
 | `levels` | `TRACK FRAME OPACITY GAIN` | Set both values in the range 0–1 |
+| `duck` | `TRACK FRAME [DB]` | Generate a speech-ducking gain envelope (default `10` dB, range `1–36`) |
+| `unduck` | `TRACK FRAME` | Clear the gain envelope from the selected clip |
+| `envelope` | `TRACK FRAME AT GAIN` | Insert or update a linear gain keypoint (`0–1`) at timeline frame `AT` |
 | `srt-import` | `INPUT.srt` | Import UTF-8 SRT cues into the project and enable burn-in |
 | `srt-export` | `OUTPUT.srt` | Write captions to a new UTF-8 SRT file |
 | `caption-add` | `AT LENGTH TEXT` | Insert a caption cue spanning `[AT, AT + LENGTH)` frames |
