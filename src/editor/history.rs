@@ -99,9 +99,19 @@ impl History {
                 TimelineMix::open(&draft, EXPORT_RATE)?;
             }
         }
+        Ok(self.record(project, before, after, draft))
+    }
+
+    pub fn record(
+        &mut self,
+        project: &mut Project,
+        before: Position,
+        mut after: Position,
+        draft: Project,
+    ) -> Option<Position> {
         // Rejected edits and changes at a slider limit preserve the redo branch.
         if &draft == project {
-            return Ok(None);
+            return None;
         }
         after.frame = after.frame.min(draft.info().frames - 1);
         self.future.clear();
@@ -113,7 +123,7 @@ impl History {
             before,
             after,
         });
-        Ok(Some(after))
+        Some(after)
     }
 
     pub fn restore(&mut self, project: &mut Project, direction: Direction) -> Option<Position> {

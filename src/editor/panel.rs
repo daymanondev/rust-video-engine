@@ -129,6 +129,7 @@ pub struct Panel {
     font: Typeface,
 }
 pub struct Status<'a> {
+    pub timeline_frames: Option<u32>,
     pub frame: u32,
     pub lane: usize,
     pub playing: bool,
@@ -187,6 +188,7 @@ impl Panel {
         status: Status<'_>,
     ) {
         let Status {
+            timeline_frames,
             frame,
             lane,
             playing,
@@ -202,7 +204,8 @@ impl Panel {
         let top = h - height(p.tracks.len());
         let frames = p.info().frames;
         let range = (width - LEFT - RIGHT).max(1.);
-        let x = |at: u32| LEFT + range * at as f32 / frames as f32;
+        let span = timeline_frames.unwrap_or(frames).max(frames);
+        let x = |at: u32| LEFT + range * at as f32 / span as f32;
         let gold = 0xffc55b;
         let white = 0xffffff;
         let dim = 0xbec9da;
@@ -280,14 +283,22 @@ impl Panel {
                     [0x385799, 0x67429a, 0x225f78, 0x93435e][index % 4]
                 };
                 c.rect(left, y, w, ROW - 3., color);
-                if lane == index && clip.contains(frame) {
+                let selected = lane == index && clip.contains(frame);
+                if selected {
                     c.rect(left, y, w, 2., gold);
                     c.rect(left, y + ROW - 5., w, 2., gold);
                 }
-                let end = left + w - 5.;
+                let grip = super::trim::handle_width(w + 1.);
+                if grip >= 3. {
+                    let color = if selected { gold } else { 0xb2c3df };
+                    for center in [left + grip / 2., left + w - grip / 2.] {
+                        c.rect(center - 1., y + 6., 2., ROW - 15., color);
+                    }
+                }
+                let end = left + w - grip - 2.;
                 let id = format!("{}{:02}", if clip.audio_only { "A" } else { "V" }, i + 1);
-                c.text(Button, left + 9., mid, &id, white, end);
-                let start = left + 9. + c.font.width(Button, &id) + 18.;
+                c.text(Button, left + 13., mid, &id, white, end);
+                let start = left + 13. + c.font.width(Button, &id) + 18.;
                 if start >= end {
                     continue;
                 }
@@ -398,6 +409,7 @@ mod tests {
                     [width as f32, height as f32],
                     &p,
                     Status {
+                        timeline_frames: None,
                         frame: 30,
                         lane: 0,
                         playing: false,

@@ -1,0 +1,274 @@
+//! A drag edits an isolated preview. The pointer delta always uses the scale
+//! at mouse-down, even when trimming the last clip changes the duration.
+use super::{history::Position, panel};
+use anyhow::Result;
+use rust_video_engine::{decode::Decoder, timeline::Project};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Edge {
+    Start,
+    End,
+}
+
+pub(super) fn handle_width(width: f32) -> f32 {
+    (width * 0.25).min(10.)
+}
+
+pub(super) fn hit(project: &Project, lane: usize, x: f32, width: f32) -> Option<(usize, Edge)> {
+    let track = project.tracks.get(lane)?;
+    let scale = (width - panel::LEFT - panel::RIGHT) / project.info().frames as f32;
+    let pixel = |at: u32| panel::LEFT + at as f32 * scale;
+    let index = track.partition_point(|clip| pixel(clip.end()) <= x);
+    let clip = track.get(index)?;
+    let left = pixel(clip.at);
+    let right = pixel(clip.end());
+    let handle = handle_width(right - left);
+    if (left..left + handle).contains(&x) {
+        Some((index, Edge::Start))
+    } else if (right - handle..right).contains(&x) {
+        Some((index, Edge::End))
+    } else {
+        None
+    }
+}
+
+pub(super) struct Trim {
+    pub preview: Project,
+    pub timeline_frames: u32,
+    lane: usize,
+    index: usize,
+    edge: Edge,
+    origin: f32,
+    scale: f64,
+    initial: u32,
+    min: u32,
+    max: u32,
+}
+
+impl Trim {
+    pub fn start(
+        project: &Project,
+        lane: usize,
+        index: usize,
+        edge: Edge,
+        x: f32,
+        width: f32,
+    ) -> Result<Self> {
+        let track = &project.tracks[lane];
+        let clip = &track[index];
+        let timeline_frames = project.info().frames;
+        let (initial, min, max) = match edge {
+            Edge::Start => {
+                let previous = if index == 0 {
+                    0
+                } else {
+                    track[index - 1].end()
+                };
+                (
+                    clip.at,
+                    previous.max(clip.at.saturating_sub(clip.source)),
+                    clip.end() - 1,
+                )
+            }
+            Edge::End => {
+                let next = track.get(index + 1).map_or(u32::MAX, |c| c.at);
+                let limit = if next == clip.end() {
+                    next
+                } else if clip.audio_only {
+                    timeline_frames.min(clip.at.saturating_add(u32::MAX - clip.source))
+                } else {
+                    let frames = Decoder::open(&clip.path)?.info().frames;
+                    clip.at.saturating_add(frames.saturating_sub(clip.source))
+                };
+                (clip.end(), clip.at + 1, next.min(limit.max(clip.end())))
+            }
+        };
+        Ok(Self {
+            preview: project.clone(),
+            timeline_frames,
+            lane,
+            index,
+            edge,
+            origin: x,
+            scale: f64::from(timeline_frames)
+                / f64::from((width - panel::LEFT - panel::RIGHT).max(1.)),
+            initial,
+            min,
+            max,
+        })
+    }
+
+    pub fn update(&mut self, x: f32) -> bool {
+        let offset = (f64::from(x - self.origin) * self.scale).round();
+        let at = (f64::from(self.initial) + offset).clamp(self.min.into(), self.max.into()) as u32;
+        let clip = &mut self.preview.tracks[self.lane][self.index];
+        match self.edge {
+            Edge::Start => {
+                if clip.at == at {
+                    return false;
+                }
+                let source_end = clip.source + clip.length;
+                clip.length = clip.end() - at;
+                clip.source = source_end - clip.length;
+                clip.at = at;
+            }
+            Edge::End => {
+                if clip.end() == at {
+                    return false;
+                }
+                clip.length = at - clip.at;
+            }
+        }
+        true
+    }
+
+    pub fn position(&self) -> Position {
+        let clip = &self.preview.tracks[self.lane][self.index];
+        Position {
+            lane: self.lane,
+            frame: match self.edge {
+                Edge::Start => clip.at,
+                Edge::End => clip.end() - 1,
+            },
+        }
+    }
+
+    pub fn note(&self) -> String {
+        let clip = &self.preview.tracks[self.lane][self.index];
+        let label = match self.edge {
+            Edge::Start => "Trim in",
+            Edge::End => "Trim out",
+        };
+        format!(
+            "{label}    |    Source {} to {}    |    {} frames    |    Release to apply    |    Esc  Cancel",
+            clip.source,
+            clip.source + clip.length - 1,
+            clip.length
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::history::{Change, Direction, History};
+    use rust_video_engine::timeline::{Edit, mp4};
+    use std::path::Path;
+
+    const WIDTH: f32 = 800.;
+
+    fn fixture() -> Project {
+        let mut p: Project = serde_json::from_str(
+            r#"{
+            "version":1,"size":[640,360],"rate":[30,1],
+            "tracks":[[{"path":"clip.mp4","at":0,"source":0,"length":60,
+                "gain":1.0,"opacity":1.0,"rect":[0,0,1,1],"audio_only":false}]]
+        }"#,
+        )
+        .unwrap();
+        p.edit(0, 30, Edit::Split).unwrap();
+        p
+    }
+
+    #[test]
+    fn handles_distinguish_adjacent_clips_from_move_targets() {
+        let p = fixture();
+        assert_eq!(hit(&p, 0, 59., WIDTH), None);
+        assert_eq!(hit(&p, 0, 61., WIDTH), Some((0, Edge::Start)));
+        assert_eq!(hit(&p, 0, 200., WIDTH), None);
+        assert_eq!(hit(&p, 0, 419., WIDTH), Some((0, Edge::End)));
+        assert_eq!(hit(&p, 0, 420., WIDTH), Some((1, Edge::Start)));
+        assert_eq!(hit(&p, 0, 779., WIDTH), Some((1, Edge::End)));
+        assert_eq!(hit(&p, 0, 780., WIDTH), None);
+    }
+
+    #[test]
+    fn moving_back_and_forth_keeps_the_source_mapping() -> Result<()> {
+        let mut p = fixture();
+        p.edit(
+            0,
+            30,
+            Edit::Trim {
+                skip: 5,
+                length: 25,
+            },
+        )?;
+        let mut drag = Trim::start(&p, 0, 1, Edge::Start, 483., WIDTH)?;
+        assert!(!drag.update(483.));
+        assert!(drag.update(603.));
+        let clip = &drag.preview.tracks[0][1];
+        assert_eq!((clip.at, clip.source, clip.length), (45, 45, 15));
+        drag.update(1000.);
+        assert_eq!(drag.preview.tracks[0][1].length, 1);
+        drag.update(0.);
+        assert_eq!(drag.preview, fixture());
+        drag.update(483.);
+        assert_eq!(drag.preview, p);
+        p.tracks[0][1].source = 2;
+        let mut limited = Trim::start(&p, 0, 1, Edge::Start, 483., WIDTH)?;
+        limited.update(0.);
+        let clip = &limited.preview.tracks[0][1];
+        assert_eq!((clip.at, clip.source), (33, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn end_stops_at_next_clip_and_cancel_keeps_redo() -> Result<()> {
+        let mut p = fixture();
+        let mut history = History::new(&p);
+        let before = Position { lane: 0, frame: 45 };
+        let mut drag = Trim::start(&p, 0, 0, Edge::End, 416., WIDTH)?;
+        assert!(!drag.update(799.));
+        drag.update(0.);
+        assert_eq!(drag.preview.tracks[0][0].length, 1);
+        drag.update(356.);
+        let after = drag.position();
+        assert_eq!(after.frame, 24);
+        history.record(&mut p, before, after, drag.preview);
+        assert_eq!(p.tracks[0][1].at, 30);
+        assert_eq!(history.restore(&mut p, Direction::Undo), Some(before));
+        assert!(!history.available(Direction::Undo));
+        let mut canceled = Trim::start(&p, 0, 0, Edge::End, 416., WIDTH)?;
+        canceled.update(101.);
+        drop(canceled);
+        assert_eq!(p, fixture());
+        assert_eq!(history.restore(&mut p, Direction::Redo), Some(after));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires VIDEO_SAMPLE with at least 60 frames, Metal and FFmpeg"]
+    fn trim_and_ripple_round_trip_through_project_and_mp4() -> Result<()> {
+        let source = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let mut p = Project::demo(Path::new(&source), 1, 60, false)?;
+        p.edit(0, 20, Edit::Split)?;
+        p.edit(0, 40, Edit::Split)?;
+        let mut history = History::new(&p);
+        let before = Position { lane: 0, frame: 24 };
+        let edge = history
+            .apply(&mut p, before, Change::Clip(Edit::RippleDelete))?
+            .unwrap();
+        let mut drag = Trim::start(&p, 0, 1, Edge::End, 776., WIDTH)?;
+        drag.update(1e7);
+        assert_eq!(
+            drag.preview.tracks[0][1].length + 40,
+            Decoder::open(Path::new(&source))?.info().frames
+        );
+        drag.update(596.);
+        assert_eq!(drag.position().frame, 29);
+        history.record(&mut p, edge, drag.position(), drag.preview);
+        assert_eq!(p.info().frames, 30);
+        assert_eq!(p.active(0, 19).unwrap().source_frame(19), 19);
+        assert_eq!(p.active(0, 20).unwrap().source_frame(20), 40);
+        assert_eq!(p.active(0, 29).unwrap().source_frame(29), 49);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cut.rvt");
+        p.save(&path, false)?;
+        let saved = Project::open(&path)?;
+        assert_eq!(saved, p);
+        let movie = dir.path().join("cut.mp4");
+        mp4::export(&saved, &movie, |_| Ok(()))?;
+        assert_eq!(Decoder::open(&movie)?.info(), p.info());
+        Ok(())
+    }
+}

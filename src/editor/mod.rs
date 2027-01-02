@@ -7,6 +7,7 @@ mod panel;
 mod replay;
 use diagnostics::{Mode, Trace};
 pub(crate) mod scrub;
+mod trim;
 mod typeface;
 use crate::gpu::{self, Gpu};
 use anyhow::{Context, Result, bail, ensure};
@@ -25,7 +26,7 @@ use winit::{
     event::{ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, ModifiersState, PhysicalKey},
-    window::{Window, WindowId},
+    window::{CursorIcon, Window, WindowId},
 };
 
 const HELP: &str = "Space  Play / pause    |    Arrows  Navigate    |    Shift+Delete  Ripple delete    |    E  Export MP4";
@@ -51,6 +52,7 @@ struct Editor {
     scrub: Option<scrub::Scrub>,
     sample_after: Instant,
     drag: Option<(usize, u32, u32)>,
+    trim: Option<trim::Trim>,
     export: Option<export::Job>,
     history: History,
     modifiers: ModifiersState,
@@ -137,6 +139,7 @@ impl Editor {
             scrub: None,
             sample_after: Instant::now(),
             drag: None,
+            trim: None,
             export: None,
             modifiers: ModifiersState::empty(),
             smoke,
@@ -173,7 +176,8 @@ impl Editor {
             let count = if self.start.is_some() {
                 self.video.prepare_playback(&self.project, frame)?
             } else {
-                self.video.prepare(&self.project, frame)?
+                let project = self.trim.as_ref().map_or(&self.project, |t| &t.preview);
+                self.video.prepare(project, frame)?
             };
             self.paused_cost = if self.start.is_none() {
                 start.elapsed()
@@ -191,16 +195,28 @@ impl Editor {
         Ok(())
     }
     fn present(&mut self) -> Result<Instant> {
+        let pos = self.trim.as_ref().map_or(
+            Position {
+                lane: self.lane,
+                frame: self.frame,
+            },
+            trim::Trim::position,
+        );
         if self.scrub.is_none() {
-            self.prepare(self.frame)?;
+            self.prepare(pos.frame)?;
         }
+        let trim_note = self.trim.as_ref().map(trim::Trim::note);
         let preview = self.scrub.as_ref().and_then(scrub::Scrub::image);
         let (video, shown, note) = match preview {
             Some((v, frame, true)) => (v, frame, "Proxy preview     |     Release for original"),
             Some((v, frame, false)) => {
                 (v, frame, "Source preview     |     Release to set playhead")
             }
-            None => (&self.video, self.frame, self.note.as_str()),
+            None => (
+                &self.video,
+                pos.frame,
+                trim_note.as_deref().unwrap_or(&self.note),
+            ),
         };
         let acquire = self.video.measure.then(Instant::now);
         let output = match self.surface.get_current_texture() {
@@ -235,9 +251,10 @@ impl Editor {
                 &self.video.gpu,
                 &view,
                 self.size(),
-                &self.project,
+                self.trim.as_ref().map_or(&self.project, |t| &t.preview),
                 panel::Status {
-                    lane: self.lane,
+                    timeline_frames: self.trim.as_ref().map(|t| t.timeline_frames),
+                    lane: pos.lane,
                     frame: shown,
                     playing: self.start.is_some(),
                     history: Some(&self.history),
@@ -562,11 +579,57 @@ impl Editor {
         ((((self.mouse[0] - panel::LEFT) / range).clamp(0., 1.) * frames as f32) as u32)
             .min(frames - 1)
     }
+    fn trim_handle(&self) -> Option<(usize, usize, trim::Edge)> {
+        let [w, h] = self.size();
+        let [x, y] = self.mouse;
+        let row = y - (h - panel::height(self.project.tracks.len()) + panel::TOOLS);
+        if row < 0. || row % panel::ROW >= panel::ROW - 3. {
+            return None;
+        }
+        let lane = (row / panel::ROW) as usize;
+        trim::hit(&self.project, lane, x, w).map(|(index, edge)| (lane, index, edge))
+    }
+
+    fn take_trim(&mut self) -> Option<trim::Trim> {
+        let trim = self.trim.take()?;
+        self.prepared = None;
+        self.window.set_cursor(CursorIcon::Default);
+        self.window.request_redraw();
+        Some(trim)
+    }
+
     fn pointer(&mut self, pressed: bool) -> Result<()> {
         let [w, h] = self.size();
         let top = h - panel::height(self.project.tracks.len());
         let [x, y] = self.mouse;
         let frame = self.cursor_frame();
+        if !pressed && let Some(mut trim) = self.take_trim() {
+            trim.update(x);
+            let before = Position {
+                lane: self.lane,
+                frame: self.frame,
+            };
+            let after = trim.position();
+            if let Some(position) =
+                self.history
+                    .record(&mut self.project, before, after, trim.preview)
+            {
+                self.changed(position, "Trimmed");
+            } else {
+                self.lane = after.lane;
+                self.frame = after.frame;
+            }
+            return Ok(());
+        }
+        if pressed && let Some((lane, index, edge)) = self.trim_handle() {
+            self.pause();
+            self.drag = None;
+            self.scrub = None;
+            self.trim = Some(trim::Trim::start(&self.project, lane, index, edge, x, w)?);
+            self.prepared = None;
+            self.window.set_cursor(CursorIcon::EwResize);
+            return Ok(());
+        }
         if !pressed && self.scrub.take().is_some() {
             self.frame = frame;
             return Ok(());
@@ -775,6 +838,9 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => {
+                if e.take_trim().is_some() {
+                    return;
+                }
                 if let Some(job) = &e.export {
                     job.cancel();
                     e.note = job.status();
@@ -793,6 +859,7 @@ impl ApplicationHandler for App {
                 return;
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                e.take_trim();
                 e.replaying = false;
                 e.replay = None;
                 e.panel.rescale(&e.video.gpu, scale_factor);
@@ -800,6 +867,7 @@ impl ApplicationHandler for App {
                 return;
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+                e.take_trim();
                 e.replaying = false;
                 e.replay = None;
                 e.config.width = size.width;
@@ -822,6 +890,7 @@ impl ApplicationHandler for App {
                 return;
             }
             WindowEvent::Focused(false) => {
+                e.take_trim();
                 e.modifiers = ModifiersState::empty();
                 e.drag = None;
                 if e.scrub.take().is_none() {
@@ -832,6 +901,19 @@ impl ApplicationHandler for App {
             _ if e.smoke || e.export.is_some() => return,
             WindowEvent::CursorMoved { position, .. } => {
                 e.mouse = position.to_logical::<f32>(e.window.scale_factor()).into();
+                if let Some(trim) = &mut e.trim {
+                    if trim.update(e.mouse[0]) {
+                        e.window.request_redraw();
+                    }
+                } else {
+                    let over_edge =
+                        e.drag.is_none() && e.scrub.is_none() && e.trim_handle().is_some();
+                    e.window.set_cursor(if over_edge {
+                        CursorIcon::EwResize
+                    } else {
+                        CursorIcon::Default
+                    });
+                }
                 return;
             }
             WindowEvent::MouseInput {
@@ -839,6 +921,7 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } => e.pointer(state == ElementState::Pressed),
+            WindowEvent::KeyboardInput { .. } if e.trim.is_some() => return,
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let PhysicalKey::Code(key) = event.physical_key else {
                     return;
@@ -863,6 +946,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::DroppedFile(path) => {
+                e.take_trim();
                 e.scrub = None;
                 e.drop_media(&path)
             }
@@ -937,6 +1021,7 @@ pub fn poster(
         [width as f32, height as f32],
         project,
         panel::Status {
+            timeline_frames: None,
             frame,
             lane: 0,
             playing: false,
