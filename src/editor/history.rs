@@ -76,6 +76,11 @@ impl History {
                 if let Edit::Move { lane, at } = op {
                     after = Position { lane, frame: at };
                 }
+                if let Edit::RippleDelete = op
+                    && let Some(clip) = project.active(before.lane, before.frame)
+                {
+                    after.frame = clip.at;
+                }
                 draft.edit(before.lane, before.frame, op)?;
             }
             Change::Grid => {
@@ -201,6 +206,27 @@ mod tests {
         assert!(!h.dirty(&p));
         assert_eq!(h.restore(&mut p, Redo), Some(last));
         assert_eq!(p.info().frames, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn ripple_delete_restores_the_whole_track_in_one_step() -> Result<()> {
+        let mut p = fixture();
+        p.edit(0, 10, Edit::Split)?;
+        p.edit(0, 20, Edit::Split)?;
+        let original = p.clone();
+        let mut h = History::new(&p);
+        let inside = Position { lane: 0, frame: 17 };
+        assert_eq!(
+            h.apply(&mut p, inside, Clip(Edit::RippleDelete))?,
+            Some(HERE)
+        );
+        assert_eq!(p.info().frames, 20);
+        assert_eq!(p.active(0, 10).unwrap().source, 23);
+        assert_eq!(h.restore(&mut p, Undo), Some(inside));
+        assert_eq!(p, original);
+        assert_eq!(h.restore(&mut p, Redo), Some(HERE));
+        assert_eq!(p.info().frames, 20);
         Ok(())
     }
 

@@ -53,9 +53,20 @@ pub enum Edit {
     Split,
     Join,
     Remove,
-    Move { lane: usize, at: u32 },
-    Trim { skip: u32, length: u32 },
-    Levels { opacity: f32, gain: f32 },
+    /// Remove the clip and advance later clips on this track by its duration.
+    RippleDelete,
+    Move {
+        lane: usize,
+        at: u32,
+    },
+    Trim {
+        skip: u32,
+        length: u32,
+    },
+    Levels {
+        opacity: f32,
+        gain: f32,
+    },
 }
 
 impl Project {
@@ -254,6 +265,11 @@ impl Project {
         let mut c = track.remove(i);
         match op {
             Edit::Remove => {}
+            Edit::RippleDelete => {
+                for later in &mut track[i..] {
+                    later.at -= c.length;
+                }
+            }
             Edit::Move { lane, at } => {
                 c.at = at;
                 draft.insert(lane, c)?;
@@ -373,6 +389,36 @@ mod tests {
             }]],
         }
     }
+    #[test]
+    fn ripple_delete_preserves_gaps_and_other_tracks() -> Result<()> {
+        let mut p = project();
+        let first = p.tracks[0][0].clone();
+        p.tracks.push(vec![first.clone()]);
+        p.edit(0, 15, Edit::Split)?;
+        p.edit(0, 20, Edit::Split)?;
+        p.edit(0, 26, Edit::Split)?;
+        p.tracks[0][3].at += 2;
+        let mut expected = p.tracks[0].clone();
+        expected.remove(1);
+        expected[1].at = 15;
+        expected[2].at = 23;
+        p.edit(0, 18, Edit::RippleDelete)?;
+        assert_eq!(p.tracks[0], expected);
+        assert_eq!(p.tracks[1], [first]);
+        assert_eq!(p.active(0, 15).unwrap().source, 17);
+        assert!(p.active(0, 22).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn ripple_delete_rejects_gaps_and_an_empty_project() -> Result<()> {
+        let mut p = project();
+        assert!(p.edit(0, 0, Edit::RippleDelete).is_err());
+        assert!(p.edit(0, 10, Edit::RippleDelete).is_err());
+        assert_eq!(p, project());
+        Ok(())
+    }
+
     #[test]
     fn split_move_trim_and_join_preserve_mapping() -> Result<()> {
         let mut p = project();

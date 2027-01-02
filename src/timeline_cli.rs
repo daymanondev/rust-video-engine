@@ -92,6 +92,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 ("split", []) => Edit::Split,
                 ("join", []) => Edit::Join,
                 ("remove", []) => Edit::Remove,
+                ("ripple-delete", []) => Edit::RippleDelete,
                 ("move", [dest, at]) => Edit::Move {
                     lane: lane(dest)?,
                     at: at.parse()?,
@@ -109,7 +110,7 @@ pub fn run(args: &[String]) -> Result<()> {
             p.edit(lane(track)?, frame.parse()?, edit)?;
         }
         _ => bail!(
-            "Expected new, demo, add, audio, split, join, remove, trim, move, levels, frame, wav, mp4, show or bench"
+            "Expected new, demo, add, audio, split, join, remove, ripple-delete, trim, move, levels, frame, wav, mp4, show or bench"
         ),
     }
     p.save(path, true)

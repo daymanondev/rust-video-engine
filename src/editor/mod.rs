@@ -28,7 +28,7 @@ use winit::{
     window::{Window, WindowId},
 };
 
-const HELP: &str = "Space  Play / pause    |    Arrows  Navigate    |    G  Grid    |    E  Export MP4    |    Drop media to add";
+const HELP: &str = "Space  Play / pause    |    Arrows  Navigate    |    Shift+Delete  Ripple delete    |    E  Export MP4";
 struct Editor {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -550,6 +550,7 @@ impl Editor {
                 length: skip + 1,
             },
             KeyM => Edit::ToggleMute,
+            Delete | Backspace if self.modifiers.shift_key() => Edit::RippleDelete,
             Delete | Backspace => Edit::Remove,
             _ => bail!("Unsupported edit"),
         };
