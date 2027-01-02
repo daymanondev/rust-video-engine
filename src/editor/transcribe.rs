@@ -1,15 +1,14 @@
 //! Non-blocking background job running local `whisper.cpp` automatic captions.
 use super::{
-    captions::{WhisperLang, WhisperModelUi},
+    captions::{CaptionEdit, ModelControls, ModelPreset, WhisperLang},
     history::Position,
 };
 use anyhow::Result;
 use rust_video_engine::{
-    timeline::{Caption, Project},
+    timeline::Project,
     whisper::{self, ModelSpec, ProgressStage, Scope, TranscribeOptions, TranscribeReport},
 };
 use std::{
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
@@ -17,46 +16,19 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-#[derive(Clone, Debug, PartialEq)]
-struct ClipKey {
-    path: PathBuf,
-    at: u32,
-    source: u32,
-    length: u32,
-    gain_bits: u32,
-    muted: bool,
-    audio_only: bool,
-}
-
-fn tracks_key(project: &Project) -> Vec<Vec<ClipKey>> {
-    project
-        .tracks
-        .iter()
-        .map(|track| {
-            track
-                .iter()
-                .map(|c| ClipKey {
-                    path: c.path.clone(),
-                    at: c.at,
-                    source: c.source,
-                    length: c.length,
-                    gain_bits: c.gain.to_bits(),
-                    muted: c.muted,
-                    audio_only: c.audio_only,
-                })
-                .collect()
-        })
-        .collect()
+pub(super) enum Completion {
+    Canceled,
+    Stale,
+    Ready(TranscribeReport),
 }
 
 pub(super) struct Job {
     cancel: Arc<AtomicBool>,
     stage: Arc<AtomicU8>,
     percent: Arc<AtomicU32>,
-    base_tracks: Vec<Vec<ClipKey>>,
-    base_captions: Vec<Caption>,
+    base_revision: String,
     pub cursor: Position,
-    pub model: WhisperModelUi,
+    pub model: ModelPreset,
     worker: Option<JoinHandle<Result<TranscribeReport>>>,
 }
 
@@ -71,10 +43,9 @@ impl Job {
         project: Project,
         cursor: Position,
         lang: WhisperLang,
-        model: WhisperModelUi,
+        model: ModelPreset,
     ) -> Result<Self> {
-        let base_tracks = tracks_key(&project);
-        let base_captions = project.captions.clone();
+        let base_revision = project.revision();
         let cancel = Arc::new(AtomicBool::new(false));
         let stage = Arc::new(AtomicU8::new(ProgressStage::PreparingAudio as u8));
         let percent = Arc::new(AtomicU32::new(0));
@@ -84,7 +55,7 @@ impl Job {
         let pct = percent.clone();
         let opts = TranscribeOptions {
             language: lang.code().into(),
-            model: ModelSpec::Preset(model.preset()),
+            model: ModelSpec::Preset(model),
             scope: Scope::Auto,
             ..Default::default()
         };
@@ -100,8 +71,7 @@ impl Job {
             cancel,
             stage,
             percent,
-            base_tracks,
-            base_captions,
+            base_revision,
             cursor,
             model,
             worker: Some(worker),
@@ -144,11 +114,14 @@ impl Job {
         format!("{label}     |     Esc  Cancel")
     }
 
-    pub fn matches_project(&self, project: &Project) -> bool {
-        tracks_key(project) == self.base_tracks && project.captions == self.base_captions
-    }
-
-    pub fn finish(mut self) -> Result<TranscribeReport> {
+    pub fn finish(mut self, project: &Project, edit: Option<&CaptionEdit>) -> Result<Completion> {
+        // Cancellation wins even after inference, before editor publication.
+        if self.is_canceling() {
+            return Ok(Completion::Canceled);
+        }
+        if edit.is_some() || project.revision() != self.base_revision {
+            return Ok(Completion::Stale);
+        }
         let handle = self
             .worker
             .take()
@@ -156,5 +129,73 @@ impl Job {
         handle
             .join()
             .map_err(|_| anyhow::anyhow!("Transcription worker failed"))?
+            .map(Completion::Ready)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_video_engine::timeline::GainPoint;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "requires VIDEO_SAMPLE with speech, Metal and Whisper Turbo"]
+    fn completed_transcription_respects_editor_changes_and_late_cancel() -> Result<()> {
+        let source = std::env::var_os("VIDEO_SAMPLE").unwrap();
+        let mut project = Project::demo(std::path::Path::new(&source), 1, 120, false)?;
+        project.add_caption(0, 20, "Original")?;
+        project.hide_captions = true;
+        let run = || -> Result<Job> {
+            let job = Job::start(
+                project.clone(),
+                Position { lane: 0, frame: 0 },
+                WhisperLang::Auto,
+                ModelPreset::Turbo,
+            )?;
+            let started = Instant::now();
+            while !job.finished() {
+                anyhow::ensure!(
+                    started.elapsed() < Duration::from_secs(60),
+                    "Transcription timed out"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(job)
+        };
+        use super::super::history::{Direction, History};
+        let Completion::Ready(report) = run()?.finish(&project, None)? else {
+            anyhow::bail!("Expected generated captions")
+        };
+        let mut current = project.clone();
+        let mut history = History::new(&current);
+        let pos = Position { lane: 0, frame: 0 };
+        assert_eq!(
+            history.record_transcription(&mut current, pos, report.captions)?,
+            Some(pos)
+        );
+        assert!(!current.captions.is_empty() && !current.hide_captions);
+        let generated = current.clone();
+        assert_eq!(history.restore(&mut current, Direction::Undo), Some(pos));
+        assert!(current == project && !history.available(Direction::Undo));
+        assert_eq!(history.restore(&mut current, Direction::Redo), Some(pos));
+        assert!(current == generated);
+
+        let late = run()?;
+        late.cancel();
+        assert!(matches!(late.finish(&project, None)?, Completion::Canceled));
+        let mut edit = CaptionEdit::new_cue(0, 30);
+        edit.draft = "Typing".into();
+        assert!(matches!(
+            run()?.finish(&project, Some(&edit))?,
+            Completion::Stale
+        ));
+        let mut ducked = project.clone();
+        ducked.tracks[0][0].envelope.push(GainPoint {
+            source: 0,
+            gain: 0.4,
+        });
+        assert!(matches!(run()?.finish(&ducked, None)?, Completion::Stale));
+        Ok(())
     }
 }

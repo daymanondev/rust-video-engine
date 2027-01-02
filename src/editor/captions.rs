@@ -81,25 +81,14 @@ impl WhisperLang {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum WhisperModelUi {
-    #[default]
-    Turbo,
-    Small,
-    Base,
+pub(super) use rust_video_engine::whisper::ModelPreset;
+pub(super) trait ModelControls {
+    fn pill_label(self) -> &'static str;
+    fn next(self) -> Self;
 }
 
-impl WhisperModelUi {
-    pub fn preset(self) -> rust_video_engine::whisper::ModelPreset {
-        use rust_video_engine::whisper::ModelPreset;
-        match self {
-            Self::Turbo => ModelPreset::Turbo,
-            Self::Small => ModelPreset::Small,
-            Self::Base => ModelPreset::Base,
-        }
-    }
-
-    pub fn pill_label(self) -> &'static str {
+impl ModelControls for ModelPreset {
+    fn pill_label(self) -> &'static str {
         match self {
             Self::Turbo => "Turbo",
             Self::Small => "Small",
@@ -107,7 +96,7 @@ impl WhisperModelUi {
         }
     }
 
-    pub fn next(self) -> Self {
+    fn next(self) -> Self {
         match self {
             Self::Turbo => Self::Small,
             Self::Small => Self::Base,
@@ -119,7 +108,7 @@ impl WhisperModelUi {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct WhisperUiState {
     pub lang: WhisperLang,
-    pub model: WhisperModelUi,
+    pub model: ModelPreset,
     /// `Some((stage_u8, percent))` while a background transcription job is active.
     pub active_progress: Option<(u8, u32)>,
 }
@@ -1421,7 +1410,7 @@ mod tests {
         let idle = WhisperUiState::default();
         let active = WhisperUiState {
             lang: WhisperLang::Vi,
-            model: WhisperModelUi::Small,
+            model: ModelPreset::Small,
             active_progress: Some((2, 42)),
         };
         for [win_w, win_h] in [[800.0_f32, 620.0_f32], [1000.0, 820.0]] {

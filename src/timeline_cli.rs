@@ -248,6 +248,10 @@ pub fn run(args: &[String]) -> Result<()> {
                 },
             )?;
             let count = p.apply_transcribed_captions(report.captions)?;
+            if count == 0 {
+                println!("No speech detected. Project unchanged.");
+                return Ok(());
+            }
             println!(
                 "Transcribed {count} caption(s) (language={}, model={}, cached={}/{}, elapsed={}ms)",
                 if report.detected_language.is_empty() {

@@ -1,117 +1,37 @@
 //! Integration tests for local `whisper.cpp` automatic captions across CLI,
 //! agent patch batches, MCP stdio server, and real Metal inference.
 use anyhow::{Context, Result, ensure};
-use rust_video_engine::{
-    audio::EXPORT_RATE,
-    timeline::{Project, srt},
-};
+use rust_video_engine::timeline::{Project, srt};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    io::{BufRead, BufReader, Write},
-    path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-};
+use std::{fs, path::PathBuf, process::Command};
+mod support;
+use support::{McpClient, write_sine_wav};
+fn mock_whisper(bin: &std::path::Path, reply: Value) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
 
-struct McpClient {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
-}
-
-impl McpClient {
-    fn spawn_with_env(envs: &[(&str, &Path)]) -> Result<Self> {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust-video-engine"));
-        cmd.arg("mcp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        for (k, v) in envs {
-            cmd.env(k, v);
-        }
-        let mut child = cmd
-            .spawn()
-            .context("failed to spawn rust-video-engine mcp")?;
-        let stdin = child.stdin.take().context("missing child stdin")?;
-        let stdout = BufReader::new(child.stdout.take().context("missing child stdout")?);
-        Ok(Self {
-            child,
-            stdin,
-            stdout,
-            next_id: 1,
-        })
-    }
-
-    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        writeln!(self.stdin, "{}", serde_json::to_string(&msg)?)?;
-        self.stdin.flush()?;
-        let mut line = String::new();
-        let n = self.stdout.read_line(&mut line)?;
-        ensure!(n > 0, "MCP server closed stdout unexpectedly");
-        let reply: Value = serde_json::from_str(line.trim())?;
-        ensure!(reply["id"] == json!(id), "MCP reply id mismatch: {reply}");
-        Ok(reply)
-    }
-
-    fn tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
-        let reply = self.call(
-            "tools/call",
-            json!({ "name": name, "arguments": arguments }),
-        )?;
-        ensure!(reply.get("error").is_none(), "JSON-RPC error: {reply}");
-        Ok(reply["result"].clone())
-    }
-
-    fn shutdown(mut self) -> Result<()> {
-        drop(self.stdin);
-        let status = self.child.wait()?;
-        ensure!(status.success(), "MCP server exited with {status}");
-        Ok(())
-    }
-}
-
-fn write_sine_wav(path: &Path, seconds: usize, freq_hz: f32, amplitude: f32) -> Result<()> {
-    let rate = EXPORT_RATE;
-    let samples = seconds * rate as usize;
-    let data_bytes = (samples * 4) as u32;
-    let mut data = Vec::with_capacity(44 + data_bytes as usize);
-    data.extend_from_slice(b"RIFF");
-    data.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-    data.extend_from_slice(b"WAVEfmt ");
-    data.extend_from_slice(&16u32.to_le_bytes());
-    data.extend_from_slice(&1u16.to_le_bytes());
-    data.extend_from_slice(&2u16.to_le_bytes());
-    data.extend_from_slice(&rate.to_le_bytes());
-    data.extend_from_slice(&(rate * 4).to_le_bytes());
-    data.extend_from_slice(&4u16.to_le_bytes());
-    data.extend_from_slice(&16u16.to_le_bytes());
-    data.extend_from_slice(b"data");
-    data.extend_from_slice(&data_bytes.to_le_bytes());
-    for i in 0..samples {
-        let t = i as f32 / rate as f32;
-        let s = (t * freq_hz * std::f32::consts::TAU).sin() * amplitude;
-        let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        data.extend_from_slice(&q.to_le_bytes());
-        data.extend_from_slice(&q.to_le_bytes());
-    }
-    fs::write(path, data)?;
+    fs::write(
+        bin,
+        format!(
+            r#"#!/bin/sh
+while [ "$#" -gt 1 ]; do
+    if [ "$1" = "-of" ]; then
+        cat > "$2.json" <<'JSON'
+{reply}
+JSON
+        exit 0
+    fi
+    shift
+done
+exit 1
+"#
+        ),
+    )?;
+    fs::set_permissions(bin, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn p81_mock_whisper_mcp_cli_and_autosave_guard() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir()?;
     let cache_dir = dir.path().join("whisper-cache");
     let mock_bin = dir.path().join("mock-whisper.sh");
@@ -125,27 +45,16 @@ fn p81_mock_whisper_mcp_cli_and_autosave_guard() -> Result<()> {
     model_bytes.resize(2048, 0);
     fs::write(&model_path, model_bytes)?;
 
-    let script = r#"#!/bin/sh
-out=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    -of) out="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-echo "whisper_print_progress_callback: progress = 100%" >&2
-cat > "${out}.json" <<'EOF'
-{
-  "result": { "language": "en" },
-  "transcription": [
-    { "offsets": { "from": 0, "to": 1200 }, "text": " First line " },
-    { "offsets": { "from": 1300, "to": 2800 }, "text": " Test glyphs ắ ệ ư 🐝 " }
-  ]
-}
-EOF
-"#;
-    fs::write(&mock_bin, script)?;
-    fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755))?;
+    mock_whisper(
+        &mock_bin,
+        json!({
+          "result": { "language": "en" },
+          "transcription": [
+            { "offsets": { "from": 0, "to": 1200 }, "text": " First line " },
+            { "offsets": { "from": 1300, "to": 2800 }, "text": " Test glyphs ắ ệ ư 🐝 " }
+          ]
+        }),
+    )?;
 
     write_sine_wav(&wav_path, 3, 220.0, 0.3)?;
     let p: Project = serde_json::from_str(&format!(
@@ -175,6 +84,7 @@ EOF
         ("RVE_WHISPER_CACHE_DIR", &cache_dir),
     ])?;
 
+    mcp.notify("notifications/initialized")?;
     let list = mcp.call("tools/list", json!({}))?;
     assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
 
@@ -410,5 +320,275 @@ fn p81_real_whisper_metal_cache_duck_and_mp4_round_trip() -> Result<()> {
     );
     let exported = Project::from_video(&mp4_path)?;
     assert_eq!(exported.info().frames, 360);
+    Ok(())
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    project: PathBuf,
+    model: PathBuf,
+    bin: PathBuf,
+}
+impl Fixture {
+    fn new(text: &str) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("source.rvt");
+        let bin = dir.path().join("whisper.sh");
+        let model = dir.path().join("local.bin");
+        let wav = dir.path().join("voice.wav");
+        write_sine_wav(&wav, 3, 220., 0.3)?;
+        fs::write(&model, [b"lmgg".as_slice(), &[0; 1024]].concat())?;
+        let reply = json!({"transcription":[{"offsets":{"from":0,"to":500},"text":text}]});
+        mock_whisper(&bin, reply)?;
+        let clip = |at| {
+            json!({"path":wav,"at":at,"source":0,"length":30,"gain":1.0,
+            "opacity":1.0,"rect":[0,0,1,1],"audio_only":true})
+        };
+        let p: Project =
+            serde_json::from_value(json!({"version":1,"size":[640,360],"rate":[30,1],
+            "tracks":[[clip(0),clip(60)],[clip(30)]],
+            "hide_captions":true,"captions":[{"at":0,"length":90,"text":"Manual"}]}))?;
+        p.save(&project, false)?;
+        Ok(Self {
+            dir,
+            project,
+            model,
+            bin,
+        })
+    }
+
+    fn transcribe(&self, mut args: Value) -> Result<Value> {
+        let mut client = McpClient::spawn_with_env(&[
+            ("RVE_WHISPER_BIN", &self.bin),
+            ("RVE_WHISPER_CACHE_DIR", self.dir.path()),
+        ])?;
+        args["projectPath"] = json!(self.project);
+        args["model"] = json!(self.model);
+        args["vad"] = json!(false);
+        let result = client.tool("transcribe_captions", args)?;
+        client.shutdown()?;
+        Ok(result)
+    }
+}
+
+#[test]
+fn no_speech_preserves_manual_captions_and_visibility() -> Result<()> {
+    let f = Fixture::new("[BLANK_AUDIO]")?;
+    let original = fs::read(&f.project)?;
+    let result = f.transcribe(json!({"inPlace":true}))?;
+    assert!(
+        fs::read(&f.project)? == original,
+        "project changed without any speech"
+    );
+    assert_eq!(result["structuredContent"]["appliedToDisk"], false);
+    Ok(())
+}
+
+#[test]
+fn track_generation_preserves_cues_in_gaps() -> Result<()> {
+    for args in [
+        json!({"track":1,"inPlace":true}),
+        json!({"track":1,"replace":false,"inPlace":true}),
+    ] {
+        let f = Fixture::new("Voice")?;
+        let result = f.transcribe(args)?;
+        ensure!(result["isError"] != true, "{result}");
+        let project = Project::open(&f.project)?;
+        let cues: Vec<_> = project
+            .captions
+            .iter()
+            .map(|c| (c.at, c.length, c.text.as_str()))
+            .collect();
+        assert_eq!(
+            cues,
+            [(0, 15, "Voice"), (30, 30, "Manual"), (60, 15, "Voice")]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_srt_keeps_project_unchanged() -> Result<()> {
+    let f = Fixture::new("Voice")?;
+    let original = fs::read(&f.project)?;
+    let result =
+        f.transcribe(json!({"inPlace":true,"outputSrtPath":f.dir.path().join("missing/out.srt")}))?;
+    assert_eq!(result["isError"], true);
+    assert!(
+        fs::read(&f.project)? == original,
+        "project changed despite failed SRT"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires VIDEO_SAMPLE with dialogue in both halves, Metal and Whisper Turbo"]
+fn partial_detach_keeps_both_halves_of_dialogue() -> Result<()> {
+    use rust_video_engine::timeline::Edit;
+    let dir = tempfile::tempdir()?;
+    let source = PathBuf::from(std::env::var_os("VIDEO_SAMPLE").context("Set VIDEO_SAMPLE")?);
+    let mut project = Project::demo(&source, 1, 360, false)?;
+    project.edit(0, 180, Edit::Split)?;
+    let transcribe = |name: &str, p: &Project| -> Result<Project> {
+        let path = dir.path().join(name);
+        p.save(&path, false)?;
+        let out = Command::new(env!("CARGO_BIN_EXE_rust-video-engine"))
+            .args(["timeline", "transcribe"])
+            .arg(&path)
+            .args(["auto", "turbo"])
+            .env("RVE_WHISPER_CACHE_DIR", dir.path())
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Project::open(&path)
+    };
+    let before = transcribe("before.rvt", &project)?;
+    assert!(
+        before.captions.iter().any(|c| c.at < 180) && before.captions.iter().any(|c| c.at >= 180)
+    );
+    project.detach_audio_checked(0, 0)?;
+    let after = transcribe("after.rvt", &project)?;
+    assert_eq!(after.captions.len(), before.captions.len());
+    assert!(after.captions == before.captions);
+    Ok(())
+}
+
+#[test]
+fn custom_model_works_offline_without_silero() -> Result<()> {
+    let f = Fixture::new("Voice")?;
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-video-engine"))
+        .args(["timeline", "transcribe"])
+        .arg(&f.project)
+        .arg("en")
+        .arg(&f.model)
+        .env("RVE_WHISPER_BIN", &f.bin)
+        .env("RVE_WHISPER_CACHE_DIR", f.dir.path())
+        // A regular file cannot serve as a download directory.
+        .env("RVE_WHISPER_MODEL_DIR", &f.model)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(Project::open(&f.project)?.captions[0].text, "Voice");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires FFmpeg for a silent video fixture"]
+fn silent_video_reports_no_speech_without_writing() -> Result<()> {
+    let f = Fixture::new("Unexpected")?;
+    let path = f.dir.path().join("silent.mov");
+    let output = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=64x64:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo",
+            "-t",
+            "1",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(&path)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut p = Project::from_video(&path)?;
+    p.add_caption(0, 30, "Manual")?;
+    p.save(&f.project, true)?;
+    let original = fs::read(&f.project)?;
+    let result = f.transcribe(json!({"inPlace":true}))?;
+    ensure!(result["isError"] != true, "{result}");
+    assert_eq!(result["structuredContent"]["noSpeech"], true);
+    assert_eq!(original, fs::read(&f.project)?);
+    Ok(())
+}
+
+#[test]
+fn detached_dialogue_does_not_select_unrelated_ranges_from_the_same_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("source.wav");
+    write_sine_wav(&path, 3, 220., 0.25)?;
+    let mut p: Project = serde_json::from_value(json!({
+      "version":1,"size":[640,360],"rate":[30,1],
+      "tracks":[[{"path":path,"audio_only":false,"at":0,"source":0,"length":30,"gain":1.0,"opacity":1.0,"rect":[0,0,1,1]}]]
+    }))?;
+    let lane = p.detach_audio(0, 0)?;
+    let mut other = p.tracks[lane][0].clone();
+    other.source = 60;
+    p.tracks.push(vec![other]);
+    use rust_video_engine::whisper::{Scope, select_dialogue_clips};
+    assert_eq!(select_dialogue_clips(&p, &Scope::Auto)?, vec![(lane, 0)]);
+    Ok(())
+}
+
+#[test]
+fn empty_cli_and_batch_results_preserve_existing_subtitles() -> Result<()> {
+    let f = Fixture::new("[MUSIC]")?;
+    let before = fs::read(&f.project)?;
+    let original = Project::open(&f.project)?;
+    let patch = f.dir.path().join("patch.json");
+    fs::write(
+        &patch,
+        serde_json::to_vec(&json!({
+            "baseRevision":original.revision(),
+            "operations":[{"op":"transcribeCaptions","model":"local.bin","clipId":"c1","vad":false}]
+        }))?,
+    )?;
+    let out = f.dir.path().join("out.rvt");
+    for action in ["transcribe", "patch"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rust-video-engine"));
+        command.args(["timeline", action]).arg(&f.project);
+        match action {
+            "patch" => command.arg(&patch).arg(&out),
+            _ => command.arg("auto").arg(&f.model),
+        };
+        let result = command
+            .env("RVE_WHISPER_BIN", &f.bin)
+            .env("RVE_WHISPER_CACHE_DIR", f.dir.path())
+            .output()?;
+        ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(fs::read(&f.project)? == before);
+    }
+    assert_eq!(Project::open(&out)?.revision(), original.revision());
+    Ok(())
+}
+
+#[test]
+fn caption_and_srt_outputs_match_and_refuse_overwrite() -> Result<()> {
+    let f = Fixture::new("Voice")?;
+    let project = f.dir.path().join("out.rvt");
+    let srt_path = f.dir.path().join("out.srt");
+    let result =
+        f.transcribe(json!({"outputProjectPath":project,"outputSrtPath":srt_path,"clipId":"c1"}))?;
+    ensure!(result["isError"] != true, "{result}");
+    let updated = Project::open(&project)?;
+    assert_eq!(updated.captions, srt::read_srt(&srt_path, updated.rate)?);
+    assert_eq!(updated.captions[1].text, "Manual");
+    let before = fs::read(&f.project)?;
+    let subtitles = fs::read(&srt_path)?;
+    let result = f.transcribe(json!({"outputSrtPath":srt_path,"inPlace":true}))?;
+    assert_eq!(result["isError"], true);
+    assert!(fs::read(&f.project)? == before && fs::read(&srt_path)? == subtitles);
     Ok(())
 }

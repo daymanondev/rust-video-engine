@@ -243,6 +243,21 @@ pub fn read_srt(path: &Path, rate: [i32; 2]) -> Result<Vec<Caption>> {
 }
 
 pub fn write_srt(path: &Path, captions: &[Caption], rate: [i32; 2], replace: bool) -> Result<()> {
+    let (file, target) = stage_srt(path, captions, rate)?;
+    if replace {
+        file.persist(&target)?;
+    } else {
+        file.persist_noclobber(&target)
+            .context("Cannot write SRT to an existing file")?;
+    }
+    Ok(())
+}
+
+fn stage_srt(
+    path: &Path,
+    captions: &[Caption],
+    rate: [i32; 2],
+) -> Result<(tempfile::NamedTempFile, std::path::PathBuf)> {
     ensure!(
         path.extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("srt")),
@@ -258,13 +273,33 @@ pub fn write_srt(path: &Path, captions: &[Caption], rate: [i32; 2], replace: boo
     let mut file = tempfile::NamedTempFile::new_in(&dir)?;
     file.write_all(text.as_bytes())?;
     file.as_file().sync_all()?;
-    if replace {
-        file.persist(&target)?;
-    } else {
-        file.persist_noclobber(&target)
-            .context("Cannot write SRT to an existing file")?;
+    Ok((file, target))
+}
+
+/// Publish a new subtitle file before committing the project. If the project
+/// write is rejected, roll back only the file created by this request.
+pub(crate) fn with_new_srt<T>(
+    path: &Path,
+    captions: &[Caption],
+    rate: [i32; 2],
+    commit: impl FnOnce() -> Result<T>,
+) -> Result<(T, std::path::PathBuf)> {
+    use std::os::unix::fs::MetadataExt;
+    let (file, target) = stage_srt(path, captions, rate)?;
+    let ours = file.as_file().metadata()?;
+    let _open = file.persist_noclobber(&target)?;
+    match commit() {
+        Ok(value) => Ok((value, target)),
+        Err(error) => {
+            if let Ok(current) = target.symlink_metadata()
+                && (ours.dev(), ours.ino()) == (current.dev(), current.ino())
+            {
+                std::fs::remove_file(&target)
+                    .context("Project write failed and SRT cleanup failed")?;
+            }
+            Err(error)
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]

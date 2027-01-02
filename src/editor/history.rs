@@ -135,6 +135,17 @@ impl History {
         Ok(self.record(project, before, after, draft))
     }
 
+    pub fn record_transcription(
+        &mut self,
+        project: &mut Project,
+        pos: Position,
+        captions: Vec<rust_video_engine::timeline::Caption>,
+    ) -> Result<Option<Position>> {
+        let mut draft = project.clone();
+        draft.apply_transcribed_captions(captions)?;
+        Ok(self.record(project, pos, pos, draft))
+    }
+
     pub fn record(
         &mut self,
         project: &mut Project,

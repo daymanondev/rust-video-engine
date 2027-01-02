@@ -193,7 +193,7 @@ fn tool_definitions() -> Value {
                     "translate": { "type": "boolean", "default": false },
                     "maxChars": { "type": "integer", "minimum": 0, "maximum": 200, "default": 42 },
                     "vad": { "type": "boolean", "default": true },
-                    "replace": { "type": "boolean" },
+                    "replace": { "type": "boolean", "description": "Replace all captions. Defaults to false for clip or track requests and true for the whole project. No detected speech skips writes." },
                     "outputSrtPath": { "type": "string", "description": "Optional new .srt file path." },
                     "outputProjectPath": { "type": "string", "description": "Optional new .rvt destination path." },
                     "inPlace": { "type": "boolean", "default": false },
@@ -463,10 +463,6 @@ fn call_tool(name: &str, args: Value, raw: &[u8]) -> std::result::Result<Value, 
             Tool::TranscribeCaptions => {
                 let a: TranscribeArgs = serde_json::from_value(args)?;
                 ensure!(
-                    a.clip_id.is_none() || a.track.is_none(),
-                    "Provide either clipId or track, not both"
-                );
-                ensure!(
                     a.output_project_path.is_none() || !a.in_place,
                     "Provide either outputProjectPath or inPlace, not both"
                 );
@@ -479,55 +475,27 @@ fn call_tool(name: &str, args: Value, raw: &[u8]) -> std::result::Result<Value, 
                         "Revision mismatch: expected {expected}, current project is {base_rev}"
                     );
                 }
-                let scope = if let Some(id) = a.clip_id.as_deref() {
-                    let snap = base.inspect();
-                    let found = snap
+                let opts = crate::whisper::Request {
+                    clip_id: a.clip_id.as_deref(),
+                    track: a.track,
+                    language: a.language.as_deref(),
+                    model: a.model.as_deref(),
+                    translate: a.translate,
+                    max_chars: a.max_chars,
+                    vad: a.vad,
+                    replace: a.replace,
+                }
+                .resolve(source_canon.parent(), |id| {
+                    base.inspect()
                         .tracks
                         .iter()
                         .enumerate()
                         .find_map(|(lane, t)| {
                             t.clips.iter().find(|c| c.id == id).map(|c| (lane, c.index))
                         })
-                        .with_context(|| format!("Unknown clip ID: {id}"))?;
-                    crate::whisper::Scope::Clip(found.0, found.1)
-                } else if let Some(t) = a.track {
-                    let lane = t.checked_sub(1).context("Tracks start at 1")?;
-                    crate::whisper::Scope::Track(lane)
-                } else {
-                    crate::whisper::Scope::Auto
-                };
-                let model_spec = match a.model.as_deref() {
-                    Some(m) => {
-                        let resolved = if m.ends_with(".bin") || m.contains('/') || m.contains('\\')
-                        {
-                            let p = PathBuf::from(m);
-                            if p.is_absolute() {
-                                m.to_owned()
-                            } else {
-                                source_canon
-                                    .parent()
-                                    .unwrap_or(Path::new("."))
-                                    .join(p)
-                                    .to_string_lossy()
-                                    .into_owned()
-                            }
-                        } else {
-                            m.to_owned()
-                        };
-                        crate::whisper::ModelSpec::parse(&resolved)?
-                    }
-                    None => crate::whisper::ModelSpec::from_env_or_default()?,
-                };
-                let opts = crate::whisper::TranscribeOptions {
-                    language: a.language.unwrap_or_else(|| "auto".into()),
-                    model: model_spec,
-                    translate: a.translate.unwrap_or(false),
-                    max_chars: a.max_chars.unwrap_or(42),
-                    vad: a.vad.unwrap_or(true),
-                    scope,
-                    replace: a.replace,
-                };
-                if let Some(out_rvt) = a.output_project_path.as_deref() {
+                        .with_context(|| format!("Unknown clip ID: {id}"))
+                })?;
+                let destination = if let Some(out_rvt) = a.output_project_path.as_deref() {
                     ensure!(
                         out_rvt
                             .extension()
@@ -550,7 +518,10 @@ fn call_tool(name: &str, args: Value, raw: &[u8]) -> std::result::Result<Value, 
                         dest_canon != source_canon,
                         "outputProjectPath matches projectPath; pass inPlace=true to overwrite"
                     );
-                }
+                    Some(dest_canon)
+                } else {
+                    None
+                };
                 if let Some(srt_out) = a.output_srt_path.as_deref() {
                     ensure!(
                         srt_out
@@ -572,22 +543,31 @@ fn call_tool(name: &str, args: Value, raw: &[u8]) -> std::result::Result<Value, 
                 let proposed_rev = draft.revision();
                 let srt_text = crate::timeline::srt::format_srt(&draft.captions, draft.rate);
 
-                let (applied_to_disk, output_project_path) = if a.in_place {
-                    crate::timeline::ProjectFile::new(&source_canon, &base)?.save(&draft)?;
-                    (true, Some(source_canon.clone()))
-                } else if let Some(out_rvt) = a.output_project_path.as_deref() {
-                    draft.save(out_rvt, false)?;
-                    (true, Some(out_rvt.canonicalize()?))
-                } else {
-                    (false, None)
+                let commit = || -> Result<Option<PathBuf>> {
+                    if a.in_place {
+                        crate::timeline::ProjectFile::new(&source_canon, &base)?.save(&draft)?;
+                        Ok(Some(source_canon.clone()))
+                    } else if let Some(path) = destination {
+                        draft.save(&path, false)?;
+                        Ok(Some(path))
+                    } else {
+                        Ok(None)
+                    }
                 };
-
-                let written_srt = if let Some(srt_out) = a.output_srt_path.as_deref() {
-                    crate::timeline::srt::write_srt(srt_out, &draft.captions, draft.rate, false)?;
-                    Some(srt_out.canonicalize()?)
+                let (output_project_path, written_srt) = if count == 0 {
+                    (None, None)
+                } else if let Some(path) = a.output_srt_path.as_deref() {
+                    let (project, path) = crate::timeline::srt::with_new_srt(
+                        path,
+                        &draft.captions,
+                        draft.rate,
+                        commit,
+                    )?;
+                    (project, Some(path))
                 } else {
-                    None
+                    (commit()?, None)
                 };
+                let applied_to_disk = output_project_path.is_some();
 
                 Ok(json!({
                     "projectPath": source_canon,
@@ -601,7 +581,8 @@ fn call_tool(name: &str, args: Value, raw: &[u8]) -> std::result::Result<Value, 
                     "clipsProcessed": report.clips_processed,
                     "cacheHits": report.cache_hits,
                     "elapsedMs": report.elapsed_ms,
-                    "captionCount": count,
+                    "captionCount": draft.captions.len(),
+                    "noSpeech": count == 0,
                     "captions": draft.inspect().captions,
                     "srt": srt_text,
                 }))

@@ -449,8 +449,11 @@ impl Project {
     }
 
     pub fn apply_transcribed_captions(&mut self, captions: Vec<Caption>) -> Result<usize> {
-        let mut draft = self.clone();
         let count = captions.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        let mut draft = self.clone();
         draft.captions = captions;
         draft.hide_captions = false;
         draft.validate()?;

@@ -1,4 +1,5 @@
 mod captions;
+use captions::ModelControls;
 mod diagnostics;
 mod export;
 mod history;
@@ -301,7 +302,7 @@ struct Editor {
     captions_panel: captions::CaptionsPanel,
     transcribe: Option<transcribe::Job>,
     whisper_lang: captions::WhisperLang,
-    whisper_model: captions::WhisperModelUi,
+    whisper_model: captions::ModelPreset,
     export: Option<export::Job>,
     history: History,
     modifiers: ModifiersState,
@@ -431,7 +432,7 @@ impl Editor {
             captions_panel,
             transcribe: None,
             whisper_lang: captions::WhisperLang::default(),
-            whisper_model: captions::WhisperModelUi::default(),
+            whisper_model: captions::ModelPreset::default(),
             export: None,
             modifiers: ModifiersState::empty(),
             smoke,
@@ -858,15 +859,18 @@ impl Editor {
             let finished = job.finished();
             if finished {
                 let job = self.transcribe.take().unwrap();
-                let matches = job.matches_project(&self.project);
                 let pos = job.cursor;
-                match job.finish() {
-                    Ok(report) => {
-                        if !matches {
-                            self.note =
-                                "Captions or clips changed during transcription     |     Click Auto to retry"
-                                    .into();
-                        } else if report.captions.is_empty() {
+                match job.finish(&self.project, self.caption_edit.as_ref()) {
+                    Ok(transcribe::Completion::Canceled) => {
+                        self.note = "Canceled automatic captions".into()
+                    }
+                    Ok(transcribe::Completion::Stale) => {
+                        self.note =
+                            "Editing changed during transcription     |     Click Auto to retry"
+                                .into()
+                    }
+                    Ok(transcribe::Completion::Ready(report)) => {
+                        if report.captions.is_empty() {
                             self.note = "No speech detected in active clips".into();
                         } else {
                             let count = report.captions.len();
@@ -875,12 +879,11 @@ impl Editor {
                             } else {
                                 report.detected_language.to_uppercase()
                             };
-                            let mut draft = self.project.clone();
-                            draft.captions = report.captions;
-                            draft.hide_captions = false;
-                            if let Some(next) =
-                                self.history.record(&mut self.project, pos, pos, draft)
-                            {
+                            if let Some(next) = self.history.record_transcription(
+                                &mut self.project,
+                                pos,
+                                report.captions,
+                            )? {
                                 self.captions_open = true;
                                 self.captions_scroll = 0.0;
                                 self.changed(
@@ -893,12 +896,7 @@ impl Editor {
                         }
                     }
                     Err(err) => {
-                        let msg = err.to_string();
-                        self.note = if msg.contains("canceled") {
-                            "Canceled automatic captions".into()
-                        } else {
-                            typeface::ascii_label(&msg)
-                        };
+                        self.note = typeface::ascii_label(&err.to_string());
                     }
                 }
                 self.window.request_redraw();

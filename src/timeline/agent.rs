@@ -353,9 +353,9 @@ impl Patch {
                 }
                 Operation::TranscribeCaptions { model, .. } => {
                     if let Some(m) = model.as_mut()
-                        && (m.ends_with(".bin") || m.contains('/') || m.contains('\\'))
+                        && crate::whisper::ModelSpec::is_path(m)
                     {
-                        *m = resolve_relative_to(base_dir, Path::new(m))
+                        *m = resolve_relative_to(base_dir, Path::new(m.trim()))
                             .to_string_lossy()
                             .into_owned();
                     }
