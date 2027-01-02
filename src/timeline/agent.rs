@@ -3,7 +3,7 @@
 //! revision and runs transactionally on a cloned draft.
 use super::{Clip, Edit, MAX_TRACKS, Project, video::Compositor};
 use crate::{
-    audio::{EXPORT_RATE, duck::DEFAULT_REDUCTION_DB, sample_at, timeline::TimelineMix},
+    audio::{EXPORT_RATE, duck::DEFAULT_REDUCTION_DB, timeline::TimelineMix},
     decode::Decoder,
     gpu,
 };
@@ -44,19 +44,6 @@ fn frames_to_sec(frames: u32, fps: f64) -> f64 {
     } else {
         (f64::from(frames) / fps * 1000.0).round() / 1000.0
     }
-}
-
-fn validate_custom_id(id: &str) -> Result<()> {
-    ensure!(
-        !id.is_empty() && id.len() <= 64,
-        "ID must be 1 to 64 characters long"
-    );
-    ensure!(
-        id.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-        "ID '{id}' must contain only ASCII letters, digits, '-' or '_'"
-    );
-    Ok(())
 }
 
 fn resolve_relative_to(base_dir: &Path, raw: &Path) -> PathBuf {
@@ -121,40 +108,10 @@ fn canonical_target(path: &Path) -> Result<PathBuf> {
     Ok(parent.join(file_name))
 }
 
-fn next_free_id(prefix: &str, counter: &mut usize, used: &mut HashSet<String>) -> String {
-    loop {
-        *counter += 1;
-        let candidate = format!("{prefix}{counter}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-    }
-}
-
 /// Generate a non-clobbering `<stem>-edited.rvt`, `<stem>-edited-2.rvt`, ... path
 /// next to `project_path`.
 pub fn default_patched_rvt_path(project_path: &Path) -> Result<PathBuf> {
-    let parent = project_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let stem = project_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("project");
-    for n in 1..=9999 {
-        let name = if n == 1 {
-            format!("{stem}-edited.rvt")
-        } else {
-            format!("{stem}-edited-{n}.rvt")
-        };
-        let candidate = parent.join(name);
-        if !candidate.try_exists()? {
-            return Ok(candidate);
-        }
-    }
-    bail!("Too many edited project files in {}", parent.display())
+    super::output_path(project_path, "-edited", "rvt")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -344,6 +301,14 @@ pub struct Patch {
 }
 
 impl Patch {
+    pub(crate) fn check_size(bytes: u64) -> Result<()> {
+        ensure!(
+            bytes <= MAX_PATCH_BYTES,
+            "Patch exceeds {MAX_PATCH_BYTES} byte limit"
+        );
+        Ok(())
+    }
+
     /// Load a JSON patch file, enforcing size bounds and resolving relative paths
     /// against the patch file's directory.
     pub fn load_file(path: &Path) -> Result<Self> {
@@ -354,18 +319,12 @@ impl Patch {
         );
         let canon = path.canonicalize()?;
         let len = canon.metadata()?.len();
-        ensure!(
-            len <= MAX_PATCH_BYTES,
-            "Patch file exceeds {MAX_PATCH_BYTES} byte limit"
-        );
+        Self::check_size(len)?;
         let mut raw = String::new();
         File::open(&canon)?
             .take(MAX_PATCH_BYTES + 1)
             .read_to_string(&mut raw)?;
-        ensure!(
-            raw.len() as u64 <= MAX_PATCH_BYTES,
-            "Patch file exceeds {MAX_PATCH_BYTES} byte limit"
-        );
+        Self::check_size(raw.len() as u64)?;
         let mut patch: Self = serde_json::from_str(&raw).context("Invalid patch JSON")?;
         if let Some(dir) = canon.parent() {
             patch.resolve_paths(dir);
@@ -654,56 +613,6 @@ pub struct ApplySummary {
     pub snapshot: ProjectSnapshot,
 }
 
-fn find_clip_by_id(clip_ids: &[Vec<String>], target: &str) -> Result<(usize, usize)> {
-    for (lane, ids) in clip_ids.iter().enumerate() {
-        if let Some(index) = ids.iter().position(|id| id == target) {
-            return Ok((lane, index));
-        }
-    }
-    bail!("Unknown clip ID: {target}")
-}
-
-fn find_caption_by_id(caption_ids: &[String], target: &str) -> Result<usize> {
-    caption_ids
-        .iter()
-        .position(|id| id == target)
-        .with_context(|| format!("Unknown caption ID: {target}"))
-}
-
-fn register_custom_or_auto_id(
-    custom: Option<&str>,
-    prefix: &str,
-    counter: &mut usize,
-    used: &mut HashSet<String>,
-) -> Result<String> {
-    if let Some(id) = custom {
-        validate_custom_id(id)?;
-        ensure!(used.insert(id.to_string()), "Duplicate ID: {id}");
-        Ok(id.to_string())
-    } else {
-        Ok(next_free_id(prefix, counter, used))
-    }
-}
-
-fn resolve_asset_path(
-    assets: &HashMap<String, PathBuf>,
-    asset_id: Option<&str>,
-    path: Option<&Path>,
-) -> Result<PathBuf> {
-    match (asset_id, path) {
-        (Some(id), None) => assets
-            .get(id)
-            .cloned()
-            .with_context(|| format!("Unknown asset ID: {id}")),
-        (None, Some(p)) => {
-            ensure!(p.is_file(), "Missing media: {}", p.display());
-            Ok(p.canonicalize()?)
-        }
-        (Some(_), Some(_)) => bail!("Provide either assetId or path, not both"),
-        (None, None) => bail!("Provide either assetId or path"),
-    }
-}
-
 fn operation_label(op: &Operation) -> String {
     match op {
         Operation::Split { clip_id, at, .. } => format!("split {clip_id} at {at}"),
@@ -774,40 +683,7 @@ fn operation_label(op: &Operation) -> String {
     }
 }
 
-fn find_empty_audio_lane(project: &Project, at: u32, end: u32) -> Option<usize> {
-    (0..project.tracks.len())
-        .find(|&lane| {
-            let track = &project.tracks[lane];
-            !track.is_empty()
-                && track.iter().all(|c| c.audio_only)
-                && track.iter().all(|c| c.end() <= at || end <= c.at)
-        })
-        .or_else(|| (project.tracks.len() < MAX_TRACKS).then_some(project.tracks.len()))
-}
-
-fn sync_id_insert(ids: &mut Vec<Vec<String>>, lane: usize, index: usize, id: String) {
-    if ids.len() <= lane {
-        ids.resize_with(lane + 1, Vec::new);
-    }
-    ids[lane].insert(index, id);
-}
-
-fn insert_clip_with_id(
-    draft: &mut Project,
-    clip_ids: &mut Vec<Vec<String>>,
-    lane: usize,
-    clip: Clip,
-    id: String,
-) -> Result<usize> {
-    ensure!(lane < MAX_TRACKS, "Lane outside project limit");
-    if draft.tracks.len() <= lane {
-        draft.tracks.resize_with(lane + 1, Vec::new);
-    }
-    let idx = draft.tracks[lane].partition_point(|other| other.at < clip.at);
-    draft.tracks[lane].insert(idx, clip);
-    sync_id_insert(clip_ids, lane, idx, id);
-    Ok(idx)
-}
+mod batch;
 
 impl Project {
     /// Deterministic revision fingerprint over the canonical project state.
@@ -1009,615 +885,7 @@ impl Project {
             "Expected 1 to {MAX_PATCH_OPERATIONS} patch operations"
         );
 
-        let initial_snap = self.inspect();
-        let mut draft = self.clone();
-        let mut clip_ids: Vec<Vec<String>> = initial_snap
-            .tracks
-            .iter()
-            .map(|t| t.clips.iter().map(|c| c.id.clone()).collect())
-            .collect();
-        let mut caption_ids: Vec<String> =
-            initial_snap.captions.iter().map(|c| c.id.clone()).collect();
-        let mut assets: HashMap<String, PathBuf> = initial_snap
-            .assets
-            .iter()
-            .map(|a| (a.id.clone(), a.path.clone()))
-            .collect();
-
-        let mut used_clip_ids: HashSet<String> = clip_ids.iter().flatten().cloned().collect();
-        let mut used_caption_ids: HashSet<String> = caption_ids.iter().cloned().collect();
-        let mut clip_counter = used_clip_ids.len();
-        let mut caption_counter = used_caption_ids.len();
-
-        for (id, raw_path) in &patch.assets {
-            validate_custom_id(id)?;
-            ensure!(
-                !assets.contains_key(id),
-                "Duplicate asset ID in patch: {id}"
-            );
-            assets.insert(id.clone(), raw_path.clone());
-        }
-
-        let mut focus: Option<(usize, u32)> = None;
-        let mut touched_audio = false;
-
-        for (step, op) in patch.operations.iter().enumerate() {
-            let result: Result<()> = (|| {
-                match op {
-                    Operation::Split {
-                        clip_id,
-                        at,
-                        right_id,
-                    } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let clip = &draft.tracks[lane][index];
-                        ensure!(
-                            *at > clip.at && *at < clip.end(),
-                            "Split frame {at} must lie strictly inside clip {clip_id} ({}..{})",
-                            clip.at,
-                            clip.end()
-                        );
-                        let new_right_id = register_custom_or_auto_id(
-                            right_id.as_deref(),
-                            "c",
-                            &mut clip_counter,
-                            &mut used_clip_ids,
-                        )?;
-                        draft.edit(lane, *at, Edit::Split)?;
-                        clip_ids[lane].insert(index + 1, new_right_id);
-                        focus = Some((lane, *at));
-                    }
-                    Operation::Join { clip_id } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let at = draft.tracks[lane][index].at;
-                        ensure!(
-                            index + 1 < draft.tracks[lane].len(),
-                            "Clip {clip_id} has no following clip to join"
-                        );
-                        draft.edit(lane, at, Edit::Join)?;
-                        let removed_id = clip_ids[lane].remove(index + 1);
-                        used_clip_ids.remove(&removed_id);
-                        focus = Some((lane, at));
-                    }
-                    Operation::Trim {
-                        clip_id,
-                        skip,
-                        length,
-                    } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let at = draft.tracks[lane][index].at;
-                        draft.edit(
-                            lane,
-                            at,
-                            Edit::Trim {
-                                skip: *skip,
-                                length: *length,
-                            },
-                        )?;
-                        let new_at = draft.tracks[lane][index].at;
-                        focus = Some((lane, new_at));
-                    }
-                    Operation::SetClipRange {
-                        clip_id,
-                        at,
-                        source,
-                        length,
-                    } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        ensure!(
-                            *length > 0
-                                && at.checked_add(*length).is_some()
-                                && source.checked_add(*length).is_some(),
-                            "Invalid frame range"
-                        );
-                        let mut clip = draft.tracks[lane].remove(index);
-                        let id = clip_ids[lane].remove(index);
-                        clip.at = *at;
-                        clip.source = *source;
-                        clip.length = *length;
-                        let dest_idx =
-                            insert_clip_with_id(&mut draft, &mut clip_ids, lane, clip, id)?;
-                        draft.verify_clip_media(&draft.tracks[lane][dest_idx])?;
-                        draft.validate()?;
-                        focus = Some((lane, *at));
-                    }
-                    Operation::Remove { clip_id } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let at = draft.tracks[lane][index].at;
-                        draft.edit(lane, at, Edit::Remove)?;
-                        let removed_id = clip_ids[lane].remove(index);
-                        used_clip_ids.remove(&removed_id);
-                        focus = Some((lane, at));
-                    }
-                    Operation::RippleDelete { clip_id } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let at = draft.tracks[lane][index].at;
-                        draft.edit(lane, at, Edit::RippleDelete)?;
-                        let removed_id = clip_ids[lane].remove(index);
-                        used_clip_ids.remove(&removed_id);
-                        focus = Some((lane, at));
-                    }
-                    Operation::MoveClip { clip_id, track, at } => {
-                        let dest_lane = track.checked_sub(1).context("Tracks start at 1")?;
-                        ensure!(dest_lane < MAX_TRACKS, "Track outside project limit");
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let orig_at = draft.tracks[lane][index].at;
-                        let id = clip_ids[lane].remove(index);
-                        draft.edit(
-                            lane,
-                            orig_at,
-                            Edit::Move {
-                                lane: dest_lane,
-                                at: *at,
-                            },
-                        )?;
-                        let dest_idx = draft.tracks[dest_lane]
-                            .iter()
-                            .position(|c| c.at == *at)
-                            .context("Moved clip missing")?;
-                        sync_id_insert(&mut clip_ids, dest_lane, dest_idx, id);
-                        focus = Some((dest_lane, *at));
-                    }
-                    Operation::Rotate {
-                        clip_id,
-                        quarter_turns,
-                    } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let clip = &mut draft.tracks[lane][index];
-                        ensure!(!clip.audio_only, "Cannot rotate an audio-only clip");
-                        let at = clip.at;
-                        if let Some(turns) = quarter_turns {
-                            ensure!(*turns < 4, "quarterTurns must be 0..=3");
-                            clip.turn = *turns;
-                            draft.validate()?;
-                        } else {
-                            draft.edit(lane, at, Edit::Rotate)?;
-                        }
-                        focus = Some((lane, at));
-                    }
-                    Operation::SetLevels {
-                        clip_id,
-                        gain,
-                        opacity,
-                    } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let clip = &draft.tracks[lane][index];
-                        let at = clip.at;
-                        let next_gain = gain.unwrap_or(clip.gain);
-                        let next_opacity = opacity.unwrap_or(clip.opacity);
-                        draft.edit(
-                            lane,
-                            at,
-                            Edit::Levels {
-                                gain: next_gain,
-                                opacity: next_opacity,
-                            },
-                        )?;
-                        focus = Some((lane, at));
-                    }
-                    Operation::SetMute { clip_id, muted } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let clip = &mut draft.tracks[lane][index];
-                        let at = clip.at;
-                        match muted {
-                            Some(m) => clip.muted = *m,
-                            None => draft.edit(lane, at, Edit::ToggleMute)?,
-                        }
-                        focus = Some((lane, at));
-                    }
-                    Operation::SetRect { clip_id, rect } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let at = draft.tracks[lane][index].at;
-                        draft.tracks[lane][index].rect = *rect;
-                        draft.validate()?;
-                        focus = Some((lane, at));
-                    }
-                    Operation::ArrangeGrid => {
-                        let n = draft.tracks.len();
-                        for (i, track) in draft.tracks.iter_mut().enumerate() {
-                            for c in track.iter_mut().filter(|c| !c.audio_only) {
-                                c.rect = Project::grid_rect(n, i);
-                                c.opacity = 1.0;
-                            }
-                        }
-                        draft.validate()?;
-                    }
-                    Operation::AddClip {
-                        id,
-                        asset_id,
-                        path,
-                        track,
-                        at,
-                        source,
-                        length,
-                        audio_only,
-                        gain,
-                        opacity,
-                        rect,
-                        turn,
-                    } => {
-                        let resolved =
-                            resolve_asset_path(&assets, asset_id.as_deref(), path.as_deref())?;
-                        ensure!(resolved.is_file(), "Missing media: {}", resolved.display());
-                        let is_audio = audio_only.unwrap_or(false);
-                        let lane = match track {
-                            Some(t) => t.checked_sub(1).context("Tracks start at 1")?,
-                            None => draft.tracks.len(),
-                        };
-                        ensure!(lane < MAX_TRACKS, "Track outside project limit");
-                        let at_frame = match at {
-                            None => 0,
-                            Some(ClipPlacement::Frame(f)) => *f,
-                            Some(ClipPlacement::Keyword(kw)) if kw == "end" => draft
-                                .tracks
-                                .get(lane)
-                                .and_then(|t| t.last())
-                                .map_or(0, Clip::end),
-                            Some(ClipPlacement::Keyword(other)) => {
-                                bail!("Invalid clip placement '{other}', expected frame or 'end'")
-                            }
-                        };
-                        let source_frame = source.unwrap_or(0);
-                        let clip_length = match length {
-                            Some(l) => *l,
-                            None if !is_audio => {
-                                let info = Decoder::open(&resolved)?.info();
-                                info.frames
-                                    .checked_sub(source_frame)
-                                    .filter(|&l| l > 0)
-                                    .context("Source offset exceeds video length")?
-                            }
-                            None => draft
-                                .info()
-                                .frames
-                                .checked_sub(at_frame)
-                                .filter(|&l| l > 0)
-                                .context("Audio clip starts past end of project")?,
-                        };
-                        let new_id = register_custom_or_auto_id(
-                            id.as_deref(),
-                            "c",
-                            &mut clip_counter,
-                            &mut used_clip_ids,
-                        )?;
-                        let clip = Clip {
-                            path: resolved,
-                            at: at_frame,
-                            source: source_frame,
-                            length: clip_length,
-                            gain: gain.unwrap_or(1.0),
-                            muted: false,
-                            opacity: opacity.unwrap_or(if is_audio { 0.0 } else { 1.0 }),
-                            rect: rect.unwrap_or([0.0, 0.0, 1.0, 1.0]),
-                            turn: turn.unwrap_or(0),
-                            audio_only: is_audio,
-                            envelope: Vec::new(),
-                        };
-                        let idx =
-                            insert_clip_with_id(&mut draft, &mut clip_ids, lane, clip, new_id)?;
-                        draft.validate()?;
-                        draft.verify_clip_media(&draft.tracks[lane][idx])?;
-                        if is_audio {
-                            touched_audio = true;
-                        }
-                        focus = Some((lane, at_frame));
-                    }
-                    Operation::AddMusic {
-                        id,
-                        asset_id,
-                        path,
-                        track,
-                        at,
-                        source,
-                        length,
-                        fit,
-                        gain,
-                    } => {
-                        let resolved =
-                            resolve_asset_path(&assets, asset_id.as_deref(), path.as_deref())?;
-                        ensure!(resolved.is_file(), "Missing media: {}", resolved.display());
-                        let at_frame = at.unwrap_or(0);
-                        let source_frame = source.unwrap_or(0);
-                        let fit_mode = fit.unwrap_or_default();
-                        let clip_length = match (fit_mode, length) {
-                            (MusicFit::Explicit, Some(l)) => *l,
-                            (MusicFit::Explicit, None) => {
-                                bail!("fit='explicit' requires length")
-                            }
-                            (MusicFit::TrimToProject, Some(l)) => {
-                                let remaining = draft
-                                    .info()
-                                    .frames
-                                    .checked_sub(at_frame)
-                                    .filter(|&r| r > 0)
-                                    .context("Music starts past end of project")?;
-                                (*l).min(remaining)
-                            }
-                            (MusicFit::TrimToProject, None) => draft
-                                .info()
-                                .frames
-                                .checked_sub(at_frame)
-                                .filter(|&r| r > 0)
-                                .context("Music starts past end of project")?,
-                            (MusicFit::Source, Some(l)) => *l,
-                            (MusicFit::Source, None) => {
-                                let mut samples = 0usize;
-                                let probe_limit = sample_at(
-                                    draft.info().frames.saturating_add(1),
-                                    draft.info(),
-                                    EXPORT_RATE,
-                                )
-                                .max(EXPORT_RATE as usize);
-                                crate::audio::input::decode(
-                                    &resolved,
-                                    EXPORT_RATE,
-                                    probe_limit,
-                                    |chunk| {
-                                        samples += chunk.len();
-                                        Ok(())
-                                    },
-                                )?;
-                                let fps = draft.info().fps();
-                                let total_frames = ((samples as f64 / f64::from(EXPORT_RATE)) * fps)
-                                    .floor()
-                                    as u32;
-                                total_frames
-                                    .checked_sub(source_frame)
-                                    .filter(|&l| l > 0)
-                                    .context("Music source has no samples at offset")?
-                            }
-                        };
-                        let lane = match track {
-                            Some(t) => t.checked_sub(1).context("Tracks start at 1")?,
-                            None => find_empty_audio_lane(
-                                &draft,
-                                at_frame,
-                                at_frame.saturating_add(clip_length),
-                            )
-                            .context("Maximum of 16 tracks reached")?,
-                        };
-                        let new_id = register_custom_or_auto_id(
-                            id.as_deref(),
-                            "c",
-                            &mut clip_counter,
-                            &mut used_clip_ids,
-                        )?;
-                        let clip = Clip {
-                            path: resolved,
-                            at: at_frame,
-                            source: source_frame,
-                            length: clip_length,
-                            gain: gain.unwrap_or(0.2),
-                            muted: false,
-                            opacity: 0.0,
-                            rect: [0.0, 0.0, 1.0, 1.0],
-                            turn: 0,
-                            audio_only: true,
-                            envelope: Vec::new(),
-                        };
-                        let idx =
-                            insert_clip_with_id(&mut draft, &mut clip_ids, lane, clip, new_id)?;
-                        draft.validate()?;
-                        draft.verify_clip_media(&draft.tracks[lane][idx])?;
-                        touched_audio = true;
-                        focus = Some((lane, at_frame));
-                    }
-                    Operation::ReplaceAudio {
-                        clip_id,
-                        id,
-                        asset_id,
-                        path,
-                        source,
-                        gain,
-                    } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let resolved =
-                            resolve_asset_path(&assets, asset_id.as_deref(), path.as_deref())?;
-                        ensure!(resolved.is_file(), "Missing media: {}", resolved.display());
-                        let is_audio_only = draft.tracks[lane][index].audio_only;
-                        if is_audio_only {
-                            let clip = &mut draft.tracks[lane][index];
-                            let at = clip.at;
-                            clip.path = resolved;
-                            if let Some(s) = source {
-                                clip.source = *s;
-                            }
-                            if let Some(g) = gain {
-                                clip.gain = *g;
-                            }
-                            clip.envelope.clear();
-                            draft.validate()?;
-                            draft.verify_clip_media(&draft.tracks[lane][index])?;
-                            touched_audio = true;
-                            focus = Some((lane, at));
-                        } else {
-                            let target_at = draft.tracks[lane][index].at;
-                            let target_len = draft.tracks[lane][index].length;
-                            let target_end = draft.tracks[lane][index].end();
-                            let prev_gain = draft.tracks[lane][index].gain;
-                            let dest_lane = draft
-                                .find_detach_lane(lane, target_at, target_end)
-                                .context("Maximum of 16 tracks reached")?;
-                            let new_id = register_custom_or_auto_id(
-                                id.as_deref(),
-                                "c",
-                                &mut clip_counter,
-                                &mut used_clip_ids,
-                            )?;
-                            // Silence source mix by default to prevent audio doubling.
-                            let video = &mut draft.tracks[lane][index];
-                            video.gain = 0.0;
-                            video.muted = false;
-                            video.envelope.clear();
-                            let audio_clip = Clip {
-                                path: resolved,
-                                at: target_at,
-                                source: source.unwrap_or(0),
-                                length: target_len,
-                                gain: gain.unwrap_or(if prev_gain > 0.0 { prev_gain } else { 1.0 }),
-                                muted: false,
-                                opacity: 0.0,
-                                rect: [0.0, 0.0, 1.0, 1.0],
-                                turn: 0,
-                                audio_only: true,
-                                envelope: Vec::new(),
-                            };
-                            let idx = insert_clip_with_id(
-                                &mut draft,
-                                &mut clip_ids,
-                                dest_lane,
-                                audio_clip,
-                                new_id,
-                            )?;
-                            draft.validate()?;
-                            draft.verify_clip_media(&draft.tracks[dest_lane][idx])?;
-                            touched_audio = true;
-                            focus = Some((dest_lane, target_at));
-                        }
-                    }
-                    Operation::DetachAudio { clip_id, audio_id } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let at = draft.tracks[lane][index].at;
-                        let new_id = register_custom_or_auto_id(
-                            audio_id.as_deref(),
-                            "c",
-                            &mut clip_counter,
-                            &mut used_clip_ids,
-                        )?;
-                        let dest_lane = draft.detach_audio_checked(lane, at)?;
-                        let dest_idx = draft.tracks[dest_lane]
-                            .iter()
-                            .position(|c| c.at == at)
-                            .context("Detached audio clip missing")?;
-                        sync_id_insert(&mut clip_ids, dest_lane, dest_idx, new_id);
-                        touched_audio = true;
-                        focus = Some((dest_lane, at));
-                    }
-                    Operation::DuckMusic {
-                        clip_id,
-                        reduction_db,
-                    } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let at = draft.tracks[lane][index].at;
-                        let db = reduction_db.unwrap_or(DEFAULT_REDUCTION_DB);
-                        draft.duck_clip(lane, at, db)?;
-                        focus = Some((lane, at));
-                    }
-                    Operation::UnduckMusic { clip_id } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let at = draft.tracks[lane][index].at;
-                        draft.edit(lane, at, Edit::ClearEnvelope)?;
-                        focus = Some((lane, at));
-                    }
-                    Operation::SetEnvelopePoint { clip_id, at, gain } => {
-                        let (lane, index) = find_clip_by_id(&clip_ids, clip_id)?;
-                        let clip_at = draft.tracks[lane][index].at;
-                        draft.edit(
-                            lane,
-                            clip_at,
-                            Edit::SetEnvelopePoint {
-                                at: *at,
-                                gain: *gain,
-                            },
-                        )?;
-                        focus = Some((lane, (*at).min(draft.tracks[lane][index].end() - 1)));
-                    }
-                    Operation::AddCaption {
-                        id,
-                        at,
-                        length,
-                        text,
-                    } => {
-                        let new_id = register_custom_or_auto_id(
-                            id.as_deref(),
-                            "cap",
-                            &mut caption_counter,
-                            &mut used_caption_ids,
-                        )?;
-                        let idx = draft.add_caption(*at, *length, text)?;
-                        caption_ids.insert(idx, new_id);
-                        focus = focus.or(Some((0, *at)));
-                    }
-                    Operation::EditCaption { caption_id, text } => {
-                        let idx = find_caption_by_id(&caption_ids, caption_id)?;
-                        draft.set_caption_text(idx, text)?;
-                    }
-                    Operation::RetimeCaption {
-                        caption_id,
-                        at,
-                        length,
-                    } => {
-                        let idx = find_caption_by_id(&caption_ids, caption_id)?;
-                        let frame = draft.captions[idx].at;
-                        let dest = draft.retime_caption_at(frame, *at, *length)?;
-                        let id = caption_ids.remove(idx);
-                        caption_ids.insert(dest, id);
-                    }
-                    Operation::RemoveCaption { caption_id } => {
-                        let idx = find_caption_by_id(&caption_ids, caption_id)?;
-                        draft.remove_caption_index(idx)?;
-                        let removed_id = caption_ids.remove(idx);
-                        used_caption_ids.remove(&removed_id);
-                    }
-                    Operation::ClearCaptions => {
-                        draft.clear_captions();
-                        caption_ids.clear();
-                        used_caption_ids.clear();
-                    }
-                    Operation::ImportSrt { asset_id, path } => {
-                        let resolved =
-                            resolve_asset_path(&assets, asset_id.as_deref(), path.as_deref())?;
-                        draft.import_srt(&resolved)?;
-                        caption_ids.clear();
-                        used_caption_ids.clear();
-                        caption_counter = 0;
-                        for _ in 0..draft.captions.len() {
-                            caption_ids.push(next_free_id(
-                                "cap",
-                                &mut caption_counter,
-                                &mut used_caption_ids,
-                            ));
-                        }
-                    }
-                    Operation::SetCaptionsVisible { visible } => {
-                        draft.hide_captions = !visible;
-                    }
-                    Operation::RelinkMedia {
-                        target,
-                        replacement_path,
-                    } => {
-                        draft.relink(target, replacement_path)?;
-                    }
-                }
-                Ok(())
-            })();
-            result.with_context(|| {
-                format!("Operation {} ({}) failed", step + 1, operation_label(op))
-            })?;
-        }
-
-        draft.check_present_media()?;
-        if touched_audio && !draft.has_missing_media() {
-            TimelineMix::open(&draft, EXPORT_RATE)?;
-        }
-        let new_revision = draft.revision();
-        let final_snap = draft.inspect();
-        let mut clip_aliases = HashMap::new();
-        for (lane, track) in final_snap.tracks.iter().enumerate() {
-            for (index, clip_snap) in track.clips.iter().enumerate() {
-                if let Some(batch_id) = clip_ids.get(lane).and_then(|ids| ids.get(index)) {
-                    clip_aliases.insert(batch_id.clone(), clip_snap.id.clone());
-                }
-            }
-        }
-        Ok(PatchOutcome {
-            project: draft,
-            base_revision,
-            new_revision,
-            applied: patch.operations.len(),
-            focus,
-            clip_aliases,
-        })
+        batch::apply(self, patch, base_revision)
     }
 }
 
@@ -1767,18 +1035,54 @@ pub fn render_audio_sample_wav(
 }
 
 fn next_preview_file(dir: &Path, stem: &str, ext: &str) -> Result<PathBuf> {
-    for n in 1..=9999 {
-        let name = if n == 1 {
-            format!("{stem}.{ext}")
-        } else {
-            format!("{stem}-{n}.{ext}")
-        };
-        let candidate = dir.join(name);
-        if !candidate.try_exists()? {
-            return Ok(candidate);
-        }
+    super::output_path(&dir.join(stem), "", ext)
+}
+
+/// Stage each preview on its destination volume. Publish the project last
+/// so that relative media paths are based on its final directory.
+#[derive(Default)]
+struct PreviewFiles {
+    staged: Vec<(tempfile::TempDir, PathBuf, PathBuf)>,
+}
+
+impl PreviewFiles {
+    fn stage(&mut self, dest: &Path, ext: &str) -> Result<PathBuf> {
+        let dir = tempfile::tempdir_in(ensure_parent_dir(dest)?)?;
+        let path = dir.path().join(format!("preview.{ext}"));
+        self.staged.push((dir, path.clone(), dest.to_owned()));
+        Ok(path)
     }
-    bail!("Too many preview files in {}", dir.display())
+
+    fn publish(self, project: &Project, preview: Option<&Path>) -> Result<Option<PathBuf>> {
+        use std::{fs, os::unix::fs::MetadataExt};
+        let mut published = Vec::new();
+        let result = (|| {
+            for (_, src, dest) in &self.staged {
+                let handle = File::open(src)?;
+                tempfile::TempPath::try_from_path(src)?
+                    .persist_noclobber(dest)
+                    .context("Cannot publish preview to a new file")?;
+                published.push((handle, dest));
+            }
+            preview
+                .map(|p| {
+                    let dest = ensure_new_file_with_ext(p, "rvt")?;
+                    project.save(&dest, false)?;
+                    Ok(dest)
+                })
+                .transpose()
+        })();
+        if result.is_err() {
+            for (handle, dest) in published {
+                if let (Ok(a), Ok(b)) = (handle.metadata(), fs::symlink_metadata(dest))
+                    && (a.dev(), a.ino()) == (b.dev(), b.ino())
+                {
+                    let _ = fs::remove_file(dest);
+                }
+            }
+        }
+        result
+    }
 }
 
 /// Validate a patch against `project_path` without modifying the source project,
@@ -1818,13 +1122,7 @@ pub fn propose_edits(
     let outcome = project.apply_patch(patch)?;
     let ops_summary: Vec<String> = patch.operations.iter().map(operation_label).collect();
 
-    let saved_preview = if let Some(p) = preview_project_path {
-        let dest = ensure_new_file_with_ext(p, "rvt")?;
-        outcome.project.save(&dest, false)?;
-        Some(dest)
-    } else {
-        None
-    };
+    let mut previews = PreviewFiles::default();
 
     let mut thumbnails = Vec::with_capacity(preview_frames.len());
     for (idx, req) in preview_frames.iter().enumerate() {
@@ -1837,7 +1135,10 @@ pub fn propose_edits(
         let frame_hint = resolved_req.frame.unwrap_or(0);
         let stem = format!("proposal-preview-{}-{frame_hint}", idx + 1);
         let out = next_preview_file(&artifact_dir, &stem, "png")?;
-        thumbnails.push(render_thumbnail_png(&outcome.project, &resolved_req, &out)?);
+        let staged = previews.stage(&out, "png")?;
+        let mut artifact = render_thumbnail_png(&outcome.project, &resolved_req, &staged)?;
+        artifact.path = out;
+        thumbnails.push(artifact);
     }
 
     let audio_sample = if let Some(audio_req) = preview_audio {
@@ -1852,16 +1153,21 @@ pub fn propose_edits(
                 "wav",
             )?,
         };
-        Some(render_audio_sample_wav(
+        let dest = ensure_new_file_with_ext(&out, "wav")?;
+        let staged = previews.stage(&dest, "wav")?;
+        let mut sample = render_audio_sample_wav(
             &outcome.project,
             audio_req.start_frame,
             audio_req.end_frame,
-            &out,
-        )?)
+            &staged,
+        )?;
+        sample.path = dest;
+        Some(sample)
     } else {
         None
     };
 
+    let saved_preview = previews.publish(&outcome.project, preview_project_path)?;
     let snapshot = outcome.project.inspect();
     Ok(ProposalSummary {
         source_project: source_canon,
@@ -1898,7 +1204,11 @@ pub fn apply_edits_to_disk(
     };
     let project = Project::open_allowing_missing(&source_canon)?;
     let outcome = project.apply_patch(patch)?;
-    outcome.project.save(&dest, in_place)?;
+    if in_place {
+        super::ProjectFile::new(&source_canon, &project)?.save(&outcome.project)?;
+    } else {
+        outcome.project.save(&dest, false)?;
+    }
     let snapshot = outcome.project.inspect();
     Ok(ApplySummary {
         source_project: source_canon,
@@ -2048,6 +1358,22 @@ mod tests {
             ],
         };
         assert!(p.apply_patch(&too_many).is_err());
+    }
+
+    #[test]
+    fn preview_publication_rolls_back_only_owned_artifacts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = dir.path().join("first.png");
+        let second = dir.path().join("second.wav");
+        let mut files = PreviewFiles::default();
+        std::fs::write(files.stage(&first, "png")?, b"new thumbnail")?;
+        std::fs::write(files.stage(&second, "wav")?, b"new audio")?;
+        std::fs::write(&second, b"existing")?;
+        assert!(files.publish(&fixture(), None).is_err());
+        assert!(!first.exists());
+        assert_eq!(std::fs::read(&second)?, b"existing");
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
     }
 
     #[test]

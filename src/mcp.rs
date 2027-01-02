@@ -9,7 +9,7 @@ use crate::timeline::{
     },
     mp4,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -135,10 +135,21 @@ fn tool_err(err: &anyhow::Error) -> Value {
     })
 }
 
+#[derive(serde::Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Tool {
+    InspectProject,
+    ReadTranscript,
+    RenderThumbnail,
+    RenderAudioSample,
+    ProposeEdits,
+    ApplyEdits,
+    ExportMp4,
+}
 fn tool_definitions() -> Value {
     json!([
         {
-            "name": "inspect_project",
+            "name": Tool::InspectProject,
             "description": "Inspect a .rvt project file and return its revision token, canvas/rate metadata, assets, tracks/clips with stable IDs, captions, and missing media.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
@@ -151,7 +162,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "read_transcript",
+            "name": Tool::ReadTranscript,
             "description": "Read caption cues for the project or projected onto a specific clip ID's source time range.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false },
             "inputSchema": {
@@ -165,7 +176,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "render_thumbnail",
+            "name": Tool::RenderThumbnail,
             "description": "Render a frame or isolated clip thumbnail to a new PNG file (never overwrites existing files).",
             "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
@@ -184,7 +195,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "render_audio_sample",
+            "name": Tool::RenderAudioSample,
             "description": "Render a short stereo 48 kHz PCM16 WAV listening sample for [startFrame, endFrame) with full gain envelope parity.",
             "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
@@ -200,7 +211,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "propose_edits",
+            "name": Tool::ProposeEdits,
             "description": "Validate a revision-checked batch patch against a project snapshot without modifying the source .rvt. Optionally writes a preview .rvt, thumbnail PNGs, and a listening WAV sample.",
             "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
@@ -247,9 +258,9 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "apply_edits",
-            "description": "Validate and apply a revision-checked batch patch atomically. Writes a new .rvt file by default unless inPlace is true.",
-            "annotations": { "readOnlyHint": false, "destructiveHint": false },
+            "name": Tool::ApplyEdits,
+            "description": "Apply a revision-checked patch up to 1 MiB. Writes a new .rvt by default. In-place writes require a current revision and no pending recovery file.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
                 "required": ["projectPath", "patch"],
@@ -271,7 +282,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "export_mp4",
+            "name": Tool::ExportMp4,
             "description": "Render and export a project to a new H.264/AAC MP4 file (never overwrites existing files).",
             "annotations": { "readOnlyHint": false, "destructiveHint": false },
             "inputSchema": {
@@ -372,22 +383,27 @@ struct ExportArgs {
     output_path: PathBuf,
 }
 
-fn call_tool(name: &str, args: Value) -> std::result::Result<Value, (i64, String)> {
+fn call_tool(name: &str, args: Value, raw: &[u8]) -> std::result::Result<Value, (i64, String)> {
+    let tool: Tool = serde_json::from_value(json!(name))
+        .map_err(|_| (-32602, format!("Unknown tool: {name}")))?;
     let run = || -> Result<Value> {
-        match name {
-            "inspect_project" => {
+        if matches!(tool, Tool::ProposeEdits | Tool::ApplyEdits) {
+            check_inline_patch(raw)?;
+        }
+        match tool {
+            Tool::InspectProject => {
                 let a: InspectArgs = serde_json::from_value(args)?;
                 let p = Project::open_allowing_missing(&a.project_path)?;
                 Ok(serde_json::to_value(p.inspect())?)
             }
-            "read_transcript" => {
+            Tool::ReadTranscript => {
                 let a: TranscriptArgs = serde_json::from_value(args)?;
                 let p = Project::open_allowing_missing(&a.project_path)?;
                 Ok(serde_json::to_value(
                     p.inspect_transcript(a.clip_id.as_deref())?,
                 )?)
             }
-            "render_thumbnail" => {
+            Tool::RenderThumbnail => {
                 let a: ThumbnailArgs = serde_json::from_value(args)?;
                 let p = Project::open(&a.project_path)?;
                 let req = ThumbnailRequest {
@@ -403,7 +419,7 @@ fn call_tool(name: &str, args: Value) -> std::result::Result<Value, (i64, String
                     &a.output_path,
                 )?)?)
             }
-            "render_audio_sample" => {
+            Tool::RenderAudioSample => {
                 let a: AudioSampleArgs = serde_json::from_value(args)?;
                 let p = Project::open(&a.project_path)?;
                 Ok(serde_json::to_value(render_audio_sample_wav(
@@ -413,7 +429,7 @@ fn call_tool(name: &str, args: Value) -> std::result::Result<Value, (i64, String
                     &a.output_path,
                 )?)?)
             }
-            "propose_edits" => {
+            Tool::ProposeEdits => {
                 let mut a: ProposeArgs = serde_json::from_value(args)?;
                 if let Some(dir) = a.project_path.parent()
                     && !dir.as_os_str().is_empty()
@@ -430,7 +446,7 @@ fn call_tool(name: &str, args: Value) -> std::result::Result<Value, (i64, String
                 )?;
                 Ok(serde_json::to_value(summary)?)
             }
-            "apply_edits" => {
+            Tool::ApplyEdits => {
                 let mut a: ApplyArgs = serde_json::from_value(args)?;
                 if let Some(dir) = a.project_path.parent()
                     && !dir.as_os_str().is_empty()
@@ -445,7 +461,7 @@ fn call_tool(name: &str, args: Value) -> std::result::Result<Value, (i64, String
                 )?;
                 Ok(serde_json::to_value(summary)?)
             }
-            "export_mp4" => {
+            Tool::ExportMp4 => {
                 let a: ExportArgs = serde_json::from_value(args)?;
                 let p = Project::open(&a.project_path)?;
                 mp4::export(&p, &a.output_path, |_| Ok(()))?;
@@ -459,28 +475,40 @@ fn call_tool(name: &str, args: Value) -> std::result::Result<Value, (i64, String
                     "rate": p.rate,
                 }))
             }
-            _ => bail!("Unknown tool: {name}"),
         }
     };
-    if !matches!(
-        name,
-        "inspect_project"
-            | "read_transcript"
-            | "render_thumbnail"
-            | "render_audio_sample"
-            | "propose_edits"
-            | "apply_edits"
-            | "export_mp4"
-    ) {
-        return Err((-32602, format!("Unknown tool: {name}")));
-    }
     Ok(match run() {
         Ok(value) => tool_ok(value),
         Err(err) => tool_err(&err),
     })
 }
 
-fn handle_request(msg: &Value) -> Option<Value> {
+// For large messages, count the original bytes including whitespace inside
+// the patch object before deserialization can normalize its representation.
+fn check_inline_patch(raw: &[u8]) -> Result<()> {
+    if raw.len() as u64 <= MAX_PATCH_BYTES {
+        return Ok(());
+    }
+    #[derive(Deserialize)]
+    struct Request<'a> {
+        #[serde(borrow)]
+        params: Params<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Params<'a> {
+        #[serde(borrow)]
+        arguments: Arguments<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Arguments<'a> {
+        #[serde(borrow)]
+        patch: &'a serde_json::value::RawValue,
+    }
+    let msg: Request = serde_json::from_slice(raw)?;
+    Patch::check_size(msg.params.arguments.patch.get().len() as u64)
+}
+
+fn handle_request(msg: &Value, raw: &[u8]) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str);
     // Notifications omit "id" and must never receive a response.
@@ -528,7 +556,7 @@ fn handle_request(msg: &Value) -> Option<Value> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match call_tool(name, args) {
+            match call_tool(name, args, raw) {
                 Ok(result) => rpc_result(id, result),
                 Err((code, message)) => rpc_error(id, code, message),
             }
@@ -552,7 +580,7 @@ pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> Result<()> {
                 continue;
             }
         };
-        if let Some(reply) = handle_request(&parsed) {
+        if let Some(reply) = handle_request(&parsed, &raw) {
             write_message(&mut writer, framing, &reply)?;
         }
     }
@@ -589,7 +617,7 @@ mod tests {
                 "rect": [0, 0, 1, 1],
                 "audio_only": true
             }]],
-            "captions": [{ "at": 10, "length": 30, "text": "Xin chào" }]
+            "captions": [{ "at": 10, "length": 30, "text": "Hello" }]
         });
         std::fs::write(&rvt, serde_json::to_string_pretty(&json)?)?;
         Ok(rvt)
@@ -639,7 +667,7 @@ mod tests {
         );
         assert_eq!(
             lines[4]["result"]["structuredContent"]["captions"][0]["text"],
-            "Xin chào"
+            "Hello"
         );
         assert_eq!(lines[5]["result"]["isError"], true);
         assert_eq!(lines[6]["error"]["code"], -32602);

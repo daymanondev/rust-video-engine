@@ -17,6 +17,7 @@ pub(super) struct Position {
 
 pub(super) enum Change {
     Clip(Edit),
+    Move { from: Position, to: Position },
     Grid,
     Add(Clip),
     DetachAudio,
@@ -89,6 +90,17 @@ impl History {
                     after.frame = clip.at;
                 }
                 draft.edit(before.lane, before.frame, op)?;
+            }
+            Change::Move { from, to } => {
+                draft.edit(
+                    from.lane,
+                    from.frame,
+                    Edit::Move {
+                        lane: to.lane,
+                        at: to.frame,
+                    },
+                )?;
+                after = to;
             }
             Change::Grid => {
                 let n = draft.tracks.len();
@@ -283,6 +295,20 @@ mod tests {
         assert_eq!(h.restore(&mut p, Redo), None);
         assert_eq!(p.tracks[0][0].source, 13);
         assert!(!p.tracks[0][0].muted);
+        Ok(())
+    }
+
+    #[test]
+    fn moving_an_unselected_clip_preserves_pre_drag_position() -> Result<()> {
+        let mut p = fixture();
+        p.tracks.push(p.tracks[0].clone());
+        let mut h = History::new(&p);
+        let to = Position { lane: 1, frame: 20 };
+        let from = Position { lane: 1, frame: 0 };
+        assert_eq!(h.apply(&mut p, HERE, Change::Move { from, to })?, Some(to));
+        assert_eq!(h.restore(&mut p, Undo), Some(HERE));
+        assert_eq!(p.tracks[1][0].at, 0);
+        assert_eq!(h.restore(&mut p, Redo), Some(to));
         Ok(())
     }
 

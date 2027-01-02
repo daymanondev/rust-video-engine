@@ -2,7 +2,7 @@ use crate::gpu;
 use anyhow::{Context, Result, bail, ensure};
 use rust_video_engine::{
     audio::{EXPORT_RATE, sample_at, timeline::TimelineMix},
-    timeline::{Clip, Edit, Project, video::Compositor},
+    timeline::{Clip, Edit, Project, ProjectFile, video::Compositor},
 };
 use std::{path::Path, time::Instant};
 
@@ -89,8 +89,9 @@ pub fn run(args: &[String]) -> Result<()> {
         ("recover", []) => return Project::recover(path),
         ("relink", [target, replacement]) => {
             let mut p = Project::open_allowing_missing(path)?;
+            let mut file = ProjectFile::new(path, &p)?;
             let count = p.relink(target, Path::new(replacement))?;
-            p.save(path, true)?;
+            file.save(&p)?;
             println!("Relinked {count} clip(s)");
             return Ok(());
         }
@@ -120,6 +121,7 @@ pub fn run(args: &[String]) -> Result<()> {
         _ => {}
     }
     let mut p = Project::open(path)?;
+    let mut file = ProjectFile::new(path, &p)?;
     match (cmd.as_str(), rest) {
         ("proxy", []) => {
             let cache_dir = rust_video_engine::proxy::cache_dir();
@@ -287,7 +289,7 @@ pub fn run(args: &[String]) -> Result<()> {
             "Expected new, demo, inspect, propose, patch, mcp, add, audio, split, join, remove, ripple-delete, trim, move, rotate, detach, duck, unduck, envelope, levels, srt-import, srt-export, caption-add, caption-edit, caption-retime, caption-remove, captions, recover, relink, proxy, clear-proxies, frame, poster, wav, sample-wav, mp4, show, scrub or bench"
         ),
     }
-    p.save(path, true)
+    file.save(&p)
 }
 
 fn snapshot(p: &Project, frame: u32, path: &Path, poster: bool) -> Result<()> {

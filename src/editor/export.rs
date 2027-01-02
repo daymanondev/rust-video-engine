@@ -1,5 +1,6 @@
-use anyhow::{Context, Result, ensure};
-use rust_video_engine::timeline::{Project, mp4};
+use super::history::Position;
+use anyhow::{Result, ensure};
+use rust_video_engine::timeline::{Project, ProjectFile, mp4};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -10,20 +11,7 @@ use std::{
 };
 
 fn destination(project: &Path) -> Result<PathBuf> {
-    let stem = project.file_stem().context("Missing project name")?;
-    for n in 1..=9999 {
-        let mut name = stem.to_owned();
-        name.push(if n == 1 {
-            "-export.mp4".into()
-        } else {
-            format!("-export-{n}.mp4")
-        });
-        let path = project.with_file_name(name);
-        if !path.is_symlink() && !path.try_exists()? {
-            return Ok(path);
-        }
-    }
-    anyhow::bail!("Too many exports in the project folder")
+    rust_video_engine::timeline::output_path(project, "-export", "mp4")
 }
 
 #[derive(Default)]
@@ -39,8 +27,16 @@ pub(super) struct Job {
 }
 
 impl Job {
-    pub fn start(project: Project, path: &Path) -> Result<Self> {
-        let output = destination(path)?;
+    pub fn start(
+        project: Project,
+        file: &mut ProjectFile,
+        saved: &Project,
+        cursor: Position,
+    ) -> Result<Self> {
+        let output = destination(file.path())?;
+        if &project != saved {
+            file.autosave(saved, &project, cursor.lane, cursor.frame)?;
+        }
         let total = project.info().frames;
         let progress = Arc::<Progress>::default();
         let state = progress.clone();
@@ -101,6 +97,7 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
 
     #[test]
     #[ignore = "requires VIDEO_SAMPLE, Metal and FFmpeg"]
@@ -110,13 +107,19 @@ mod tests {
         let path = dir.path().join("cut.rvt");
         let mut project = Project::demo(Path::new(&source), 1, 30, false)?;
         project.save(&path, false)?;
+        let saved = project.clone();
+        let mut file = ProjectFile::new(&path, &saved)?;
+        let cursor = Position { lane: 0, frame: 8 };
         project.tracks[0][0].length = 12;
-        let job = Job::start(project.clone(), &path)?;
+        let job = Job::start(project.clone(), &mut file, &saved, cursor)?;
+        let recovery = Project::load_autosave(&path, &saved)?.expect("Autosave before export");
+        assert_eq!(recovery.project, project);
+        assert_eq!(recovery.frame, cursor.frame);
         assert!(job.finish().contains("cut-export.mp4"));
         assert_eq!(Project::open(&path)?.info().frames, 30);
         let movie = Project::from_video(&dir.path().join("cut-export.mp4"))?;
         assert_eq!(movie.info().frames, 12);
-        let canceled = Job::start(project, &path)?;
+        let canceled = Job::start(project, &mut file, &saved, cursor)?;
         canceled.cancel();
         assert_eq!(canceled.finish(), "Export canceled");
         assert!(!dir.path().join("cut-export-2.mp4").exists());

@@ -27,7 +27,12 @@ unsafe extern "C" {
     fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
 
-pub(crate) struct AutoreleasePool(*mut c_void);
+pub fn with_autorelease_pool<T>(render: impl FnOnce() -> T) -> T {
+    let _pool = AutoreleasePool::new();
+    render()
+}
+
+struct AutoreleasePool(*mut c_void);
 
 impl AutoreleasePool {
     pub(crate) fn new() -> Self {
@@ -49,7 +54,7 @@ pub struct RasterizedCaption {
     pub rgba: Vec<u8>,
 }
 
-pub(crate) fn make_ct_line(text: &str, font: &core_text::font::CTFont) -> CTLine {
+pub fn make_ct_line(text: &str, font: &core_text::font::CTFont) -> CTLine {
     let mut attr = CFMutableAttributedString::new();
     let cf = CFString::new(text);
     attr.replace_str(&cf, CFRange::init(0, 0));
@@ -67,7 +72,7 @@ pub(crate) fn make_ct_line(text: &str, font: &core_text::font::CTFont) -> CTLine
     CTLine::new_with_attributed_string(attr.as_concrete_TypeRef())
 }
 
-pub(crate) fn fill_rounded_rect(ctx: &CGContext, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+pub fn fill_rounded_rect(ctx: &CGContext, x: f64, y: f64, w: f64, h: f64, radius: f64) {
     let r = radius.max(0.0).min(w * 0.5).min(h * 0.5);
     let k = 0.5522847498 * r;
     ctx.begin_path();
@@ -377,9 +382,9 @@ mod tests {
     #[test]
     fn coretext_rasterizes_vietnamese_nfc_nfd_and_cjk_with_premultiplied_alpha() {
         let samples = [
-            "Xin chào! Đây là phụ đề tiếng Việt.",
-            "Ba\u{0309}n du\u{031B}\u{0323}ng thu\u{031B}\u{0309} Đắk Lắk",
-            "日本語テスト中文字幕한국어테스트",
+            "Hello! Test glyphs ắ ệ ư.",
+            "Combining marks a\u{0309} u\u{031B}\u{0323} u\u{031B}\u{0309} Đ ắ",
+            "Glyphs 日 あ 字 한",
             "Line one\nLine two wraps gracefully over a portrait canvas frame",
         ];
         for text in samples {

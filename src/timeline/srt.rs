@@ -289,15 +289,15 @@ mod tests {
 
     #[test]
     fn parse_srt_handles_bom_crlf_dots_unicode_and_position_tags() -> Result<()> {
-        let raw = "\u{FEFF}1\r\n00:00:00,500 --> 00:00:02.000 X1:0 Y1:0\r\nXin chào!\r\nĐây là phụ đề tiếng Việt.  \r\n\r\n2\r\n00:00:02,000 --> 00:00:03,500\r\nBa\u{0309}n du\u{031B}\u{0323}ng 日本語 🐝\r\n\r\n3\r\n00:00:04,000 --> 00:00:04,500\r\n   \r\n";
+        let raw = "\u{FEFF}1\r\n00:00:00,500 --> 00:00:02.000 X1:0 Y1:0\r\nHello!\r\nTest glyphs ắ ệ ư.  \r\n\r\n2\r\n00:00:02,000 --> 00:00:03,500\r\nGlyphs a\u{0309} u\u{031B}\u{0323} 日 🐝\r\n\r\n3\r\n00:00:04,000 --> 00:00:04,500\r\n   \r\n";
         let cues = parse_srt(raw, [30, 1])?;
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].at, 15);
         assert_eq!(cues[0].length, 45);
-        assert_eq!(cues[0].text, "Xin chào!\nĐây là phụ đề tiếng Việt.");
+        assert_eq!(cues[0].text, "Hello!\nTest glyphs ắ ệ ư.");
         assert_eq!(cues[1].at, 60);
         assert_eq!(cues[1].length, 45);
-        assert_eq!(cues[1].text, "Ba\u{0309}n du\u{031B}\u{0323}ng 日本語 🐝");
+        assert_eq!(cues[1].text, "Glyphs a\u{0309} u\u{031B}\u{0323} 日 🐝");
 
         let exported = format_srt(&cues, [30, 1]);
         let round_trip = parse_srt(&exported, [30, 1])?;
@@ -354,7 +354,7 @@ Third overlapping line
         let cues = vec![Caption {
             at: 0,
             length: 30,
-            text: "Xin chào".into(),
+            text: "Hello".into(),
         }];
         write_srt(&path, &cues, [30, 1], false)?;
         assert!(write_srt(&path, &cues, [30, 1], false).is_err());

@@ -1,12 +1,6 @@
 //! Full-Unicode captions sidebar, layout/hit-testing, and in-place text editor.
 use crate::gpu::Gpu;
-use anyhow::{Context, Result, bail};
-use core_foundation::{
-    attributed_string::CFMutableAttributedString,
-    base::{CFRange, TCFType},
-    boolean::CFBoolean,
-    string::CFString,
-};
+use anyhow::Result;
 use core_graphics::{
     base::kCGImageAlphaPremultipliedLast,
     color_space::CGColorSpace,
@@ -18,14 +12,15 @@ use core_text::{
         CTFont, kCTFontEmphasizedSystemFontType, kCTFontSystemFontType, new_ui_font_for_language,
     },
     line::CTLine,
-    string_attributes::{kCTFontAttributeName, kCTForegroundColorFromContextAttributeName},
+};
+use rust_video_engine::timeline::caption_overlay::{
+    fill_rounded_rect, make_ct_line, with_autorelease_pool,
 };
 use rust_video_engine::timeline::{
     Caption, Project,
     srt::{MAX_CAPTION_BYTES, format_timestamp, frame_to_ms},
 };
 use std::{
-    ffi::c_void,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -48,28 +43,6 @@ const SMALL_FONT_SIZE: f64 = 11.5;
 const TITLE_FONT_SIZE: f64 = 13.5;
 const LINE_H: f32 = 18.0;
 
-#[link(name = "objc")]
-unsafe extern "C" {
-    fn objc_autoreleasePoolPush() -> *mut c_void;
-    fn objc_autoreleasePoolPop(pool: *mut c_void);
-}
-
-struct AutoreleasePool(*mut c_void);
-
-impl AutoreleasePool {
-    fn new() -> Self {
-        // SAFETY: paired push/pop on the same thread for CoreText/CoreGraphics objects.
-        Self(unsafe { objc_autoreleasePoolPush() })
-    }
-}
-
-impl Drop for AutoreleasePool {
-    fn drop(&mut self) {
-        // SAFETY: matches the push in `new` on the same thread.
-        unsafe { objc_autoreleasePoolPop(self.0) };
-    }
-}
-
 pub(super) fn sidebar_width(window_w: f32) -> f32 {
     (window_w * 0.30).round().clamp(250.0, 320.0)
 }
@@ -81,7 +54,8 @@ pub(super) enum SidebarHit {
     ToggleBurn,
     ExportSrt,
     DeleteCue(usize),
-    Cue(usize),
+    // Start frames remain stable when committing another cue shifts its index.
+    Cue(u32),
     Body,
 }
 
@@ -392,37 +366,7 @@ impl CaptionEdit {
 }
 
 pub(super) fn srt_destination(project: &Path) -> Result<PathBuf> {
-    let stem = project.file_stem().context("Missing project name")?;
-    for n in 1..=9999 {
-        let mut name = stem.to_owned();
-        name.push(if n == 1 {
-            "-captions.srt".into()
-        } else {
-            format!("-captions-{n}.srt")
-        });
-        let path = project.with_file_name(name);
-        if !path.is_symlink() && !path.try_exists()? {
-            return Ok(path);
-        }
-    }
-    bail!("Too many caption exports in the project folder")
-}
-
-fn make_ct_line(text: &str, font: &CTFont) -> CTLine {
-    let mut attr = CFMutableAttributedString::new();
-    let cf = CFString::new(text);
-    attr.replace_str(&cf, CFRange::init(0, 0));
-    let range = CFRange::init(0, attr.char_len());
-    // SAFETY: static CoreText keys paired with matching CoreFoundation objects.
-    unsafe {
-        attr.set_attribute(range, kCTFontAttributeName, font);
-        attr.set_attribute(
-            range,
-            kCTForegroundColorFromContextAttributeName,
-            &CFBoolean::true_value(),
-        );
-    }
-    CTLine::new_with_attributed_string(attr.as_concrete_TypeRef())
+    rust_video_engine::timeline::output_path(project, "-captions", "srt")
 }
 
 struct WrappedLine {
@@ -522,20 +466,7 @@ fn fill_rounded_top(ctx: &CGContext, canvas_h: f64, x: f32, y: f32, w: f32, h: f
     let y = canvas_h - f64::from(y + h);
     let w = f64::from(w);
     let h = f64::from(h);
-    let r = r.max(0.0).min(w * 0.5).min(h * 0.5);
-    let k = 0.5522847498 * r;
-    ctx.begin_path();
-    ctx.move_to_point(x + r, y);
-    ctx.add_line_to_point(x + w - r, y);
-    ctx.add_curve_to_point(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
-    ctx.add_line_to_point(x + w, y + h - r);
-    ctx.add_curve_to_point(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
-    ctx.add_line_to_point(x + r, y + h);
-    ctx.add_curve_to_point(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
-    ctx.add_line_to_point(x, y + r);
-    ctx.add_curve_to_point(x, y + r - k, x + r - k, y, x + r, y);
-    ctx.close_path();
-    ctx.fill_path();
+    fill_rounded_rect(ctx, x, y, w, h, r);
 }
 
 fn rgb(ctx: &CGContext, hex: u32, alpha: f64) {
@@ -670,11 +601,12 @@ pub(super) fn max_scroll(
     width: f32,
     height: f32,
 ) -> f32 {
-    let _pool = AutoreleasePool::new();
-    let body_font = new_ui_font_for_language(kCTFontSystemFontType, BODY_FONT_SIZE, None);
-    let (_, content_h) = layout_cards(project, edit, width, &body_font);
-    let view_h = (height - HEADER_H).max(0.0);
-    (content_h - view_h).max(0.0)
+    with_autorelease_pool(|| {
+        let body_font = new_ui_font_for_language(kCTFontSystemFontType, BODY_FONT_SIZE, None);
+        let (_, content_h) = layout_cards(project, edit, width, &body_font);
+        let view_h = (height - HEADER_H).max(0.0);
+        (content_h - view_h).max(0.0)
+    })
 }
 
 pub(super) fn hit_test(
@@ -704,25 +636,27 @@ pub(super) fn hit_test(
     if y < HEADER_H {
         return SidebarHit::Body;
     }
-    let _pool = AutoreleasePool::new();
-    let body_font = new_ui_font_for_language(kCTFontSystemFontType, BODY_FONT_SIZE, None);
-    let (cards, _) = layout_cards(project, edit, width, &body_font);
-    let active_idx = project.active_caption(frame).map(|(i, _)| i);
-    let doc_y = y + scroll;
-    let card_w = (width - PAD * 2.0).max(80.0);
-    for card in cards {
-        if doc_y >= card.y && doc_y < card.y + card.h && x >= PAD && x < PAD + card_w {
-            if let Some(idx) = card.cue_index {
-                let show_del = active_idx == Some(idx) || edit.and_then(|e| e.index) == Some(idx);
-                if show_del && in_rect(x, doc_y, card.del_rect) {
-                    return SidebarHit::DeleteCue(idx);
+    with_autorelease_pool(|| {
+        let body_font = new_ui_font_for_language(kCTFontSystemFontType, BODY_FONT_SIZE, None);
+        let (cards, _) = layout_cards(project, edit, width, &body_font);
+        let active_idx = project.active_caption(frame).map(|(i, _)| i);
+        let doc_y = y + scroll;
+        let card_w = (width - PAD * 2.0).max(80.0);
+        for card in cards {
+            if doc_y >= card.y && doc_y < card.y + card.h && x >= PAD && x < PAD + card_w {
+                if let Some(idx) = card.cue_index {
+                    let show_del =
+                        active_idx == Some(idx) || edit.and_then(|e| e.index) == Some(idx);
+                    if show_del && in_rect(x, doc_y, card.del_rect) {
+                        return SidebarHit::DeleteCue(idx);
+                    }
+                    return SidebarHit::Cue(project.captions[idx].at);
                 }
-                return SidebarHit::Cue(idx);
+                return SidebarHit::Body;
             }
-            return SidebarHit::Body;
         }
-    }
-    SidebarHit::Body
+        SidebarHit::Body
+    })
 }
 
 #[derive(PartialEq)]
@@ -899,294 +833,295 @@ fn rasterize_sidebar(
     project: &Project,
     edit: Option<&CaptionEdit>,
 ) -> Vec<u8> {
-    let _pool = AutoreleasePool::new();
-    let stride = tex_w as usize * 4;
-    let mut ctx = CGContext::create_bitmap_context(
-        None,
-        tex_w as usize,
-        tex_h as usize,
-        8,
-        stride,
-        &CGColorSpace::create_device_rgb(),
-        kCGImageAlphaPremultipliedLast,
-    );
-    ctx.set_should_antialias(true);
-    ctx.set_allows_antialiasing(true);
-    ctx.set_should_smooth_fonts(false);
-    let sx = f64::from(tex_w) / f64::from(width.max(1.0));
-    let sy = f64::from(tex_h) / f64::from(height.max(1.0));
-    let _ = scale;
-    ctx.scale(sx, sy);
-
-    let h = f64::from(height);
-    let title_font =
-        new_ui_font_for_language(kCTFontEmphasizedSystemFontType, TITLE_FONT_SIZE, None);
-    let body_font = new_ui_font_for_language(kCTFontSystemFontType, BODY_FONT_SIZE, None);
-    let small_font = new_ui_font_for_language(kCTFontSystemFontType, SMALL_FONT_SIZE, None);
-    let btn_font = new_ui_font_for_language(kCTFontEmphasizedSystemFontType, 12.0, None);
-
-    // Sidebar background and left divider.
-    rgb(&ctx, 0x10151f, 1.0);
-    fill_rect_top(&ctx, h, 0.0, 0.0, width, height);
-    rgb(&ctx, 0x263042, 1.0);
-    fill_rect_top(&ctx, h, 0.0, 0.0, 1.0, height);
-
-    // Scrollable cue list region clipped below the header.
-    let (cards, content_h) = layout_cards(project, edit, width, &body_font);
-    let card_w = (width - PAD * 2.0).max(80.0);
-    ctx.save();
-    ctx.clip_to_rect(CGRect::new(
-        &CGPoint::new(0.0, 0.0),
-        &CGSize::new(f64::from(width), f64::from((height - HEADER_H).max(0.0))),
-    ));
-    if cards.is_empty() {
-        draw_centered_text(
-            &ctx,
-            h,
-            width * 0.5,
-            HEADER_H + 56.0,
-            "No captions yet",
-            &title_font,
-            0x8995a6,
+    with_autorelease_pool(|| {
+        let stride = tex_w as usize * 4;
+        let mut ctx = CGContext::create_bitmap_context(
+            None,
+            tex_w as usize,
+            tex_h as usize,
+            8,
+            stride,
+            &CGColorSpace::create_device_rgb(),
+            kCGImageAlphaPremultipliedLast,
         );
-        draw_centered_text(
-            &ctx,
-            h,
-            width * 0.5,
-            HEADER_H + 78.0,
-            "Click + Add or drop a .srt file",
-            &small_font,
-            0x6f7c91,
-        );
-    } else {
-        let edit_caret = edit.map(|ed| ed.display_text().1);
-        for card in &cards {
-            let cy = card.y - scroll;
-            if cy + card.h < HEADER_H || cy > height {
-                continue;
-            }
-            let is_editing = match (edit, card.cue_index) {
-                (Some(ed), idx) => ed.index == idx,
-                (None, _) => false,
-            };
-            let is_active = card.cue_index.is_some() && card.cue_index == active_idx;
-            let bg = if is_editing {
-                0x1b2738
-            } else if is_active {
-                0x1b2230
-            } else {
-                0x161c28
-            };
-            rgb(&ctx, bg, 1.0);
-            fill_rounded_top(&ctx, h, PAD, cy, card_w, card.h, 6.0);
-            if is_editing {
-                rgb_stroke(&ctx, 0x56e0d8, 1.0);
-                stroke_rect_top(
-                    &ctx,
-                    h,
-                    PAD + 0.5,
-                    cy + 0.5,
-                    card_w - 1.0,
-                    card.h - 1.0,
-                    1.5,
-                );
-            } else if is_active {
-                rgb_stroke(&ctx, 0xffc55b, 1.0);
-                stroke_rect_top(
-                    &ctx,
-                    h,
-                    PAD + 0.5,
-                    cy + 0.5,
-                    card_w - 1.0,
-                    card.h - 1.0,
-                    1.2,
-                );
-            } else {
-                rgb_stroke(&ctx, 0x252f40, 1.0);
-                stroke_rect_top(
-                    &ctx,
-                    h,
-                    PAD + 0.5,
-                    cy + 0.5,
-                    card_w - 1.0,
-                    card.h - 1.0,
-                    1.0,
-                );
-            }
+        ctx.set_should_antialias(true);
+        ctx.set_allows_antialiasing(true);
+        ctx.set_should_smooth_fonts(false);
+        let sx = f64::from(tex_w) / f64::from(width.max(1.0));
+        let sy = f64::from(tex_h) / f64::from(height.max(1.0));
+        let _ = scale;
+        ctx.scale(sx, sy);
 
-            let t0 = format_timestamp(frame_to_ms(card.range.0, project.rate));
-            let t1 = format_timestamp(frame_to_ms(
-                card.range.0.saturating_add(card.range.1),
-                project.rate,
-            ));
-            let ts_label = if card.cue_index.is_none() {
-                format!("New  {t0} - {t1}")
-            } else {
-                format!("{t0} - {t1}")
-            };
-            let ts_line = make_ct_line(&ts_label, &small_font);
-            draw_line_top(
+        let h = f64::from(height);
+        let title_font =
+            new_ui_font_for_language(kCTFontEmphasizedSystemFontType, TITLE_FONT_SIZE, None);
+        let body_font = new_ui_font_for_language(kCTFontSystemFontType, BODY_FONT_SIZE, None);
+        let small_font = new_ui_font_for_language(kCTFontSystemFontType, SMALL_FONT_SIZE, None);
+        let btn_font = new_ui_font_for_language(kCTFontEmphasizedSystemFontType, 12.0, None);
+
+        // Sidebar background and left divider.
+        rgb(&ctx, 0x10151f, 1.0);
+        fill_rect_top(&ctx, h, 0.0, 0.0, width, height);
+        rgb(&ctx, 0x263042, 1.0);
+        fill_rect_top(&ctx, h, 0.0, 0.0, 1.0, height);
+
+        // Scrollable cue list region clipped below the header.
+        let (cards, content_h) = layout_cards(project, edit, width, &body_font);
+        let card_w = (width - PAD * 2.0).max(80.0);
+        ctx.save();
+        ctx.clip_to_rect(CGRect::new(
+            &CGPoint::new(0.0, 0.0),
+            &CGSize::new(f64::from(width), f64::from((height - HEADER_H).max(0.0))),
+        ));
+        if cards.is_empty() {
+            draw_centered_text(
                 &ctx,
                 h,
-                PAD + CARD_PAD_X,
-                cy + 16.0,
-                &ts_line,
-                if is_editing {
-                    0x56e0d8
-                } else if is_active {
-                    0xffc55b
-                } else {
-                    0x8fa0b8
-                },
+                width * 0.5,
+                HEADER_H + 56.0,
+                "No captions yet",
+                &title_font,
+                0x8995a6,
             );
-
-            if card.cue_index.is_some() && (is_active || is_editing) {
-                let dr = [
-                    card.del_rect[0],
-                    card.del_rect[1] - scroll,
-                    card.del_rect[2],
-                    card.del_rect[3],
-                ];
-                rgb(&ctx, 0x4b242c, 1.0);
-                fill_rounded_top(&ctx, h, dr[0], dr[1], dr[2], dr[3], 3.0);
-                draw_centered_text(
-                    &ctx,
-                    h,
-                    dr[0] + dr[2] * 0.5,
-                    dr[1] + dr[3] * 0.5,
-                    "Del",
-                    &small_font,
-                    0xffc2cb,
-                );
-            }
-
-            let mut caret_drawn = false;
-            let text_top = cy + CARD_HEADER_H + 5.0;
-            for (li, line_info) in card.lines.iter().enumerate() {
-                let baseline = text_top + li as f32 * LINE_H + body_font.ascent() as f32;
-                if is_editing && line_info.text.is_empty() && card.lines.len() == 1 {
-                    let placeholder = make_ct_line("Type caption, Enter to apply", &small_font);
-                    draw_line_top(&ctx, h, PAD + CARD_PAD_X, baseline, &placeholder, 0x6f7c91);
+            draw_centered_text(
+                &ctx,
+                h,
+                width * 0.5,
+                HEADER_H + 78.0,
+                "Click + Add or drop a .srt file",
+                &small_font,
+                0x6f7c91,
+            );
+        } else {
+            let edit_caret = edit.map(|ed| ed.display_text().1);
+            for card in &cards {
+                let cy = card.y - scroll;
+                if cy + card.h < HEADER_H || cy > height {
+                    continue;
                 }
-                let ct_line = make_ct_line(&line_info.text, &body_font);
-                draw_line_top(&ctx, h, PAD + CARD_PAD_X, baseline, &ct_line, 0xf2f5fa);
-                if is_editing
-                    && !caret_drawn
-                    && let Some(caret_byte) = edit_caret
-                    && caret_byte >= line_info.start_byte
-                    && (caret_byte <= line_info.end_byte || li + 1 == card.lines.len())
-                {
-                    let rel = caret_byte
-                        .saturating_sub(line_info.start_byte)
-                        .min(line_info.text.len());
-                    // Snap to a valid char boundary inside the displayed trimmed slice.
-                    let mut safe_rel = rel;
-                    while safe_rel > 0 && !line_info.text.is_char_boundary(safe_rel) {
-                        safe_rel -= 1;
-                    }
-                    let utf16_idx = line_info.text[..safe_rel].encode_utf16().count() as isize;
-                    let ox = ct_line.get_string_offset_for_string_index(utf16_idx) as f32;
-                    rgb(&ctx, 0x56e0d8, 1.0);
-                    fill_rect_top(
+                let is_editing = match (edit, card.cue_index) {
+                    (Some(ed), idx) => ed.index == idx,
+                    (None, _) => false,
+                };
+                let is_active = card.cue_index.is_some() && card.cue_index == active_idx;
+                let bg = if is_editing {
+                    0x1b2738
+                } else if is_active {
+                    0x1b2230
+                } else {
+                    0x161c28
+                };
+                rgb(&ctx, bg, 1.0);
+                fill_rounded_top(&ctx, h, PAD, cy, card_w, card.h, 6.0);
+                if is_editing {
+                    rgb_stroke(&ctx, 0x56e0d8, 1.0);
+                    stroke_rect_top(
                         &ctx,
                         h,
-                        PAD + CARD_PAD_X + ox,
-                        text_top + li as f32 * LINE_H + 1.0,
-                        1.8,
-                        LINE_H - 2.0,
+                        PAD + 0.5,
+                        cy + 0.5,
+                        card_w - 1.0,
+                        card.h - 1.0,
+                        1.5,
                     );
-                    caret_drawn = true;
+                } else if is_active {
+                    rgb_stroke(&ctx, 0xffc55b, 1.0);
+                    stroke_rect_top(
+                        &ctx,
+                        h,
+                        PAD + 0.5,
+                        cy + 0.5,
+                        card_w - 1.0,
+                        card.h - 1.0,
+                        1.2,
+                    );
+                } else {
+                    rgb_stroke(&ctx, 0x252f40, 1.0);
+                    stroke_rect_top(
+                        &ctx,
+                        h,
+                        PAD + 0.5,
+                        cy + 0.5,
+                        card_w - 1.0,
+                        card.h - 1.0,
+                        1.0,
+                    );
+                }
+
+                let t0 = format_timestamp(frame_to_ms(card.range.0, project.rate));
+                let t1 = format_timestamp(frame_to_ms(
+                    card.range.0.saturating_add(card.range.1),
+                    project.rate,
+                ));
+                let ts_label = if card.cue_index.is_none() {
+                    format!("New  {t0} - {t1}")
+                } else {
+                    format!("{t0} - {t1}")
+                };
+                let ts_line = make_ct_line(&ts_label, &small_font);
+                draw_line_top(
+                    &ctx,
+                    h,
+                    PAD + CARD_PAD_X,
+                    cy + 16.0,
+                    &ts_line,
+                    if is_editing {
+                        0x56e0d8
+                    } else if is_active {
+                        0xffc55b
+                    } else {
+                        0x8fa0b8
+                    },
+                );
+
+                if card.cue_index.is_some() && (is_active || is_editing) {
+                    let dr = [
+                        card.del_rect[0],
+                        card.del_rect[1] - scroll,
+                        card.del_rect[2],
+                        card.del_rect[3],
+                    ];
+                    rgb(&ctx, 0x4b242c, 1.0);
+                    fill_rounded_top(&ctx, h, dr[0], dr[1], dr[2], dr[3], 3.0);
+                    draw_centered_text(
+                        &ctx,
+                        h,
+                        dr[0] + dr[2] * 0.5,
+                        dr[1] + dr[3] * 0.5,
+                        "Del",
+                        &small_font,
+                        0xffc2cb,
+                    );
+                }
+
+                let mut caret_drawn = false;
+                let text_top = cy + CARD_HEADER_H + 5.0;
+                for (li, line_info) in card.lines.iter().enumerate() {
+                    let baseline = text_top + li as f32 * LINE_H + body_font.ascent() as f32;
+                    if is_editing && line_info.text.is_empty() && card.lines.len() == 1 {
+                        let placeholder = make_ct_line("Type caption, Enter to apply", &small_font);
+                        draw_line_top(&ctx, h, PAD + CARD_PAD_X, baseline, &placeholder, 0x6f7c91);
+                    }
+                    let ct_line = make_ct_line(&line_info.text, &body_font);
+                    draw_line_top(&ctx, h, PAD + CARD_PAD_X, baseline, &ct_line, 0xf2f5fa);
+                    if is_editing
+                        && !caret_drawn
+                        && let Some(caret_byte) = edit_caret
+                        && caret_byte >= line_info.start_byte
+                        && (caret_byte <= line_info.end_byte || li + 1 == card.lines.len())
+                    {
+                        let rel = caret_byte
+                            .saturating_sub(line_info.start_byte)
+                            .min(line_info.text.len());
+                        // Snap to a valid char boundary inside the displayed trimmed slice.
+                        let mut safe_rel = rel;
+                        while safe_rel > 0 && !line_info.text.is_char_boundary(safe_rel) {
+                            safe_rel -= 1;
+                        }
+                        let utf16_idx = line_info.text[..safe_rel].encode_utf16().count() as isize;
+                        let ox = ct_line.get_string_offset_for_string_index(utf16_idx) as f32;
+                        rgb(&ctx, 0x56e0d8, 1.0);
+                        fill_rect_top(
+                            &ctx,
+                            h,
+                            PAD + CARD_PAD_X + ox,
+                            text_top + li as f32 * LINE_H + 1.0,
+                            1.8,
+                            LINE_H - 2.0,
+                        );
+                        caret_drawn = true;
+                    }
                 }
             }
+            // Subtle scrollbar indicator when cue list overflows.
+            let view_h = (height - HEADER_H).max(1.0);
+            if content_h > view_h {
+                let max_sc = (content_h - view_h).max(1.0);
+                let thumb_h = (view_h * (view_h / content_h)).max(24.0);
+                let thumb_y = HEADER_H + (scroll / max_sc).clamp(0.0, 1.0) * (view_h - thumb_h);
+                rgb(&ctx, 0x4b5b73, 0.85);
+                fill_rounded_top(&ctx, h, width - 5.0, thumb_y, 3.0, thumb_h, 1.5);
+            }
         }
-        // Subtle scrollbar indicator when cue list overflows.
-        let view_h = (height - HEADER_H).max(1.0);
-        if content_h > view_h {
-            let max_sc = (content_h - view_h).max(1.0);
-            let thumb_h = (view_h * (view_h / content_h)).max(24.0);
-            let thumb_y = HEADER_H + (scroll / max_sc).clamp(0.0, 1.0) * (view_h - thumb_h);
-            rgb(&ctx, 0x4b5b73, 0.85);
-            fill_rounded_top(&ctx, h, width - 5.0, thumb_y, 3.0, thumb_h, 1.5);
-        }
-    }
-    ctx.restore();
+        ctx.restore();
 
-    // Header chrome drawn last so scrolling cards pass cleanly underneath.
-    rgb(&ctx, 0x151b27, 1.0);
-    fill_rect_top(&ctx, h, 1.0, 0.0, width - 1.0, HEADER_H);
-    rgb(&ctx, 0x263042, 1.0);
-    fill_rect_top(&ctx, h, 0.0, HEADER_H - 1.0, width, 1.0);
+        // Header chrome drawn last so scrolling cards pass cleanly underneath.
+        rgb(&ctx, 0x151b27, 1.0);
+        fill_rect_top(&ctx, h, 1.0, 0.0, width - 1.0, HEADER_H);
+        rgb(&ctx, 0x263042, 1.0);
+        fill_rect_top(&ctx, h, 0.0, HEADER_H - 1.0, width, 1.0);
 
-    let title = format!("Captions ({})", project.captions.len());
-    let title_line = make_ct_line(&title, &title_font);
-    draw_line_top(&ctx, h, PAD, 21.0, &title_line, 0xffffff);
+        let title = format!("Captions ({})", project.captions.len());
+        let title_line = make_ct_line(&title, &title_font);
+        draw_line_top(&ctx, h, PAD, 21.0, &title_line, 0xffffff);
 
-    let (close, add, burn, export) = header_rects(width);
-    rgb(&ctx, 0x252e3f, 1.0);
-    fill_rounded_top(&ctx, h, close[0], close[1], close[2], close[3], 4.0);
-    draw_centered_text(
-        &ctx,
-        h,
-        close[0] + close[2] * 0.5,
-        close[1] + close[3] * 0.5,
-        "x",
-        &btn_font,
-        0xd2dae6,
-    );
+        let (close, add, burn, export) = header_rects(width);
+        rgb(&ctx, 0x252e3f, 1.0);
+        fill_rounded_top(&ctx, h, close[0], close[1], close[2], close[3], 4.0);
+        draw_centered_text(
+            &ctx,
+            h,
+            close[0] + close[2] * 0.5,
+            close[1] + close[3] * 0.5,
+            "x",
+            &btn_font,
+            0xd2dae6,
+        );
 
-    rgb(&ctx, 0x2b3b55, 1.0);
-    fill_rounded_top(&ctx, h, add[0], add[1], add[2], add[3], 4.0);
-    draw_centered_text(
-        &ctx,
-        h,
-        add[0] + add[2] * 0.5,
-        add[1] + add[3] * 0.5,
-        "+ Add",
-        &btn_font,
-        0xffffff,
-    );
+        rgb(&ctx, 0x2b3b55, 1.0);
+        fill_rounded_top(&ctx, h, add[0], add[1], add[2], add[3], 4.0);
+        draw_centered_text(
+            &ctx,
+            h,
+            add[0] + add[2] * 0.5,
+            add[1] + add[3] * 0.5,
+            "+ Add",
+            &btn_font,
+            0xffffff,
+        );
 
-    let burn_bg = if project.hide_captions {
-        0x1d2432
-    } else {
-        0x276456
-    };
-    let burn_label = if project.hide_captions {
-        "Burn: Off"
-    } else {
-        "Burn: On"
-    };
-    rgb(&ctx, burn_bg, 1.0);
-    fill_rounded_top(&ctx, h, burn[0], burn[1], burn[2], burn[3], 4.0);
-    draw_centered_text(
-        &ctx,
-        h,
-        burn[0] + burn[2] * 0.5,
-        burn[1] + burn[3] * 0.5,
-        burn_label,
-        &btn_font,
-        if project.hide_captions {
-            0x95a3b8
+        let burn_bg = if project.hide_captions {
+            0x1d2432
         } else {
-            0xffffff
-        },
-    );
+            0x276456
+        };
+        let burn_label = if project.hide_captions {
+            "Burn: Off"
+        } else {
+            "Burn: On"
+        };
+        rgb(&ctx, burn_bg, 1.0);
+        fill_rounded_top(&ctx, h, burn[0], burn[1], burn[2], burn[3], 4.0);
+        draw_centered_text(
+            &ctx,
+            h,
+            burn[0] + burn[2] * 0.5,
+            burn[1] + burn[3] * 0.5,
+            burn_label,
+            &btn_font,
+            if project.hide_captions {
+                0x95a3b8
+            } else {
+                0xffffff
+            },
+        );
 
-    let exp_enabled = !project.captions.is_empty();
-    rgb(&ctx, if exp_enabled { 0x293241 } else { 0x1b222d }, 1.0);
-    fill_rounded_top(&ctx, h, export[0], export[1], export[2], export[3], 4.0);
-    draw_centered_text(
-        &ctx,
-        h,
-        export[0] + export[2] * 0.5,
-        export[1] + export[3] * 0.5,
-        "Save SRT",
-        &btn_font,
-        if exp_enabled { 0xffffff } else { 0x6f7c91 },
-    );
+        let exp_enabled = !project.captions.is_empty();
+        rgb(&ctx, if exp_enabled { 0x293241 } else { 0x1b222d }, 1.0);
+        fill_rounded_top(&ctx, h, export[0], export[1], export[2], export[3], 4.0);
+        draw_centered_text(
+            &ctx,
+            h,
+            export[0] + export[2] * 0.5,
+            export[1] + export[3] * 0.5,
+            "Save SRT",
+            &btn_font,
+            if exp_enabled { 0xffffff } else { 0x6f7c91 },
+        );
 
-    ctx.set_line_join(CGLineJoin::CGLineJoinMiter);
-    ctx.data().to_vec()
+        ctx.set_line_join(CGLineJoin::CGLineJoinMiter);
+        ctx.data().to_vec()
+    })
 }
 
 #[cfg(test)]
@@ -1201,13 +1136,13 @@ mod tests {
         assert_eq!(sanitize_input("a\nb", false), "ab");
 
         assert_eq!(
-            ed.apply_key(KeyCode::KeyX, Some("Xin "), ModifiersState::empty()),
+            ed.apply_key(KeyCode::KeyX, Some("New "), ModifiersState::empty()),
             EditOutcome::Continue
         );
-        assert!(ed.handle_ime(Ime::Preedit("chao".into(), Some((4, 4)))));
-        assert_eq!(ed.display_text(), ("Xin chao".into(), 8));
-        assert!(ed.handle_ime(Ime::Commit("chào Việt Nam".into())));
-        assert_eq!(ed.draft, "Xin chào Việt Nam");
+        assert!(ed.handle_ime(Ime::Preedit("test".into(), Some((4, 4)))));
+        assert_eq!(ed.display_text(), ("New test".into(), 8));
+        assert!(ed.handle_ime(Ime::Commit("test ắ end".into())));
+        assert_eq!(ed.draft, "New test ắ end");
 
         assert_eq!(
             ed.apply_key(KeyCode::ArrowLeft, None, ModifiersState::empty()),
@@ -1217,7 +1152,7 @@ mod tests {
             ed.apply_key(KeyCode::Backspace, None, ModifiersState::empty()),
             EditOutcome::Continue
         );
-        assert_eq!(ed.draft, "Xin chào Việt Nm");
+        assert_eq!(ed.draft, "New test ắ ed");
         assert_eq!(
             ed.apply_key(KeyCode::Enter, None, ModifiersState::SHIFT),
             EditOutcome::Continue
@@ -1241,8 +1176,8 @@ mod tests {
             "tracks":[[{"path":"a.mp4","at":0,"source":0,"length":120,
                 "gain":1.0,"opacity":1.0,"rect":[0,0,1,1],"audio_only":false}]],
             "captions":[
-                {"at":0,"length":60,"text":"Xin chào! Đây là phụ đề tiếng Việt."},
-                {"at":60,"length":60,"text":"日本語字幕と絵文字 🐝"}
+                {"at":0,"length":60,"text":"Hello! Test glyphs ắ ệ ư."},
+                {"at":60,"length":60,"text":"Glyphs 日 字 한 🐝"}
             ]
         }"#,
         )
@@ -1285,6 +1220,26 @@ mod tests {
                 hit_test([sw * 0.5, HEADER_H + 30.0], [sw, sh], 0.0, 10, &p, None),
                 SidebarHit::Cue(0)
             );
+            // The target must survive a pending delete or insert above it.
+            let mut edited = p.clone();
+            let mut pending = CaptionEdit::existing(0, &edited.captions[0]);
+            pending.draft.clear();
+            let hit = hit_test(
+                [sw * 0.5, HEADER_H + 100.0],
+                [sw, sh],
+                0.0,
+                0,
+                &edited,
+                Some(&pending),
+            );
+            let SidebarHit::Cue(at) = hit else {
+                panic!("Expected the second cue")
+            };
+            assert_eq!(at, 60);
+            edited.remove_caption_index(0).unwrap();
+            assert_eq!(edited.active_caption(at), Some((0, &p.captions[1])));
+            edited.add_caption(0, 20, "Inserted").unwrap();
+            assert_eq!(edited.active_caption(at), Some((1, &p.captions[1])));
             let ed = CaptionEdit::existing(0, &p.captions[0]);
             let rgba = rasterize_sidebar(
                 [sw, sh],

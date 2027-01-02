@@ -251,14 +251,17 @@ pub fn duck_project_clip(
         }
     }
 
-    let has_trigger_audio = !trigger_tracks.is_empty();
+    let mut has_trigger_audio = false;
     let mut speech: Vec<(u32, u32)> = Vec::new();
-    if has_trigger_audio {
+    if !trigger_tracks.is_empty() {
         let mut trigger_project = draft.clone();
         trigger_project.tracks = trigger_tracks;
         trigger_project.captions.clear();
         let mix = TimelineMix::open(&trigger_project, ANALYSIS_RATE)?;
-        if !mix.is_silent() {
+        // A video with no audio stream contributes no voice. A recorded
+        // silent stream does, and should not trigger the caption fallback.
+        has_trigger_audio = !mix.is_silent();
+        if has_trigger_audio {
             let win_len = win_end - win_start;
             let mut frame_rms = Vec::with_capacity(win_len as usize);
             let mut block = Vec::new();

@@ -9,7 +9,7 @@ use anyhow::{Result, ensure};
 use std::path::Path;
 
 type Stereo = [f32; 2];
-const MAX_FRAMES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_FRAMES: usize = 32 * 1024 * 1024;
 pub const BINS: usize = 2048;
 pub const EXPORT_RATE: u32 = 48000;
 

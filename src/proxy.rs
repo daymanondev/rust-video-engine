@@ -101,7 +101,7 @@ pub fn cache_path(cache_dir: &Path, canonical_source: &Path) -> Result<PathBuf> 
         use std::fmt::Write;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    Ok(cache_dir.join(format!("{hex}.proxy.mp4")))
+    Ok(cache_dir.join(format!("rve-{hex}.proxy.mp4")))
 }
 
 fn ffmpeg_command() -> Command {
@@ -208,7 +208,13 @@ pub fn ensure_cached(
 fn is_cache_proxy(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| !n.starts_with(".tmp-") && n.ends_with(".proxy.mp4"))
+        .and_then(|n| n.strip_prefix("rve-")?.strip_suffix(".proxy.mp4"))
+        .is_some_and(|hash| {
+            hash.len() == 32
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
 }
 
 pub fn prune_cache_in(
@@ -322,10 +328,22 @@ mod tests {
     #[test]
     fn prune_and_clear_respect_protected_entries() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let a = dir.path().join("aaaa.proxy.mp4");
-        let b = dir.path().join("bbbb.proxy.mp4");
-        let c = dir.path().join("cccc.proxy.mp4");
+        let a = dir
+            .path()
+            .join("rve-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.proxy.mp4");
+        let b = dir
+            .path()
+            .join("rve-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.proxy.mp4");
+        let c = dir
+            .path()
+            .join("rve-cccccccccccccccccccccccccccccccc.proxy.mp4");
         let other = dir.path().join("keep.txt");
+        let manual = dir.path().join("original.mp4.proxy.mp4");
+        let unknown = dir
+            .path()
+            .join("0123456789abcdef0123456789abcdef.proxy.mp4");
+        fs::write(&manual, b"manual")?;
+        fs::write(&unknown, b"unknown")?;
         fs::write(&a, vec![0u8; 60])?;
         thread::sleep(Duration::from_millis(15));
         fs::write(&b, vec![0u8; 60])?;
@@ -346,13 +364,15 @@ mod tests {
         assert!(!a.exists());
         assert!(!c.exists());
         assert!(other.exists());
+        assert_eq!(fs::read(manual)?, b"manual");
+        assert_eq!(fs::read(unknown)?, b"unknown");
         Ok(())
     }
 
     #[test]
     fn cache_path_is_stable_and_changes_with_source() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let src = dir.path().join("video thử.mp4");
+        let src = dir.path().join("video 🐝.mp4");
         fs::write(&src, b"abc")?;
         let canonical = src.canonicalize()?;
         let first = cache_path(dir.path(), &canonical)?;

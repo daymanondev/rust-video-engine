@@ -18,7 +18,7 @@ use crate::gpu::{self, Gpu};
 use anyhow::{Context, Result, bail, ensure};
 use rust_video_engine::{
     audio::output::TimelineOutput,
-    timeline::{Clip, Edit, Project, video::Compositor},
+    timeline::{Clip, Edit, Project, ProjectFile, video::Compositor},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -220,6 +220,52 @@ impl MoveDrag {
     }
 }
 
+#[derive(Default)]
+enum Drag {
+    #[default]
+    Idle,
+    Move(MoveDrag),
+    Scroll(f32),
+    Level(LevelDrag),
+    Trim(trim::Trim),
+}
+
+impl Drag {
+    fn active(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+    fn trim(&self) -> Option<&trim::Trim> {
+        if let Self::Trim(t) = self {
+            Some(t)
+        } else {
+            None
+        }
+    }
+    fn level(&self) -> Option<&LevelDrag> {
+        if let Self::Level(d) = self {
+            Some(d)
+        } else {
+            None
+        }
+    }
+    fn moving(&self) -> Option<&MoveDrag> {
+        if let Self::Move(d) = self
+            && d.moved
+        {
+            Some(d)
+        } else {
+            None
+        }
+    }
+    fn preview<'a>(&'a self, project: &'a Project) -> &'a Project {
+        match self {
+            Self::Trim(t) => &t.preview,
+            Self::Level(d) => &d.preview,
+            _ => project,
+        }
+    }
+}
+
 struct Editor {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -227,7 +273,7 @@ struct Editor {
     video: Compositor,
     panel: panel::Panel,
     project: Project,
-    path: PathBuf,
+    file: ProjectFile,
     audio: Option<TimelineOutput>,
     start: Option<(u32, Instant)>,
     prepared: Option<u32>,
@@ -241,10 +287,7 @@ struct Editor {
     mouse: [f32; 2],
     scrub: Option<scrub::Scrub>,
     sample_after: Instant,
-    move_drag: Option<MoveDrag>,
-    scroll_drag: Option<f32>,
-    level_drag: Option<LevelDrag>,
-    trim: Option<trim::Trim>,
+    drag: Drag,
     view: view::View,
     snap_enabled: bool,
     waveforms: Option<waveform::WaveformCache>,
@@ -275,53 +318,21 @@ fn timeline_video(gpu: Gpu) -> Result<Compositor> {
     Compositor::with_native_lanes(gpu, count)
 }
 
+mod session;
+use session::Session;
+
 impl Editor {
     fn open(el: &ActiveEventLoop, path: &Path, mode: Mode) -> Result<Self> {
         let smoke = mode != Mode::Preview;
-        let (project, history, lane, frame, initial_note, missing) = if smoke {
-            let p = Project::open(path)?;
-            let h = History::new(&p);
-            (p, h, 0, 0, HELP.to_string(), HashSet::new())
-        } else {
-            let saved = Project::open_allowing_missing(path)?;
-            let mut h = History::new(&saved);
-            let mut p = saved;
-            let (mut l, mut f) = (0usize, 0u32);
-            let mut note: Option<String> = None;
-            match Project::load_autosave(path, &p) {
-                Ok(Some(rec)) => {
-                    l = rec.lane;
-                    f = rec.frame;
-                    h.record(
-                        &mut p,
-                        Position { lane: 0, frame: 0 },
-                        Position { lane: l, frame: f },
-                        rec.project,
-                    );
-                    note = Some(
-                        "Recovered unsaved edits    |    S  Save    |    Cmd+Z  Revert to saved    |    Esc twice  Discard"
-                            .into(),
-                    );
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    eprintln!("Ignoring autosave for {}: {err}", path.display());
-                    note = Some(format!(
-                        "Ignored stale autosave ({})    |    Opened saved project",
-                        typeface::ascii_label(&err.to_string())
-                    ));
-                }
-            }
-            let miss: HashSet<PathBuf> = p.missing_media().into_iter().collect();
-            let note = note.unwrap_or_else(|| {
-                if miss.is_empty() {
-                    HELP.into()
-                } else {
-                    missing_note(&p)
-                }
-            });
-            (p, h, l, f, note, miss)
-        };
+        let Session {
+            file,
+            project,
+            history,
+            lane,
+            frame,
+            note: initial_note,
+            missing,
+        } = Session::open(path, smoke)?;
         mode.validate(&project)?;
         let title = if history.dirty(&project) {
             TITLE_UNSAVED
@@ -389,7 +400,7 @@ impl Editor {
             panel,
             history,
             project,
-            path: path.to_owned(),
+            file,
             audio: None,
             start: None,
             prepared: None,
@@ -403,10 +414,7 @@ impl Editor {
             mouse: [0.; 2],
             scrub: None,
             sample_after: Instant::now(),
-            move_drag: None,
-            scroll_drag: None,
-            level_drag: None,
-            trim: None,
+            drag: Drag::Idle,
             view,
             snap_enabled: true,
             waveforms,
@@ -451,11 +459,7 @@ impl Editor {
     }
 
     fn preview_project(&self) -> &Project {
-        self.trim
-            .as_ref()
-            .map(|t| &t.preview)
-            .or_else(|| self.level_drag.as_ref().map(|d| &d.preview))
-            .unwrap_or(&self.project)
+        self.drag.preview(&self.project)
     }
     fn prepare(&mut self, frame: u32) -> Result<()> {
         if self.replaying
@@ -481,12 +485,7 @@ impl Editor {
                     self.video.prepare_playback(&self.project, frame)?
                 }
             } else {
-                let project = self
-                    .trim
-                    .as_ref()
-                    .map(|t| &t.preview)
-                    .or_else(|| self.level_drag.as_ref().map(|d| &d.preview))
-                    .unwrap_or(&self.project);
+                let project = self.drag.preview(&self.project);
                 if !self.smoke && !self.missing.is_empty() {
                     let online = without_missing(project, &self.missing);
                     if frame < online.info().frames {
@@ -515,7 +514,7 @@ impl Editor {
         Ok(())
     }
     fn present(&mut self) -> Result<Instant> {
-        let pos = self.trim.as_ref().map_or(
+        let pos = self.drag.trim().map_or(
             Position {
                 lane: self.lane,
                 frame: self.frame,
@@ -525,9 +524,9 @@ impl Editor {
         if self.scrub.is_none() {
             self.prepare(pos.frame)?;
         }
-        let trim_note = self.trim.as_ref().map(trim::Trim::note);
-        let level_note = self.level_drag.as_ref().map(LevelDrag::note);
-        let move_ghost = self.move_drag.as_ref().filter(|d| d.moved).map(|d| {
+        let trim_note = self.drag.trim().map(trim::Trim::note);
+        let level_note = self.drag.level().map(LevelDrag::note);
+        let move_ghost = self.drag.moving().map(|d| {
             let valid = snap::move_valid(
                 &self.project,
                 d.from_lane,
@@ -549,8 +548,8 @@ impl Editor {
         });
         let move_note = move_ghost.as_ref().map(|(_, n, _)| n.as_str());
         let snap_guide = self
-            .trim
-            .as_ref()
+            .drag
+            .trim()
             .and_then(|t| t.snapped)
             .or_else(|| move_ghost.as_ref().and_then(|(_, _, s)| *s));
         let preview = self.scrub.as_ref().and_then(scrub::Scrub::image);
@@ -641,10 +640,10 @@ impl Editor {
                 self.preview_project(),
                 panel::Status {
                     scale_override: self
-                        .trim
-                        .as_ref()
+                        .drag
+                        .trim()
                         .map(|t| t.scale)
-                        .or_else(|| self.move_drag.as_ref().filter(|d| d.moved).map(|d| d.scale)),
+                        .or_else(|| self.drag.moving().map(|d| d.scale)),
                     view: self.view,
                     lane: pos.lane,
                     frame: shown,
@@ -747,31 +746,21 @@ impl Editor {
         }
         Ok(())
     }
-    fn flush_autosave(&mut self) {
-        self.autosave_due = None;
-        if self.mode != Mode::Preview {
-            return;
+    fn flush_autosave(&mut self) -> Result<()> {
+        if self.mode == Mode::Preview && self.autosave_due.is_some() {
+            self.file
+                .autosave(self.history.saved(), &self.project, self.lane, self.frame)?;
+            self.autosave_due = None;
         }
-        let result = if self.history.dirty(&self.project) {
-            Project::write_autosave(
-                &self.path,
-                self.history.saved(),
-                &self.project,
-                self.lane,
-                self.frame,
-            )
-        } else {
-            Project::remove_autosave(&self.path).map(|_| ())
-        };
-        if let Err(err) = result {
-            eprintln!("Autosave failed for {}: {err}", self.path.display());
-        }
+        Ok(())
     }
 
     fn discard_autosave(&mut self) {
         self.autosave_due = None;
-        if self.mode == Mode::Preview {
-            let _ = Project::remove_autosave(&self.path);
+        if self.mode == Mode::Preview
+            && let Err(err) = self.file.discard()
+        {
+            eprintln!("Preserving recovery file: {err}");
         }
     }
 
@@ -836,17 +825,18 @@ impl Editor {
                 schedule(Instant::now() + Duration::from_millis(120));
             }
         }
-        let dragging = self.trim.is_some()
-            || self.level_drag.is_some()
-            || self.move_drag.is_some()
-            || self.scrub.is_some()
-            || self.scroll_drag.is_some();
+        let dragging = self.drag.active() || self.scrub.is_some();
         if let Some(due) = self.autosave_due
             && !dragging
-            && self.export.is_none()
         {
             if Instant::now() >= due {
-                self.flush_autosave();
+                if let Err(err) = self.flush_autosave() {
+                    self.note = format!("Autosave failed: {err}");
+                    let retry = Instant::now() + Duration::from_secs(5);
+                    self.autosave_due = Some(retry);
+                    schedule(retry);
+                    self.window.request_redraw();
+                }
             } else {
                 schedule(due);
             }
@@ -1005,9 +995,7 @@ impl Editor {
         self.prepared = None;
         self.replay = None;
         self.scrub = None;
-        self.move_drag = None;
-        self.scroll_drag = None;
-        self.level_drag = None;
+        self.drag = Drag::Idle;
         self.caption_edit = None;
         self.window.set_ime_allowed(false);
         self.lane = position.lane;
@@ -1028,7 +1016,7 @@ impl Editor {
                 self.autosave_due = Some(Instant::now() + AUTOSAVE_DELAY);
             } else {
                 self.autosave_due = None;
-                let _ = Project::remove_autosave(&self.path);
+                self.discard_autosave();
             }
         }
         let state = if dirty {
@@ -1135,16 +1123,24 @@ impl Editor {
         self.pause();
         if key == KeyE {
             ensure!(self.missing.is_empty(), "{}", missing_note(&self.project));
-            self.move_drag = None;
-            self.scroll_drag = None;
+            self.drag = Drag::Idle;
             self.scrub = None;
-            let job = export::Job::start(self.project.clone(), &self.path)?;
+            let job = export::Job::start(
+                self.project.clone(),
+                &mut self.file,
+                self.history.saved(),
+                Position {
+                    lane: self.lane,
+                    frame: self.frame,
+                },
+            )?;
+            self.autosave_due = None;
             self.note = job.status();
             self.export = Some(job);
             return Ok(());
         }
         if key == KeyS {
-            self.project.save(&self.path, true)?;
+            self.file.save(&self.project)?;
             self.autosave_due = None;
             self.history.mark_saved(&self.project);
             self.window.set_title(TITLE_SAVED);
@@ -1189,34 +1185,27 @@ impl Editor {
         trim::hit(&self.project, lane, x, self.scale()).map(|(index, edge)| (lane, index, edge))
     }
 
-    fn take_trim(&mut self) -> Option<trim::Trim> {
-        let trim = self.trim.take()?;
-        self.prepared = None;
-        self.window.set_cursor(CursorIcon::Default);
-        self.window.request_redraw();
-        Some(trim)
-    }
-
-    fn take_level_drag(&mut self) -> Option<LevelDrag> {
-        let drag = self.level_drag.take()?;
-        if drag.kind == panel::SliderKind::Opacity {
+    fn take_drag(&mut self) -> Drag {
+        let drag = std::mem::take(&mut self.drag);
+        if matches!(
+            drag,
+            Drag::Trim(_)
+                | Drag::Level(LevelDrag {
+                    kind: panel::SliderKind::Opacity,
+                    ..
+                })
+        ) {
             self.prepared = None;
         }
-        self.window.set_cursor(CursorIcon::Default);
-        self.window.request_redraw();
-        Some(drag)
-    }
-
-    fn cancel_drags(&mut self) -> bool {
-        let had_trim = self.take_trim().is_some();
-        let had_level = self.take_level_drag().is_some();
-        let had_scroll = self.scroll_drag.take().is_some();
-        let had_move = self.move_drag.take().is_some();
-        if had_scroll || had_move {
+        if drag.active() {
             self.window.set_cursor(CursorIcon::Default);
             self.window.request_redraw();
         }
-        had_trim || had_level || had_scroll || had_move
+        drag
+    }
+
+    fn cancel_drags(&mut self) -> bool {
+        self.take_drag().active()
     }
 
     fn zoom_with_action(&mut self, action: view::ZoomAction) {
@@ -1267,10 +1256,10 @@ impl Editor {
     fn toggle_snap(&mut self) {
         self.snap_enabled = !self.snap_enabled;
         let snap = self.snap_active();
-        if let Some(trim) = &mut self.trim {
+        if let Drag::Trim(trim) = &mut self.drag {
             trim.update(self.mouse[0], snap);
         }
-        if let Some(drag) = &mut self.move_drag
+        if let Drag::Move(drag) = &mut self.drag
             && drag.moved
         {
             drag.update(self.mouse[0], drag.dest_lane, snap);
@@ -1399,7 +1388,7 @@ impl Editor {
     fn export_project_srt(&mut self) -> Result<()> {
         self.commit_caption_edit()?;
         ensure!(!self.project.captions.is_empty(), "No captions to export");
-        let dest = captions::srt_destination(&self.path)?;
+        let dest = captions::srt_destination(self.file.path())?;
         self.project.export_srt(&dest, false)?;
         let name = dest
             .file_name()
@@ -1443,13 +1432,16 @@ impl Editor {
             captions::SidebarHit::ToggleBurn => self.toggle_burn_captions()?,
             captions::SidebarHit::ExportSrt => self.export_project_srt()?,
             captions::SidebarHit::DeleteCue(idx) => self.delete_caption_index(idx)?,
-            captions::SidebarHit::Cue(idx) => {
+            captions::SidebarHit::Cue(at) => {
+                let Some((idx, _)) = self.project.active_caption(at) else {
+                    return Ok(());
+                };
                 if self.caption_edit.as_ref().and_then(|e| e.index) == Some(idx) {
                     return Ok(());
                 }
                 self.pause();
                 self.commit_caption_edit()?;
-                if let Some(cue) = self.project.captions.get(idx) {
+                if let Some((idx, cue)) = self.project.active_caption(at) {
                     let target_frame = cue.at.min(self.project.info().frames.saturating_sub(1));
                     self.frame = target_frame;
                     self.view
@@ -1467,6 +1459,69 @@ impl Editor {
         Ok(())
     }
 
+    fn release_drag(&mut self, x: f32, w: f32) -> Result<()> {
+        match self.take_drag() {
+            Drag::Idle | Drag::Scroll(_) => (),
+            Drag::Level(mut drag) => {
+                drag.update(x, w);
+                let pos = Position {
+                    lane: drag.lane,
+                    frame: drag.frame,
+                };
+                let action = match drag.kind {
+                    panel::SliderKind::Volume => "Volume adjusted",
+                    panel::SliderKind::Opacity => "Opacity adjusted",
+                };
+                if let Some(next) = self
+                    .history
+                    .record(&mut self.project, pos, pos, drag.preview)
+                {
+                    self.changed(next, action);
+                }
+            }
+            Drag::Trim(mut trim) => {
+                trim.update(x, self.snap_active());
+                let before = Position {
+                    lane: self.lane,
+                    frame: self.frame,
+                };
+                let after = trim.position();
+                if let Some(position) =
+                    self.history
+                        .record(&mut self.project, before, after, trim.preview)
+                {
+                    self.changed(position, "Trimmed");
+                } else {
+                    self.lane = after.lane;
+                    self.frame = after.frame;
+                    self.view
+                        .ensure_visible(self.frame, self.project.info().frames);
+                }
+            }
+            Drag::Move(drag) => {
+                if !drag.moved {
+                    self.lane = drag.from_lane;
+                    self.frame = drag.grab_frame;
+                    self.view
+                        .ensure_visible(self.frame, self.project.info().frames);
+                    return Ok(());
+                }
+                if drag.dest_lane != drag.from_lane || drag.target_at != drag.initial_at {
+                    self.change(Change::Move {
+                        from: Position {
+                            lane: drag.from_lane,
+                            frame: drag.initial_at,
+                        },
+                        to: Position {
+                            lane: drag.dest_lane,
+                            frame: drag.target_at,
+                        },
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
     fn pointer(&mut self, pressed: bool) -> Result<()> {
         let [w, h] = self.size();
         let top = h - panel::height(self.project.tracks.len());
@@ -1482,93 +1537,32 @@ impl Editor {
         if pressed && self.caption_edit.is_some() {
             self.commit_caption_edit()?;
         }
-        if !pressed && self.scroll_drag.take().is_some() {
-            self.window.set_cursor(CursorIcon::Default);
-            return Ok(());
-        }
-        if !pressed && let Some(mut drag) = self.take_level_drag() {
-            drag.update(x, w);
-            let pos = Position {
-                lane: drag.lane,
-                frame: drag.frame,
-            };
-            let action = match drag.kind {
-                panel::SliderKind::Volume => "Volume adjusted",
-                panel::SliderKind::Opacity => "Opacity adjusted",
-            };
-            if let Some(next) = self
-                .history
-                .record(&mut self.project, pos, pos, drag.preview)
-            {
-                self.changed(next, action);
-            }
-            return Ok(());
-        }
-        if !pressed && let Some(mut trim) = self.take_trim() {
-            trim.update(x, self.snap_active());
-            let before = Position {
-                lane: self.lane,
-                frame: self.frame,
-            };
-            let after = trim.position();
-            if let Some(position) =
-                self.history
-                    .record(&mut self.project, before, after, trim.preview)
-            {
-                self.changed(position, "Trimmed");
-            } else {
-                self.lane = after.lane;
-                self.frame = after.frame;
-                self.view
-                    .ensure_visible(self.frame, self.project.info().frames);
-            }
-            return Ok(());
-        }
-        if !pressed && let Some(drag) = self.move_drag.take() {
-            self.window.set_cursor(CursorIcon::Default);
-            if !drag.moved {
-                self.lane = drag.from_lane;
-                self.frame = drag.grab_frame;
-                self.view
-                    .ensure_visible(self.frame, self.project.info().frames);
+        if !pressed {
+            if self.scrub.take().is_some() {
+                self.frame = frame;
                 return Ok(());
             }
-            if drag.dest_lane != drag.from_lane || drag.target_at != drag.initial_at {
-                let (prev_lane, prev_frame) = (self.lane, self.frame);
-                self.lane = drag.from_lane;
-                self.frame = drag.initial_at;
-                if let Err(err) = self.edit(Edit::Move {
-                    lane: drag.dest_lane,
-                    at: drag.target_at,
-                }) {
-                    self.lane = prev_lane;
-                    self.frame = prev_frame;
-                    return Err(err);
-                }
-            }
-            return Ok(());
+            return self.release_drag(x, w);
         }
-        if pressed
-            && self
-                .panel
-                .over_captions_pill(x, y, [w, h], self.project.info().frames)
+        if self
+            .panel
+            .over_captions_pill(x, y, [w, h], self.project.info().frames)
         {
             self.toggle_captions_sidebar()?;
             return Ok(());
         }
-        if pressed
-            && self
-                .panel
-                .over_snap_pill(x, y, [w, h], self.project.info().frames)
+        if self
+            .panel
+            .over_snap_pill(x, y, [w, h], self.project.info().frames)
         {
             self.toggle_snap();
             return Ok(());
         }
-        if pressed && panel::over_zoom_reset(x, y, h, self.project.tracks.len()) {
+        if panel::over_zoom_reset(x, y, h, self.project.tracks.len()) {
             self.zoom_with_action(view::ZoomAction::Fit);
             return Ok(());
         }
-        if pressed && panel::over_scrollbar(x, y, w, h, self.project.tracks.len()) {
+        if panel::over_scrollbar(x, y, w, h, self.project.tracks.len()) {
             let total = self.project.info().frames;
             if self.view.is_zoomed(total) {
                 let (thumb_left, thumb_w) = self.view.scrollbar_thumb(total, w);
@@ -1579,16 +1573,15 @@ impl Editor {
                     self.view.set_start(start, total);
                     thumb_w * 0.5
                 };
-                self.scroll_drag = Some(offset);
+                self.drag = Drag::Scroll(offset);
                 self.window.set_cursor(CursorIcon::Grabbing);
             }
             return Ok(());
         }
-        if pressed && let Some((lane, index, edge)) = self.trim_handle() {
+        if let Some((lane, index, edge)) = self.trim_handle() {
             self.pause();
-            self.move_drag = None;
             self.scrub = None;
-            self.trim = Some(trim::Trim::start(
+            self.drag = Drag::Trim(trim::Trim::start(
                 &self.project,
                 lane,
                 index,
@@ -1601,17 +1594,11 @@ impl Editor {
             self.window.set_cursor(CursorIcon::EwResize);
             return Ok(());
         }
-        if !pressed && self.scrub.take().is_some() {
-            self.frame = frame;
-            return Ok(());
-        }
-        if pressed
-            && (top + panel::RULER..top + panel::TOOLS).contains(&y)
+        if (top + panel::RULER..top + panel::TOOLS).contains(&y)
             && x >= panel::LEFT
             && x <= w - panel::RIGHT
         {
             self.pause();
-            self.move_drag = None;
             self.sample_after = Instant::now() + Duration::from_millis(66);
             let scrub_project = without_missing(&self.project, &self.missing);
             if frame >= scrub_project.info().frames {
@@ -1628,12 +1615,6 @@ impl Editor {
                 frame,
                 cached,
             )?);
-            return Ok(());
-        }
-        if pressed {
-            self.move_drag = None;
-        }
-        if !pressed {
             return Ok(());
         }
         if y < top {
@@ -1661,7 +1642,7 @@ impl Editor {
                             if kind == panel::SliderKind::Opacity {
                                 self.prepared = None;
                             }
-                            self.level_drag = Some(drag);
+                            self.drag = Drag::Level(drag);
                             self.window.set_cursor(CursorIcon::EwResize);
                         }
                     }
@@ -1672,13 +1653,12 @@ impl Editor {
             let lane = ((y - top - panel::TOOLS) / row_h) as usize;
             if lane < self.project.tracks.len() {
                 self.pause();
-                self.lane = lane;
                 if x >= panel::LEFT && x <= w - panel::RIGHT {
                     if let Some(index) = self.project.tracks[lane]
                         .iter()
                         .position(|c| c.contains(frame))
                     {
-                        self.move_drag = Some(MoveDrag::start(
+                        self.drag = Drag::Move(MoveDrag::start(
                             &self.project,
                             lane,
                             index,
@@ -1688,8 +1668,11 @@ impl Editor {
                             self.frame,
                         ));
                     } else {
+                        self.lane = lane;
                         self.frame = frame;
                     }
+                } else {
+                    self.lane = lane;
                 }
             }
         }
@@ -1871,42 +1854,20 @@ impl Editor {
                 !self.history.dirty(&self.project),
                 "Save current project before switching"
             );
-            let saved = Project::open_allowing_missing(path)?;
-            let mut history = History::new(&saved);
-            let mut project = saved;
-            let (mut lane, mut frame) = (0usize, 0u32);
-            let mut note: Option<String> = None;
-            match Project::load_autosave(path, &project) {
-                Ok(Some(rec)) => {
-                    lane = rec.lane;
-                    frame = rec.frame;
-                    history.record(
-                        &mut project,
-                        Position { lane: 0, frame: 0 },
-                        Position { lane, frame },
-                        rec.project,
-                    );
-                    note = Some(
-                        "Recovered unsaved edits    |    S  Save    |    Cmd+Z  Revert to saved    |    Esc twice  Discard"
-                            .into(),
-                    );
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    eprintln!("Ignoring autosave for {}: {err}", path.display());
-                    note = Some(format!(
-                        "Ignored stale autosave ({})    |    Opened saved project",
-                        typeface::ascii_label(&err.to_string())
-                    ));
-                }
-            }
-            let missing: HashSet<PathBuf> = project.missing_media().into_iter().collect();
+            let Session {
+                file,
+                project,
+                history,
+                lane,
+                frame,
+                note,
+                missing,
+            } = Session::open(path, false)?;
             self.replay = None;
             self.video = timeline_video(self.video.gpu.for_input(project.info()))?;
             let dirty = history.dirty(&project);
             self.history = history;
-            self.move_drag = None;
-            self.scroll_drag = None;
+            self.drag = Drag::Idle;
             self.view.reset();
             self.view.ensure_visible(frame, project.info().frames);
             self.project = project;
@@ -1922,20 +1883,14 @@ impl Editor {
             if let Some(pc) = &mut self.proxies {
                 pc.reset(&self.project);
             }
-            self.path = path.to_owned();
+            self.file = file;
             self.frame = frame;
             self.lane = lane;
             self.prepared = None;
             self.audio = None;
             self.window
                 .set_title(if dirty { TITLE_UNSAVED } else { TITLE_SAVED });
-            self.note = note.unwrap_or_else(|| {
-                if self.missing.is_empty() {
-                    HELP.into()
-                } else {
-                    missing_note(&self.project)
-                }
-            });
+            self.note = note;
             return Ok(());
         }
         if !self.missing.is_empty() {
@@ -2062,11 +2017,13 @@ impl ApplicationHandler for App {
                 }
                 if e.history.dirty(&e.project) && !self.confirming {
                     e.pause();
-                    if e.autosave_due.is_some() {
-                        e.flush_autosave();
-                    }
-                    e.note = "Unsaved changes     |     Press S to save or close again to discard"
-                        .into();
+                    e.note = match e.flush_autosave() {
+                        Ok(()) => {
+                            "Unsaved changes     |     Press S to save or close again to discard"
+                                .into()
+                        }
+                        Err(err) => format!("Autosave failed: {err} | Close again to discard"),
+                    };
                     self.confirming = true;
                     e.window.request_redraw();
                 } else {
@@ -2106,10 +2063,10 @@ impl ApplicationHandler for App {
                 e.modifiers = modifiers.state();
                 let snap = e.snap_active();
                 let mut redraw = false;
-                if let Some(trim) = &mut e.trim {
+                if let Drag::Trim(trim) = &mut e.drag {
                     redraw |= trim.update(e.mouse[0], snap);
                 }
-                if let Some(drag) = &mut e.move_drag
+                if let Drag::Move(drag) = &mut e.drag
                     && drag.moved
                 {
                     redraw |= drag.update(e.mouse[0], drag.dest_lane, snap);
@@ -2133,14 +2090,7 @@ impl ApplicationHandler for App {
             }
             _ if e.smoke || e.export.is_some() => return,
             WindowEvent::PinchGesture { delta, .. } => {
-                if e.trim.is_none()
-                    && e.level_drag.is_none()
-                    && e.move_drag.is_none()
-                    && e.scrub.is_none()
-                    && e.scroll_drag.is_none()
-                    && delta.is_finite()
-                    && delta != 0.0
-                {
+                if !e.drag.active() && e.scrub.is_none() && delta.is_finite() && delta != 0.0 {
                     let factor = (delta * 1.5).exp().clamp(0.5, 2.0);
                     e.zoom_pointer(factor);
                 }
@@ -2172,12 +2122,7 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
-                if e.trim.is_none()
-                    && e.level_drag.is_none()
-                    && e.move_drag.is_none()
-                    && e.scrub.is_none()
-                    && e.scroll_drag.is_none()
-                {
+                if !e.drag.active() && e.scrub.is_none() {
                     let scale_factor = e.window.scale_factor() as f32;
                     let (dx, dy) = match delta {
                         MouseScrollDelta::LineDelta(x, y) => (x * 36.0, y * 36.0),
@@ -2211,7 +2156,7 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 e.mouse = position.to_logical::<f32>(e.window.scale_factor()).into();
                 let snap = e.snap_active();
-                if let Some(grab_offset) = e.scroll_drag {
+                if let Drag::Scroll(grab_offset) = e.drag {
                     let [w, _] = e.size();
                     let total = e.project.info().frames;
                     let start = e
@@ -2220,10 +2165,10 @@ impl ApplicationHandler for App {
                     if e.view.set_start(start, total) {
                         e.window.request_redraw();
                     }
-                } else if e.level_drag.is_some() {
+                } else if matches!(e.drag, Drag::Level(_)) {
                     let width = e.size()[0];
                     let x = e.mouse[0];
-                    if let Some(drag) = &mut e.level_drag
+                    if let Drag::Level(drag) = &mut e.drag
                         && drag.update(x, width)
                     {
                         if drag.kind == panel::SliderKind::Opacity {
@@ -2231,11 +2176,11 @@ impl ApplicationHandler for App {
                         }
                         e.window.request_redraw();
                     }
-                } else if let Some(trim) = &mut e.trim {
+                } else if let Drag::Trim(trim) = &mut e.drag {
                     if trim.update(e.mouse[0], snap) {
                         e.window.request_redraw();
                     }
-                } else if e.move_drag.is_some() {
+                } else if matches!(e.drag, Drag::Move(_)) {
                     let h = e.size()[1];
                     let top = h - panel::height(e.project.tracks.len()) + panel::TOOLS;
                     let max_lane = e.project.tracks.len().saturating_sub(1);
@@ -2245,7 +2190,7 @@ impl ApplicationHandler for App {
                     } else {
                         (((e.mouse[1] - top) / row_h) as usize).min(max_lane)
                     };
-                    if let Some(drag) = &mut e.move_drag
+                    if let Drag::Move(drag) = &mut e.drag
                         && drag.update(e.mouse[0], dest_lane, snap)
                     {
                         e.window.set_cursor(CursorIcon::Grabbing);
@@ -2288,7 +2233,9 @@ impl ApplicationHandler for App {
                 }
                 return;
             }
-            WindowEvent::KeyboardInput { .. } if e.trim.is_some() || e.level_drag.is_some() => {
+            WindowEvent::KeyboardInput { .. }
+                if matches!(e.drag, Drag::Trim(_) | Drag::Level(_)) =>
+            {
                 return;
             }
             WindowEvent::KeyboardInput { event, .. }
@@ -2320,7 +2267,7 @@ impl ApplicationHandler for App {
                 if key == KeyCode::Escape && e.cancel_drags() {
                     return;
                 }
-                if e.move_drag.is_some() || e.scroll_drag.is_some() {
+                if e.drag.active() {
                     return;
                 }
                 let zoom = view::shortcut(key, e.modifiers);
@@ -2933,12 +2880,12 @@ mod tests {
 
         let source = PathBuf::from(std::env::var_os("VIDEO_SAMPLE").unwrap());
         let dir = tempfile::tempdir()?;
-        let unicode_dir = dir.path().join("Dự án thử P75");
-        let proxy_dir = dir.path().join("bộ đệm proxy");
+        let unicode_dir = dir.path().join("Test project 🐝 P75");
+        let proxy_dir = dir.path().join("Proxy cache 🐝");
         std::fs::create_dir_all(&unicode_dir)?;
-        let clip_copy = unicode_dir.join("mẫu gốc.mp4");
+        let clip_copy = unicode_dir.join("Source 🐝.mp4");
         std::fs::copy(&source, &clip_copy)?;
-        let rvt = unicode_dir.join("cắt thử.rvt");
+        let rvt = unicode_dir.join("Test cut 🐝.rvt");
 
         // 1. Save a Unicode project and verify background autosave + crash recovery + undo to saved.
         let saved = Project::demo(&clip_copy, 1, 60, false)?;
@@ -2969,7 +2916,9 @@ mod tests {
         assert!(!history.dirty(&active));
         assert_eq!(active, saved);
         history.restore(&mut active, Direction::Redo);
-        active.save(&rvt, true)?;
+        let mut file = ProjectFile::new(&rvt, &saved)?;
+        file.recovery(&saved)?;
+        file.save(&active)?;
         assert!(!Project::autosave_path(&rvt).exists());
 
         // 2. Build an isolated cached proxy, verify scrub uses it, and confirm no sibling proxy is left.
@@ -2987,7 +2936,7 @@ mod tests {
             .expect("expected generated proxy in isolated cache");
         assert!(proxy_file.starts_with(&proxy_dir));
         assert!(
-            !unicode_dir.join("mẫu gốc.mp4.proxy.mp4").exists(),
+            !unicode_dir.join("Source 🐝.mp4.proxy.mp4").exists(),
             "auto-proxy must not write sibling files into source folder"
         );
         let gpu = gpu::Gpu::new(&gpu::instance(), active.info(), None)?;
@@ -3003,9 +2952,9 @@ mod tests {
         drop(scrub);
 
         // 3. Move source file to trigger missing-media detection, inspect, then relink cleanly.
-        let moved_dir = unicode_dir.join("thư mục mới");
+        let moved_dir = unicode_dir.join("New folder 🐝");
         std::fs::create_dir_all(&moved_dir)?;
-        let moved_clip = moved_dir.join("mẫu gốc đã chuyển.mp4");
+        let moved_clip = moved_dir.join("Moved source 🐝.mp4");
         std::fs::rename(&clip_copy, &moved_clip)?;
         assert!(Project::open(&rvt).is_err());
         let mut offline = Project::open_allowing_missing(&rvt)?;
@@ -3016,7 +2965,7 @@ mod tests {
         assert_eq!(Project::open(&rvt)?, offline);
 
         // 4. Export full-res rotated MP4 directly to a Unicode path (never proxy resolution).
-        let out_mp4 = unicode_dir.join("xuất thử.mp4");
+        let out_mp4 = unicode_dir.join("Test export 🐝.mp4");
         mp4::export(&offline, &out_mp4, |_| Ok(()))?;
         assert_eq!(Decoder::open(&out_mp4)?.info(), offline.info());
 
@@ -3040,10 +2989,10 @@ mod tests {
     fn p76_captions_srt_unicode_burn_in_and_mp4_round_trip() -> Result<()> {
         let source = PathBuf::from(std::env::var_os("VIDEO_SAMPLE").unwrap());
         let dir = tempfile::tempdir()?;
-        let srt_in = dir.path().join("vietnamese.srt");
+        let srt_in = dir.path().join("unicode.srt");
         std::fs::write(
             &srt_in,
-            "\u{FEFF}1\r\n00:00:00,000 --> 00:00:01,500\r\nXin chào! Đây là phụ đề tiếng Việt.\r\n\r\n2\r\n00:00:01,500 --> 00:00:03,000\r\n日本語テスト 🐝\r\n",
+            "\u{FEFF}1\r\n00:00:00,000 --> 00:00:01,500\r\nHello! Test glyphs ắ ệ ư.\r\n\r\n2\r\n00:00:01,500 --> 00:00:03,000\r\nGlyphs 日 あ 🐝\r\n",
         )?;
 
         let mut p = Project::demo(&source, 1, 90, false)?;

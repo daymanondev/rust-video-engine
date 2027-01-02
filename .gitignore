@@ -21,3 +21,4 @@ __pycache__/
 *.rve-*.tmp/
 
 *.rvt
+*.rvt.autosave

@@ -258,17 +258,17 @@ mod tests {
 
     #[test]
     fn ascii_label_folds_vietnamese_nfc_and_macos_nfd_without_question_marks() {
-        let nfc = "Bản dựng thử Đắk Lắk — lần 2.mp4";
+        let nfc = "Edit ả ự ử Đ ắ — take 2.mp4";
         let folded_nfc = ascii_label(nfc);
-        assert_eq!(folded_nfc, "Ban dung thu Dak Lak - lan 2.mp4");
+        assert_eq!(folded_nfc, "Edit a u u D a - take 2.mp4");
         assert!(!folded_nfc.contains('?'));
 
-        let nfd = "Ba\u{0309}n du\u{031B}\u{0323}ng thu\u{031B}\u{0309}.mp4";
+        let nfd = "Edit a\u{0309} u\u{031B}\u{0323} u\u{031B}\u{0309}.mp4";
         let folded_nfd = ascii_label(nfd);
-        assert_eq!(folded_nfd, "Ban dung thu.mp4");
+        assert_eq!(folded_nfd, "Edit a u u.mp4");
         assert!(!folded_nfd.contains('?'));
 
-        let mixed = "clip · “test” ‘ok’ 日本";
+        let mixed = "clip · “test” ‘ok’ 日한";
         let folded_mixed = ascii_label(mixed);
         assert_eq!(folded_mixed, "clip | \"test\" 'ok' __");
         assert!(!folded_mixed.contains('?'));
